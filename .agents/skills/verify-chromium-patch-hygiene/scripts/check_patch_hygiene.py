@@ -21,6 +21,7 @@ FORBIDDEN_GN_FLAGS = (
     ("PartitionAlloc disabled", re.compile(r"(?im)^\s*use_partition_alloc(?:_as_malloc)?\s*=\s*false\b")),
     ("V8 pointer compression disabled", re.compile(r"(?im)^\s*v8_enable_pointer_compression\s*=\s*false\b")),
     ("Skia Graphite disabled", re.compile(r"(?im)^\s*skia_use_graphite\s*=\s*false\b")),
+    ("Skia Dawn disabled", re.compile(r"(?im)^\s*skia_use_dawn\s*=\s*false\b")),
 )
 
 PUBLIC_SUFFIXES = frozenset({".cc", ".cpp", ".h", ".hpp", ".mm", ".gn", ".gni"})
@@ -111,6 +112,10 @@ def run_audit(
             public_lines += _count_non_empty_lines(text)
             for lineno, line in enumerate(text.splitlines(), start=1):
                 if line.lstrip().startswith("//"):
+                    continue
+                if suffix in {".gn", ".gni"} and re.match(
+                    r'^\s*assert_no_deps\s*=\s*\[\s*"//chrome/\*"\s*\]\s*$', line
+                ):
                     continue
                 if FORBIDDEN_CHROME_RE.search(line):
                     violations.append(f"Forbidden //chrome reference at chromium/{rel}:{lineno}")

@@ -23,7 +23,7 @@ on:
       chromium_tag:
         description: "Chromium release tag to sync via depot_tools (--no-history)"
         required: false
-        default: "134.0.6998.88"
+        default: "159.0.8154.34"
         type: string
       target:
         description: "Target triple (all, windows-x64, linux-x64, macos-arm64)"
@@ -98,7 +98,7 @@ jobs:
           - target: macos-arm64
             runner: ${{ vars.MACOS_CONTENT_RUNNER || 'macos-15-xlarge' }}
     env:
-      CHROMIUM_TAG: ${{ inputs.chromium_tag || vars.CHROMIUM_TAG || '134.0.6998.88' }}
+      CHROMIUM_TAG: ${{ inputs.chromium_tag || vars.CHROMIUM_TAG || '159.0.8154.34' }}
       SCCACHE_BUCKET: ${{ vars.SCCACHE_BUCKET }}
       SCCACHE_ENDPOINT: ${{ vars.SCCACHE_ENDPOINT }}
       SCCACHE_REGION: auto

@@ -1,11 +1,11 @@
-//! Audited Chromium 134 `//content` command-line flag builder & validator.
+//! Audited Chromium 159 `//content` command-line flag builder & validator.
 //!
 //! Generates deterministic, OS- and RAM-tier-adaptive startup flag vectors targeting real
-//! Chromium 134 (`134.0.6998.88`) `//content`, `//base`, `//cc`, `//gpu`, `//media`, `//net`,
+//! Chromium 159 (`159.0.8154.34`) `//content`, `//base`, `//cc`, `//gpu`, `//media`, `//net`,
 //! and `//ui` switches and `base::Feature` parameters across Windows, Linux, and macOS while
 //! enforcing Section 5C bloat exclusions and Petal's PSS memory budgets.
 //!
-//! Every emitted switch is validated against [`VERIFIED_CHROMIUM_134_SWITCHES`], every enabled
+//! Every emitted switch is validated against [`VERIFIED_CHROMIUM_159_SWITCHES`], every enabled
 //! feature against [`VERIFIED_ENABLED_FEATURES`], every disabled feature against
 //! [`VERIFIED_DISABLED_FEATURES`], and every `--js-flags` token against [`VERIFIED_V8_JS_FLAGS`]
 //! so zero invented or `//chrome`-only silently-ignored switches can ship.
@@ -18,7 +18,7 @@ use crate::budget::{
 };
 use crate::pressure::contract::{GIB, HardwareProfile, ProcessIsolationMode, RamTier};
 
-/// Verified real Chromium 134 (`134.0.6998.88`) `//content`-active command-line switch names
+/// Verified real Chromium 159 (`159.0.8154.34`) `//content`-active command-line switch names
 /// (without leading `--`).
 ///
 /// Every entry maps directly to an upstream Chromium switch read by stripped `//content`
@@ -31,7 +31,7 @@ use crate::pressure::contract::{GIB, HardwareProfile, ProcessIsolationMode, RamT
 /// silently ignores them; those behaviors are enforced natively via `ConfigureNetworkContextParams`,
 /// `OverrideWebPreferences` (`hyperlink_auditing_enabled = false`), `args.base.gn`, and
 /// `base::Feature` disables.
-pub const VERIFIED_CHROMIUM_134_SWITCHES: &[&str] = &[
+pub const VERIFIED_CHROMIUM_159_SWITCHES: &[&str] = &[
     "disable-features",
     "enable-features",
     "enable-gpu-rasterization",
@@ -45,7 +45,10 @@ pub const VERIFIED_CHROMIUM_134_SWITCHES: &[&str] = &[
     "use-angle",
 ];
 
-/// Verified real Chromium 134 `//content`/`//gpu`/`//media`/`//net` `base::Feature` names
+/// Compatibility alias for [`VERIFIED_CHROMIUM_159_SWITCHES`].
+pub const VERIFIED_CHROMIUM_134_SWITCHES: &[&str] = VERIFIED_CHROMIUM_159_SWITCHES;
+
+/// Verified real Chromium 159 `//content`/`//gpu`/`//media`/`//net` `base::Feature` names
 /// permitted inside `--enable-features=...`.
 pub const VERIFIED_ENABLED_FEATURES: &[&str] = &[
     "SkiaGraphite",
@@ -68,7 +71,7 @@ pub const VERIFIED_V8_JS_FLAGS: &[&str] = &[
     "--memory-reducer-for-small-heaps",
 ];
 
-/// Section 5C & memory-waste Chromium 134 `//content`/Blink/network `base::Feature`s permanently
+/// Section 5C & memory-waste Chromium 159 `//content`/Blink/network `base::Feature`s permanently
 /// disabled on every platform and tier.
 ///
 /// - `SpareRendererForSitePerProcess` (`content/public/common/content_features.cc`): eliminates
@@ -89,7 +92,7 @@ pub const PERMANENTLY_DISABLED_FEATURES: &[&str] = &[
     "AttributionReporting",
 ];
 
-/// Verified real Chromium 134 `//content` `base::Feature` names permitted inside
+/// Verified real Chromium 159 `//content` `base::Feature` names permitted inside
 /// `--disable-features=...`.
 pub const VERIFIED_DISABLED_FEATURES: &[&str] = PERMANENTLY_DISABLED_FEATURES;
 
@@ -304,7 +307,7 @@ impl TileMemoryPolicySpec {
     }
 }
 
-/// Complete configuration used to synthesize and audit Chromium 134 startup flags.
+/// Complete configuration used to synthesize and audit Chromium 159 startup flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChromiumFlagConfig {
     /// Target operating system.
@@ -372,7 +375,7 @@ pub enum FlagAuditError {
         /// Constitutional upper bound (`16 MiB`).
         max: usize,
     },
-    /// Encountered a switch not present in [`VERIFIED_CHROMIUM_134_SWITCHES`] (invented or
+    /// Encountered a switch not present in [`VERIFIED_CHROMIUM_159_SWITCHES`] (invented or
     /// `//chrome`-only silently-ignored switch).
     UnknownOrInventedSwitch(String),
     /// A single-valued switch (`--enable-features`, `--disable-features`, `--js-flags`, etc.)
@@ -407,7 +410,7 @@ impl fmt::Display for FlagAuditError {
                 "MemoryCache cap {requested} bytes outside allowed {min}..={max} byte range"
             ),
             Self::UnknownOrInventedSwitch(sw) => {
-                write!(f, "unknown or ignored Chromium 134 //content switch: {sw}")
+                write!(f, "unknown or ignored Chromium 159 //content switch: {sw}")
             }
             Self::DuplicateSwitch(sw) => write!(f, "duplicate Chromium switch: --{sw}"),
             Self::ForbiddenFeatureEnabled(feat) => {
@@ -425,7 +428,7 @@ impl fmt::Display for FlagAuditError {
 
 impl std::error::Error for FlagAuditError {}
 
-/// Synthesizes and self-audits the exact Chromium 134 `//content` command-line flag vector for
+/// Synthesizes and self-audits the exact Chromium 159 `//content` command-line flag vector for
 /// `config`.
 pub fn build_chromium_flags(config: &ChromiumFlagConfig) -> Result<Vec<String>, FlagAuditError> {
     validate_memory_cache_cap(config)?;
@@ -479,7 +482,7 @@ pub fn build_chromium_flags(config: &ChromiumFlagConfig) -> Result<Vec<String>, 
     }
     enabled_features.push(bfcache.to_feature_spec());
     if profile.network_service_in_process {
-        // Real Chromium 134 feature (`features::kNetworkServiceInProcess`), strictly gated to 4 GB opt-in.
+        // Real Chromium 159 feature (`features::kNetworkServiceInProcess`), strictly gated to 4 GB opt-in.
         enabled_features.push("NetworkServiceInProcess".to_owned());
     }
     match config.os {
@@ -507,7 +510,7 @@ pub fn build_chromium_flags(config: &ChromiumFlagConfig) -> Result<Vec<String>, 
     Ok(flags)
 }
 
-/// Audits an arbitrary Chromium command-line flag vector against real Chromium 134 `//content`
+/// Audits an arbitrary Chromium command-line flag vector against real Chromium 159 `//content`
 /// switches, valueless switch hygiene, duplicate-switch safety, V8 `--js-flags`,
 /// `BackForwardCache` params, verified feature allowlists, Section 5C exclusions, and the active
 /// [`HardwareProfile`].
@@ -536,7 +539,7 @@ pub fn audit_chromium_flags(
             None => (stripped, None),
         };
 
-        if !VERIFIED_CHROMIUM_134_SWITCHES.contains(&name) {
+        if !VERIFIED_CHROMIUM_159_SWITCHES.contains(&name) {
             return Err(FlagAuditError::UnknownOrInventedSwitch(raw.clone()));
         }
         if !seen_switches.insert(name) {
@@ -823,7 +826,7 @@ fn audit_enabled_features<'a>(
         }
         if !VERIFIED_ENABLED_FEATURES.contains(&feature_name) {
             return Err(FlagAuditError::InvalidFeatureParam(format!(
-                "unverified Chromium 134 //content enabled feature: {feature_name}"
+                "unverified Chromium 159 //content enabled feature: {feature_name}"
             )));
         }
         if !enabled_names.insert(feature_name) {
@@ -1025,7 +1028,7 @@ fn audit_disabled_features<'a>(
         }
         if !VERIFIED_DISABLED_FEATURES.contains(&entry) {
             return Err(FlagAuditError::InvalidFeatureParam(format!(
-                "unverified Chromium 134 //content disabled feature: {entry}"
+                "unverified Chromium 159 //content disabled feature: {entry}"
             )));
         }
         if !disabled.insert(entry) {

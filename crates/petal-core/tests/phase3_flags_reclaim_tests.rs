@@ -1,4 +1,4 @@
-//! Phase 3.3 end-to-end integration tests for Petal Browser's audited Chromium 134 startup flag
+//! Phase 3.3 end-to-end integration tests for Petal Browser's audited Chromium 159 startup flag
 //! builder, cross-platform OS virtual-memory reclamation wrappers (`EmptyWorkingSet`,
 //! `MADV_FREE`, macOS `MADV_FREE_REUSABLE` -> `PROT_NONE`), and Chromium `//content` /
 //! `//partition_alloc` C++ hook contracts.
@@ -1082,7 +1082,22 @@ fn chromium_cpp_hooks_verify_zero_mb_tiles_partition_alloc_and_zero_forks() {
             "\"//base/allocator/partition_allocator/src/partition_alloc:partition_alloc\""
         )
     );
-    assert!(!build_gn.contains("\"//chrome"));
+    let chrome_dep_prefix = concat!("\"", "//chrome");
+    let expected_assert_no_deps = concat!("assert_no_deps = [ ", "\"", "//chrome/*\" ]");
+    assert!(
+        build_gn.contains(expected_assert_no_deps),
+        "chromium/src/BUILD.gn must enforce assert_no_deps on //chrome/*"
+    );
+    for line in build_gn.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') || trimmed == expected_assert_no_deps {
+            continue;
+        }
+        assert!(
+            !trimmed.contains(chrome_dep_prefix),
+            "chromium/src/BUILD.gn must never depend on //chrome: {trimmed}"
+        );
+    }
 
     // Verify zero //chrome, Blink internal, or V8 internal includes across all C++ hooks.
     for (name, content) in [

@@ -21,7 +21,7 @@ class PetalBrowserContext final : public content::BrowserContext {
   PetalBrowserContext(const PetalBrowserContext&) = delete;
   PetalBrowserContext& operator=(const PetalBrowserContext&) = delete;
 
-  base::FilePath GetPath() override;
+  base::FilePath GetPath() const override;
   std::unique_ptr<content::ZoomLevelDelegate> CreateZoomLevelDelegate(
       const base::FilePath& partition_path) override;
   bool IsOffTheRecord() override;
@@ -33,6 +33,8 @@ class PetalBrowserContext final : public content::BrowserContext {
   content::StorageNotificationService* GetStorageNotificationService() override;
   content::SSLHostStateDelegate* GetSSLHostStateDelegate() override;
   content::PermissionControllerDelegate* GetPermissionControllerDelegate() override;
+  content::ReduceAcceptLanguageControllerDelegate*
+  GetReduceAcceptLanguageControllerDelegate() override;
   content::ClientHintsControllerDelegate* GetClientHintsControllerDelegate() override;
   content::BackgroundFetchDelegate* GetBackgroundFetchDelegate() override;
   content::BackgroundSyncController* GetBackgroundSyncController() override;

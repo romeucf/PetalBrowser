@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <memory>
 
+#include "base/memory/memory_pressure_level.h"
 #include "base/memory/memory_pressure_listener.h"
 #include "cc/trees/managed_memory_policy.h"
 #include "content/public/renderer/content_renderer_client.h"
@@ -66,14 +67,15 @@ void ReclaimPartitionAllocMemory(bool aggressive);
 // Broadcasts Chromium's public `base::MemoryPressureListener::NotifyMemoryPressure`
 // signal and invokes `ReclaimPartitionAllocMemory` (`ReclaimAll()` on CRITICAL,
 // `ReclaimNormal()` on MODERATE).
-void HandleMemoryPressure(
-    base::MemoryPressureListener::MemoryPressureLevel level);
+void HandleMemoryPressure(base::MemoryPressureLevel level);
 
 // Minimal public `content::ContentRendererClient` subclass hooking renderer-side
 // `base::MemoryPressureListener` notifications directly into
 // `partition_alloc::MemoryReclaimer::Instance()->ReclaimAll()` / `ReclaimNormal()`
 // with zero Blink or V8 core modifications.
-class PetalContentRendererClient final : public content::ContentRendererClient {
+class PetalContentRendererClient final
+    : public content::ContentRendererClient,
+      public base::MemoryPressureListener {
  public:
   PetalContentRendererClient();
   ~PetalContentRendererClient() override;
@@ -85,10 +87,10 @@ class PetalContentRendererClient final : public content::ContentRendererClient {
   void RenderThreadStarted() override;
 
  private:
-  void OnMemoryPressure(
-      base::MemoryPressureListener::MemoryPressureLevel level);
+  void OnMemoryPressure(base::MemoryPressureLevel level) override;
 
-  std::unique_ptr<base::MemoryPressureListener> memory_pressure_listener_;
+  std::unique_ptr<base::MemoryPressureListenerRegistration>
+      memory_pressure_registration_;
 };
 
 }  // namespace petal

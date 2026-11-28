@@ -9,6 +9,7 @@
 #define PETAL_CONTENT_PETAL_WEB_CONTENTS_DELEGATE_H_
 
 #include <cstdint>
+#include <memory>
 
 #include "content/public/browser/web_contents_delegate.h"
 
@@ -38,12 +39,6 @@ class PetalWebContentsDelegate final : public content::WebContentsDelegate {
   void LoadingStateChanged(content::WebContents* source,
                            bool should_show_loading_ui) override;
   void CloseContents(content::WebContents* source) override;
-  void FindReply(content::WebContents* web_contents,
-                 int request_id,
-                 int number_of_matches,
-                 const gfx::Rect& selection_rect,
-                 int active_match_ordinal,
-                 bool final_update) override;
 
   // Transitions `source` to hidden (0 MB tile policy via `cc::ManagedMemoryPolicy`),
   // optionally freezes background timers, and runs PartitionAlloc reclamation.
@@ -54,10 +49,15 @@ class PetalWebContentsDelegate final : public content::WebContentsDelegate {
   uint64_t generation() const { return generation_; }
 
  private:
+  class FindObserver;
+
+  void EnsureFindObserver(content::WebContents* source);
+
   uint64_t tab_id_;
   uint64_t bridge_token_;
   uint64_t generation_;
   bool closed_ = false;
+  std::unique_ptr<FindObserver> find_observer_;
 };
 
 }  // namespace petal

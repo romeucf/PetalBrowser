@@ -14,7 +14,7 @@ PetalBrowserContext::~PetalBrowserContext() {
   ShutdownStoragePartitions();
 }
 
-base::FilePath PetalBrowserContext::GetPath() {
+base::FilePath PetalBrowserContext::GetPath() const {
   return off_the_record_ ? base::FilePath() : storage_path_;
 }
 
@@ -65,6 +65,11 @@ PetalBrowserContext::GetSSLHostStateDelegate() {
 
 content::PermissionControllerDelegate*
 PetalBrowserContext::GetPermissionControllerDelegate() {
+  return nullptr;
+}
+
+content::ReduceAcceptLanguageControllerDelegate*
+PetalBrowserContext::GetReduceAcceptLanguageControllerDelegate() {
   return nullptr;
 }
 

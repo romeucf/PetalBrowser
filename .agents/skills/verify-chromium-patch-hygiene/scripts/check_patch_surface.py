@@ -36,7 +36,7 @@ REQUIRED_BROWSER_CLIENT_HOOKS = (
     "GetUserAgentMetadata",
     "ShouldUseProcessPerSite",
     "ShouldLockProcessToSite",
-    "IsStrictSiteIsolationEnabled",
+    "ShouldEnableStrictSiteIsolation",
     "IsPrivacySandboxReportingDestinationAttested",
     "AppendExtraCommandLineSwitches",
 )

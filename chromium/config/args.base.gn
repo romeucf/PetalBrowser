@@ -23,14 +23,13 @@ use_partition_alloc = true
 use_partition_alloc_as_malloc = true
 v8_enable_pointer_compression = true
 v8_enable_sandbox = true
-skia_use_graphite = true
+skia_use_dawn = true
 
 # Enable Rust toolchain integration for rust_static_library("petal_ffi") (Prompt 1.3)
 enable_rust = true
 enable_rust_cxx = true
 
 # Section 5C bloat exclusions — compile out forbidden browser subsystems
-enable_nacl = false
 enable_extensions = false
 enable_pdf = false
 enable_print_preview = false
@@ -38,7 +37,6 @@ enable_reporting = false
 enable_vr = false
 enable_remoting = false
 enable_background_mode = false
-enable_google_now = false
 enable_supervised_users = false
 enable_widevine = false
 enable_plugins = false
@@ -47,8 +45,7 @@ enable_mdns = false
 enable_service_discovery = false
 enable_basic_printing = true
 enable_oop_printing = false
-enable_field_trial_testing_config = false
-use_unofficial_version_number = false
+disable_fieldtrial_testing_config = true
 
 # Strip proprietary Google API keys & cloud telemetry hooks
 google_api_key = ""

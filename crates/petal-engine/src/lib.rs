@@ -21,7 +21,7 @@ use petal_ffi::{
 /// Minimum fraction of Chromium integration that must stay outside core patches (>95%).
 pub const PUBLIC_SURFACE_INTEGRATION_MIN_RATIO: f64 = 0.95;
 
-/// Canonical Chromium 134 `//content`-active base startup flags enforcing Skia Graphite,
+/// Canonical Chromium 159 `//content`-active base startup flags enforcing Skia Graphite,
 /// `SpareRendererForSitePerProcess` disablement (eliminating 30–50 MB idle spare renderer PSS),
 /// and Section 5C `//content` feature exclusions.
 ///
@@ -33,7 +33,7 @@ pub const REQUIRED_CONTENT_FLAGS: &[&str] = &[
     "--disable-features=SpareRendererForSitePerProcess,Prerender2,PrivacySandboxAdsAPIsOverride,BrowsingTopics,InterestGroupStorage,Fledge,ConversionMeasurement,AttributionReporting",
 ];
 
-/// Synthesizes and self-audits the full Chromium 134 `//content` startup flag vector
+/// Synthesizes and self-audits the full Chromium 159 `//content` startup flag vector
 /// (including `--renderer-process-limit`, `--js-flags`, `BackForwardCache`, UMA zero-copy,
 /// Skia Graphite, and `SpareRendererForSitePerProcess` disablement) for `config`.
 pub fn build_audited_content_flags(
@@ -372,7 +372,7 @@ mod tests {
     #[test]
     fn required_content_flags_disable_spare_renderer_and_use_verified_content_switches_only() {
         use petal_core::chromium_flags::{
-            PERMANENTLY_DISABLED_FEATURES, TargetOs, VERIFIED_CHROMIUM_134_SWITCHES,
+            PERMANENTLY_DISABLED_FEATURES, TargetOs, VERIFIED_CHROMIUM_159_SWITCHES,
             VERIFIED_DISABLED_FEATURES, audit_chromium_flags,
         };
 
@@ -386,7 +386,7 @@ mod tests {
                 None => (stripped, None),
             };
             assert!(
-                VERIFIED_CHROMIUM_134_SWITCHES.contains(&switch_name),
+                VERIFIED_CHROMIUM_159_SWITCHES.contains(&switch_name),
                 "REQUIRED_CONTENT_FLAGS contains unverified or //chrome-only switch `{flag}`"
             );
             if switch_name == "disable-features" {

@@ -182,6 +182,10 @@ def _check_source_trees(repo_root: Path) -> list[str]:
                 stripped = line.lstrip()
                 if stripped.startswith("//") or stripped.startswith("# "):
                     continue
+                if path.suffix.lower() in {".gn", ".gni"} and re.match(
+                    r'^\s*assert_no_deps\s*=\s*\[\s*"//chrome/\*"\s*\]\s*$', line
+                ):
+                    continue
                 for label, pattern in FORBIDDEN_CODE_PATTERNS:
                     if pattern.search(line):
                         violations.append(f"{label} at {rel}:{lineno}")

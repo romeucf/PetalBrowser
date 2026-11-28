@@ -14,6 +14,7 @@
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/render_process_host.h"
+#include "content/public/browser/security_principal.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/common/content_switches.h"
 #include "petal/petal_ffi_bridge.h"
@@ -106,7 +107,7 @@ std::string BuildEnabledFeaturesList(const PetalBrowserClientConfig& config) {
       base::NumberToString(config.bfcache_ttl_seconds) + ",";
 
   if (config.network_service_in_process) {
-    // Real Chromium 134 `features::kNetworkServiceInProcess` (gated to 4 GB opt-in).
+    // Real Chromium 159 `features::kNetworkServiceInProcess` (gated to 4 GB opt-in).
     enabled_features += "NetworkServiceInProcess,";
   }
 
@@ -131,7 +132,7 @@ void ApplyGraphicsAndPlatformSwitches(base::CommandLine* command_line,
   }
 
   if (config.enable_uma_zero_copy) {
-    // Real Chromium 134 UMA zero-copy rasterization switches (`cc/base/switches.cc`).
+    // Real Chromium 159 UMA zero-copy rasterization switches.
     command_line->AppendSwitch("enable-zero-copy");
     command_line->AppendSwitch("enable-gpu-rasterization");
     command_line->AppendSwitch("enable-native-gpu-memory-buffers");
@@ -304,17 +305,9 @@ blink::UserAgentMetadata PetalContentBrowserClient::GetUserAgentMetadata() {
   return metadata;
 }
 
-bool PetalContentBrowserClient::IsSensitiveOrIsolatedOrigin(
-    const GURL& url) const {
-  if (!url.is_valid()) {
-    return false;
-  }
-
-  if (url.SchemeIs("petal-extension") || url.SchemeIs("chrome-extension")) {
-    return true;
-  }
-
-  const std::string host = ToAsciiLower(url.host());
+bool PetalContentBrowserClient::IsSensitiveOrIsolatedHost(
+    const std::string& raw_host) const {
+  const std::string host = ToAsciiLower(raw_host);
   if (host.empty()) {
     return false;
   }
@@ -344,18 +337,38 @@ bool PetalContentBrowserClient::IsSensitiveOrIsolatedOrigin(
   return false;
 }
 
+bool PetalContentBrowserClient::IsSensitiveOrIsolatedOrigin(
+    const GURL& url) const {
+  if (!url.is_valid()) {
+    return false;
+  }
+
+  if (url.SchemeIs("petal-extension") || url.SchemeIs("chrome-extension")) {
+    return true;
+  }
+
+  return IsSensitiveOrIsolatedHost(url.host());
+}
+
 bool PetalContentBrowserClient::ShouldUseProcessPerSite(
     content::BrowserContext* browser_context,
-    const GURL& site_url) {
+    const content::SecurityPrincipal& security_principal) {
   // Prompt 3.2 hook: pool public unauthenticated HTTP/HTTPS tabs when adaptive
   // isolation is active and strict site isolation is off, while keeping
-  // sensitive/banking/extension origins isolated.
+  // sensitive/banking/extension principals isolated.
   if (browser_context != nullptr && browser_context->IsOffTheRecord()) {
     return false;
   }
+  if (security_principal.SchemeIs("petal-extension") ||
+      security_principal.SchemeIs("chrome-extension")) {
+    return false;
+  }
+  const bool is_http_or_https =
+      security_principal.SchemeIs("http") ||
+      security_principal.SchemeIs("https");
+  const std::string host(security_principal.GetHost());
   return config_.adaptive_site_isolation && !config_.strict_site_isolation &&
-         !IsSensitiveOrIsolatedOrigin(site_url) &&
-         site_url.SchemeIsHTTPOrHTTPS();
+         is_http_or_https && !IsSensitiveOrIsolatedHost(host);
 }
 
 bool PetalContentBrowserClient::ShouldLockProcessToSite(
@@ -372,18 +385,16 @@ bool PetalContentBrowserClient::ShouldLockProcessToSite(
   return IsSensitiveOrIsolatedOrigin(effective_url);
 }
 
-bool PetalContentBrowserClient::IsStrictSiteIsolationEnabled() {
+bool PetalContentBrowserClient::ShouldEnableStrictSiteIsolation() {
   return config_.strict_site_isolation;
 }
 
 bool PetalContentBrowserClient::IsPrivacySandboxReportingDestinationAttested(
     content::BrowserContext* browser_context,
-    const url::Origin& destination_origin,
-    content::PrivacySandboxInvokingAPI invoking_api) {
+    const url::Origin& destination_origin) {
   // Section 5C permanent invariant: Privacy Sandbox is strictly forbidden.
   (void)browser_context;
   (void)destination_origin;
-  (void)invoking_api;
   return false;
 }
 
@@ -394,7 +405,7 @@ void PetalContentBrowserClient::ApplyBrowserProcessStartupSwitches(
     return;
   }
 
-  // Real Chromium 134 browser-process switch (`switches::kRendererProcessLimit`).
+  // Real Chromium 159 browser-process switch (`switches::kRendererProcessLimit`).
   SetSwitchUnique(
       command_line, switches::kRendererProcessLimit,
       base::NumberToString(std::max<size_t>(config.max_renderer_pool_slots, 1u)));
@@ -463,7 +474,7 @@ void PetalContentBrowserClient::OverrideWebPreferences(
 }
 
 void PetalContentBrowserClient::OnMemoryPressure(
-    base::MemoryPressureListener::MemoryPressureLevel level) const {
+    base::MemoryPressureLevel level) const {
   HandleMemoryPressure(level);
 }
 

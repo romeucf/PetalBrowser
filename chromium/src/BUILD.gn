@@ -63,6 +63,8 @@ shared_library("petal_content") {
     "//ui/events:events_base",
   ]
 
+  assert_no_deps = [ "//chrome/*" ]
+
   defines = [ "PETAL_CONTENT_IMPLEMENTATION=1" ]
 }
 

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "engine": "stripped-chromium-content",
-  "chromium_tag": "134.0.6998.88",
+  "chromium_tag": "159.0.8154.34",
   "petal_content_abi_version": 1,
   "min_free_disk_gb": 10,
   "invariants": {
@@ -16,8 +16,8 @@
   "artifacts": {
     "windows-x64": {
       "status": "pending-ci-publish",
-      "filename": "petal-content-134.0.6998.88-windows-x64.tar.gz",
-      "url": "https://github.com/romeucf/PetalBrowser/releases/download/content-v134.0.6998.88/petal-content-134.0.6998.88-windows-x64.tar.gz",
+      "filename": "petal-content-159.0.8154.34-windows-x64.tar.gz",
+      "url": "https://github.com/romeucf/PetalBrowser/releases/download/content-v159.0.8154.34/petal-content-159.0.8154.34-windows-x64.tar.gz",
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "size_bytes": 0,
       "extracted_size_bytes": 0,
@@ -30,8 +30,8 @@
     },
     "linux-x64": {
       "status": "pending-ci-publish",
-      "filename": "petal-content-134.0.6998.88-linux-x64.tar.gz",
-      "url": "https://github.com/romeucf/PetalBrowser/releases/download/content-v134.0.6998.88/petal-content-134.0.6998.88-linux-x64.tar.gz",
+      "filename": "petal-content-159.0.8154.34-linux-x64.tar.gz",
+      "url": "https://github.com/romeucf/PetalBrowser/releases/download/content-v159.0.8154.34/petal-content-159.0.8154.34-linux-x64.tar.gz",
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "size_bytes": 0,
       "extracted_size_bytes": 0,
@@ -44,8 +44,8 @@
     },
     "macos-arm64": {
       "status": "pending-ci-publish",
-      "filename": "petal-content-134.0.6998.88-macos-arm64.tar.gz",
-      "url": "https://github.com/romeucf/PetalBrowser/releases/download/content-v134.0.6998.88/petal-content-134.0.6998.88-macos-arm64.tar.gz",
+      "filename": "petal-content-159.0.8154.34-macos-arm64.tar.gz",
+      "url": "https://github.com/romeucf/PetalBrowser/releases/download/content-v159.0.8154.34/petal-content-159.0.8154.34-macos-arm64.tar.gz",
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "size_bytes": 0,
       "extracted_size_bytes": 0,

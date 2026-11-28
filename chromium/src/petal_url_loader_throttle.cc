@@ -7,6 +7,7 @@
 #include "net/base/net_errors.h"
 #include "net/url_request/redirect_info.h"
 #include "petal/crates/petal-ffi/src/bridge.rs.h"
+#include "services/network/public/cpp/http_request_headers_update_params.h"
 #include "services/network/public/cpp/resource_request.h"
 #include "services/network/public/mojom/url_response_head.mojom.h"
 #include "url/gurl.h"
@@ -65,7 +66,7 @@ std::string_view PetalUrlLoaderThrottle::ResourceTypeToAdblockString(
       return "csp_report";
     case ResourceType::kSubResource:
     case ResourceType::kPrefetch:
-    case ResourceType::kXslt:
+    case ResourceType::kJson:
       return "other";
   }
   return "other";
@@ -125,13 +126,9 @@ void PetalUrlLoaderThrottle::WillRedirectRequest(
     net::RedirectInfo* redirect_info,
     const network::mojom::URLResponseHead& response_head,
     bool* defer,
-    std::vector<std::string>* to_be_removed_request_headers,
-    net::HttpRequestHeaders* modified_request_headers,
-    net::HttpRequestHeaders* modified_cors_exempt_request_headers) {
+    network::HttpRequestHeadersUpdateParams* headers_update_params) {
   (void)response_head;
-  (void)to_be_removed_request_headers;
-  (void)modified_request_headers;
-  (void)modified_cors_exempt_request_headers;
+  (void)headers_update_params;
   *defer = false;
 
   if (redirect_info == nullptr || !IsFilterableUrl(redirect_info->new_url)) {

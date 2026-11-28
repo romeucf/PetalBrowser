@@ -90,9 +90,8 @@ void ReclaimPartitionAllocMemory(bool aggressive) {
 #endif
 }
 
-void HandleMemoryPressure(
-    base::MemoryPressureListener::MemoryPressureLevel level) {
-  if (level == base::MemoryPressureListener::MEMORY_PRESSURE_LEVEL_NONE) {
+void HandleMemoryPressure(base::MemoryPressureLevel level) {
+  if (level == base::MEMORY_PRESSURE_LEVEL_NONE) {
     return;
   }
 
@@ -100,27 +99,27 @@ void HandleMemoryPressure(
   // Blink caches, V8 Isolate::MemoryPressureNotification, GPU channels).
   base::MemoryPressureListener::NotifyMemoryPressure(level);
 
-  const bool aggressive =
-      (level == base::MemoryPressureListener::MEMORY_PRESSURE_LEVEL_CRITICAL);
+  const bool aggressive = (level == base::MEMORY_PRESSURE_LEVEL_CRITICAL);
   ReclaimPartitionAllocMemory(aggressive);
 }
 
 PetalContentRendererClient::PetalContentRendererClient() = default;
-PetalContentRendererClient::~PetalContentRendererClient() = default;
+PetalContentRendererClient::~PetalContentRendererClient() {
+  memory_pressure_registration_.reset();
+}
 
 void PetalContentRendererClient::RenderThreadStarted() {
-  memory_pressure_listener_ = std::make_unique<base::MemoryPressureListener>(
-      FROM_HERE,
-      base::BindRepeating(&PetalContentRendererClient::OnMemoryPressure,
-                          base::Unretained(this)));
+  memory_pressure_registration_ =
+      std::make_unique<base::MemoryPressureListenerRegistration>(
+          base::MemoryPressureListenerTag::kMemoryReclaimerPressureListener,
+          this);
 }
 
 void PetalContentRendererClient::OnMemoryPressure(
-    base::MemoryPressureListener::MemoryPressureLevel level) {
-  if (level == base::MemoryPressureListener::MEMORY_PRESSURE_LEVEL_CRITICAL) {
+    base::MemoryPressureLevel level) {
+  if (level == base::MEMORY_PRESSURE_LEVEL_CRITICAL) {
     ReclaimPartitionAllocMemory(/*aggressive=*/true);
-  } else if (level ==
-             base::MemoryPressureListener::MEMORY_PRESSURE_LEVEL_MODERATE) {
+  } else if (level == base::MEMORY_PRESSURE_LEVEL_MODERATE) {
     ReclaimPartitionAllocMemory(/*aggressive=*/false);
   }
 }

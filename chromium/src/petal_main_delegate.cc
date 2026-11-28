@@ -17,7 +17,7 @@ PetalMainDelegate::PetalMainDelegate(PetalBrowserClientConfig config)
 PetalMainDelegate::~PetalMainDelegate() = default;
 
 std::optional<int> PetalMainDelegate::BasicStartupComplete() {
-  // Apply audited Chromium 134 //content browser-process switches and
+  // Apply audited Chromium 159 //content browser-process switches and
   // `--enable-features` / `--disable-features` BEFORE `base::FeatureList`
   // initializes (so browser-side features like `SpareRendererForSitePerProcess`,
   // `BackForwardCache`, `NetworkServiceInProcess`, and `--renderer-process-limit`

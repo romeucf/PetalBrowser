@@ -18,6 +18,7 @@
 
 #if defined(PETAL_CHROMIUM_CONTENT)
 #include "base/functional/bind.h"
+#include "base/memory/memory_pressure_level.h"
 #include "base/memory/memory_pressure_listener.h"
 #include "content/public/browser/browser_thread.h"
 #include "petal/petal_ffi_bridge.h"
@@ -1282,10 +1283,9 @@ FfiMemoryPurgeReport PetalHostBridge::purge_memory(FfiMemoryPressureLevel level)
   }
 
 #if defined(PETAL_CHROMIUM_CONTENT)
-  ::petal::HandleMemoryPressure(
-      level == FfiMemoryPressureLevel::Critical
-          ? base::MemoryPressureListener::MEMORY_PRESSURE_LEVEL_CRITICAL
-          : base::MemoryPressureListener::MEMORY_PRESSURE_LEVEL_MODERATE);
+  ::petal::HandleMemoryPressure(level == FfiMemoryPressureLevel::Critical
+                                    ? base::MEMORY_PRESSURE_LEVEL_CRITICAL
+                                    : base::MEMORY_PRESSURE_LEVEL_MODERATE);
 #endif
 
   for (auto& ev : pending_events) {

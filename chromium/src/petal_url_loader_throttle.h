@@ -11,17 +11,16 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
-#include <vector>
 
 #include "third_party/blink/public/common/loader/url_loader_throttle.h"
 #include "third_party/blink/public/mojom/loader/resource_load_info.mojom-shared.h"
 
 namespace net {
-class HttpRequestHeaders;
 struct RedirectInfo;
 }  // namespace net
 
 namespace network {
+struct HttpRequestHeadersUpdateParams;
 struct ResourceRequest;
 namespace mojom {
 class URLResponseHead;
@@ -47,9 +46,7 @@ class PetalUrlLoaderThrottle final : public blink::URLLoaderThrottle {
       net::RedirectInfo* redirect_info,
       const network::mojom::URLResponseHead& response_head,
       bool* defer,
-      std::vector<std::string>* to_be_removed_request_headers,
-      net::HttpRequestHeaders* modified_request_headers,
-      net::HttpRequestHeaders* modified_cors_exempt_request_headers) override;
+      network::HttpRequestHeadersUpdateParams* headers_update_params) override;
   void DetachFromCurrentSequence() override;
 
   static std::string_view ResourceTypeToAdblockString(

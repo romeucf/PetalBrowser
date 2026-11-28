@@ -14,6 +14,7 @@
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/keyboard_event_processing_result.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/browser/web_contents_observer.h"
 #include "petal/crates/petal-ffi/src/bridge.rs.h"
 #include "petal/petal_ffi_bridge.h"
 #include "petal/petal_memory_reclaim.h"
@@ -44,6 +45,48 @@ petal::ffi::FfiEngineEvent MakeDelegateEvent(petal::ffi::FfiEventKind kind,
 
 }  // namespace
 
+class PetalWebContentsDelegate::FindObserver final
+    : public content::WebContentsObserver {
+ public:
+  FindObserver(content::WebContents* web_contents,
+               uint64_t bridge_token,
+               uint64_t tab_id,
+               uint64_t generation)
+      : content::WebContentsObserver(web_contents),
+        bridge_token_(bridge_token),
+        tab_id_(tab_id),
+        generation_(generation) {}
+
+  void DidReceiveFindReply(int request_id,
+                           int number_of_matches,
+                           const gfx::Rect& selection_rect,
+                           int active_match_ordinal,
+                           bool final_update) override {
+    DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+    (void)request_id;
+    (void)selection_rect;
+    auto* wc = web_contents();
+    if (!content::BrowserThread::CurrentlyOn(content::BrowserThread::UI) ||
+        (wc != nullptr && wc->IsBeingDestroyed()) || !final_update ||
+        bridge_token_ == 0 || !petal::ffi::is_bridge_token_active(bridge_token_)) {
+      return;
+    }
+    auto ev = MakeDelegateEvent(petal::ffi::FfiEventKind::FindReply,
+                                bridge_token_, tab_id_, generation_);
+    ev.total_matches =
+        number_of_matches > 0 ? static_cast<uint32_t>(number_of_matches) : 0u;
+    ev.match_ordinal = active_match_ordinal > 0
+                           ? static_cast<uint32_t>(active_match_ordinal)
+                           : 0u;
+    petal::ffi::on_engine_event(std::move(ev));
+  }
+
+ private:
+  uint64_t bridge_token_;
+  uint64_t tab_id_;
+  uint64_t generation_;
+};
+
 PetalWebContentsDelegate::PetalWebContentsDelegate(uint64_t tab_id,
                                                    uint64_t bridge_token,
                                                    uint64_t generation)
@@ -51,8 +94,20 @@ PetalWebContentsDelegate::PetalWebContentsDelegate(uint64_t tab_id,
 
 PetalWebContentsDelegate::~PetalWebContentsDelegate() {
   closed_ = true;
+  find_observer_.reset();
   if (bridge_token_)
     UnbindLiveWebContents(bridge_token_, tab_id_, generation_, this);
+}
+
+void PetalWebContentsDelegate::EnsureFindObserver(
+    content::WebContents* source) {
+  if (source == nullptr || source->IsBeingDestroyed()) {
+    return;
+  }
+  if (!find_observer_ || find_observer_->web_contents() != source) {
+    find_observer_ = std::make_unique<FindObserver>(
+        source, bridge_token_, tab_id_, generation_);
+  }
 }
 
 bool PetalWebContentsDelegate::TakeFocus(content::WebContents* source,
@@ -63,6 +118,7 @@ bool PetalWebContentsDelegate::TakeFocus(content::WebContents* source,
       !bridge_token_ || !ffi::is_bridge_token_active(bridge_token_))
     return false;
   BindLiveWebContents(bridge_token_, tab_id_, generation_, this, source);
+  EnsureFindObserver(source);
   auto event = MakeDelegateEvent(ffi::FfiEventKind::ChromeFocusRequested,
                                  bridge_token_, tab_id_, generation_);
   event.flag = reverse;
@@ -89,6 +145,7 @@ PetalWebContentsDelegate::PreHandleKeyboardEvent(
     return Result::NOT_HANDLED;
   }
   BindLiveWebContents(bridge_token_, tab_id_, generation_, this, source);
+  EnsureFindObserver(source);
   auto forwarded = MakeDelegateEvent(ffi::FfiEventKind::ChromeFocusRequested,
                                      bridge_token_, tab_id_, generation_);
   ffi::on_engine_event(std::move(forwarded));
@@ -106,6 +163,7 @@ void PetalWebContentsDelegate::NavigationStateChanged(
     return;
   }
   BindLiveWebContents(bridge_token_, tab_id_, generation_, this, source);
+  EnsureFindObserver(source);
   auto ev = MakeDelegateEvent(petal::ffi::FfiEventKind::NavigationCommitted,
                               bridge_token_, tab_id_, generation_);
   if (source != nullptr) {
@@ -125,6 +183,7 @@ void PetalWebContentsDelegate::LoadingStateChanged(
     return;
   }
   BindLiveWebContents(bridge_token_, tab_id_, generation_, this, source);
+  EnsureFindObserver(source);
   auto ev = MakeDelegateEvent(petal::ffi::FfiEventKind::LoadingStateChanged,
                               bridge_token_, tab_id_, generation_);
   ev.flag = should_show_loading_ui;
@@ -141,6 +200,7 @@ void PetalWebContentsDelegate::CloseContents(content::WebContents* source) {
     return;
   }
   closed_ = true;
+  find_observer_.reset();
   // Always unbind live WebContents / ScopedAccessibilityMode even when the Rust
   // bridge token was already unregistered during shutdown.
   if (bridge_token_ != 0) {
@@ -152,30 +212,6 @@ void PetalWebContentsDelegate::CloseContents(content::WebContents* source) {
   // Copy identifiers by value before enqueuing so teardown cannot UaF.
   auto ev = MakeDelegateEvent(petal::ffi::FfiEventKind::TabDestroyed,
                               bridge_token_, tab_id_, generation_);
-  petal::ffi::on_engine_event(std::move(ev));
-}
-
-void PetalWebContentsDelegate::FindReply(content::WebContents* web_contents,
-                                         int request_id,
-                                         int number_of_matches,
-                                         const gfx::Rect& selection_rect,
-                                         int active_match_ordinal,
-                                         bool final_update) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  (void)request_id;
-  (void)selection_rect;
-  if (!content::BrowserThread::CurrentlyOn(content::BrowserThread::UI) ||
-      closed_ || (web_contents != nullptr && web_contents->IsBeingDestroyed()) ||
-      !final_update || bridge_token_ == 0 ||
-      !petal::ffi::is_bridge_token_active(bridge_token_)) {
-    return;
-  }
-  auto ev = MakeDelegateEvent(petal::ffi::FfiEventKind::FindReply,
-                              bridge_token_, tab_id_, generation_);
-  ev.total_matches =
-      number_of_matches > 0 ? static_cast<uint32_t>(number_of_matches) : 0u;
-  ev.match_ordinal =
-      active_match_ordinal > 0 ? static_cast<uint32_t>(active_match_ordinal) : 0u;
   petal::ffi::on_engine_event(std::move(ev));
 }
 

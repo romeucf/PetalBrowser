@@ -16,7 +16,7 @@ pub enum DesktopPlatform {
 pub struct BrandVersion {
     /// Brand identifier (e.g., `"Chromium"` or `"Not:A-Brand"`).
     pub brand: String,
-    /// Major or full version string (e.g., `"134"` or `"134.0.6998.88"`).
+    /// Major or full version string (e.g., `"159"` or `"159.0.8154.34"`).
     pub version: String,
 }
 
@@ -55,29 +55,29 @@ pub const FORBIDDEN_UA_MARKERS: &[&str] = &[
     "QtWebEngine",
 ];
 
-const CHROMIUM_MAJOR_VERSION: &str = "134";
-const CHROMIUM_FULL_VERSION: &str = "134.0.6998.88";
+const CHROMIUM_MAJOR_VERSION: &str = "159";
+const CHROMIUM_FULL_VERSION: &str = "159.0.8154.34";
 
 /// Policy helpers for standard desktop `User-Agent` metadata and hardware video decode flags.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UserAgentPolicy;
 
 impl UserAgentPolicy {
-    /// Returns standard `Chromium` `134` desktop metadata matching `embedder_support::GetUserAgentMetadata()`.
+    /// Returns standard `Chromium` `159` desktop metadata matching `embedder_support::GetUserAgentMetadata()`.
     pub fn standard_desktop_metadata(platform: DesktopPlatform) -> UserAgentMetadataDto {
         let (user_agent, platform_name, platform_version) = match platform {
             DesktopPlatform::Windows => (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.6998.88 Safari/537.36",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.34 Safari/537.36",
                 "Windows",
                 "10.0.0",
             ),
             DesktopPlatform::MacOs => (
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.6998.88 Safari/537.36",
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.34 Safari/537.36",
                 "macOS",
                 "15.0.0",
             ),
             DesktopPlatform::Linux => (
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.6998.88 Safari/537.36",
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.34 Safari/537.36",
                 "Linux",
                 "6.8.0",
             ),
@@ -167,7 +167,7 @@ mod tests {
             let meta = UserAgentPolicy::standard_desktop_metadata(platform);
             assert!(!meta.mobile);
             assert!(!meta.wow64);
-            assert!(meta.user_agent.contains("Chrome/134.0.6998.88"));
+            assert!(meta.user_agent.contains("Chrome/159.0.8154.34"));
             assert!(!UserAgentPolicy::contains_forbidden_markers(&meta));
         }
 
@@ -191,13 +191,13 @@ mod tests {
     #[test]
     fn forbidden_markers_detected_case_insensitively_across_fields() {
         let mut meta = UserAgentPolicy::standard_desktop_metadata(DesktopPlatform::Windows);
-        meta.user_agent.push_str(" headlesschrome/134");
+        meta.user_agent.push_str(" headlesschrome/159");
         assert!(UserAgentPolicy::contains_forbidden_markers(&meta));
 
         let mut brand_meta = UserAgentPolicy::standard_desktop_metadata(DesktopPlatform::Linux);
         brand_meta.brands.push(BrandVersion {
             brand: "cef".to_owned(),
-            version: "134".to_owned(),
+            version: "159".to_owned(),
         });
         assert!(UserAgentPolicy::contains_forbidden_markers(&brand_meta));
 

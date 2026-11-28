@@ -35,7 +35,7 @@ Configure these under **GitHub Repository -> Settings -> Secrets and variables -
 | :--- | :--- | :--- |
 | `SCCACHE_BUCKET` | `petal-sccache` | Cloudflare R2 bucket name |
 | `SCCACHE_ENDPOINT` | `https://<ACCOUNT_ID>.r2.cloudflarestorage.com` | Cloudflare R2 S3-compatible endpoint |
-| `CHROMIUM_TAG` | `134.0.6998.88` | Pinned upstream Chromium tag synced via `--no-history` |
+| `CHROMIUM_TAG` | `159.0.8154.34` | Pinned upstream Chromium tag synced via `--no-history` |
 | `WINDOWS_CONTENT_RUNNER` | `warp-windows-2022-x64-16x` (default: `self-hosted`) | Runner label for Windows `//content` builds |
 | `LINUX_CONTENT_RUNNER` | `warp-ubuntu-latest-x64-16x` (default: `self-hosted`) | Runner label for Linux `//content` builds |
 | `MACOS_CONTENT_RUNNER` | `macos-15-xlarge` (default: `macos-15-xlarge`) | Runner label for macOS arm64 `//content` builds |

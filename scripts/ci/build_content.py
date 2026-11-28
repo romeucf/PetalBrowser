@@ -29,7 +29,7 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_DIR = REPO_ROOT / "chromium" / "config"
 EMBEDDER_SRC_DIR = REPO_ROOT / "chromium" / "src"
-DEFAULT_CHROMIUM_TAG = "134.0.6998.88"
+DEFAULT_CHROMIUM_TAG = "159.0.8154.34"
 
 VALID_TARGETS = ("windows-x64", "linux-x64", "macos-arm64")
 VALID_SCCACHE_RW_MODES = frozenset({"READ_ONLY", "READ_WRITE"})
@@ -39,13 +39,14 @@ REQUIRED_GN_ASSERTIONS = (
     ("use_partition_alloc = true", "PartitionAlloc preservation"),
     ("use_partition_alloc_as_malloc = true", "PartitionAlloc as malloc"),
     ("v8_enable_pointer_compression = true", "V8 pointer compression"),
-    ("skia_use_graphite = true", "Skia Graphite backend"),
+    ("skia_use_dawn = true", "Skia Graphite Dawn backend"),
     ("enable_rust = true", "Rust static library support for petal_ffi"),
     ("enable_extensions = false", "Section 5C: extensions disabled"),
     ("enable_pdf = false", "Section 5C: PDF renderer disabled"),
     ("enable_print_preview = false", "Section 5C: Print Preview disabled"),
     ("enable_reporting = false", "Section 5C: reporting/telemetry disabled"),
     ("enable_background_mode = false", "Section 5C: post-close background mode disabled"),
+    ("disable_fieldtrial_testing_config = true", "Section 5C: field trial testing config disabled"),
 )
 
 ALLOWED_BUILD_GN_DEPS = frozenset(
@@ -165,7 +166,10 @@ def validate_embedder_build_gn(build_gn_path: Path = EMBEDDER_SRC_DIR / "BUILD.g
             )
 
     for lineno, line in enumerate(text.splitlines(), start=1):
-        if line.lstrip().startswith("#"):
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            continue
+        if re.match(r"^\s*assert_no_deps\s*=\s*\[\s*\"//chrome/\*\"\s*\]\s*$", line):
             continue
         if re.search(r'["\']\s*//chrome(?:/|:)', line):
             errors.append(f"Forbidden //chrome GN dependency at chromium/src/BUILD.gn:{lineno}")

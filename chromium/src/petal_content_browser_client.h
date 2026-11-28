@@ -12,7 +12,7 @@
 #include <vector>
 
 #include "base/files/file_path.h"
-#include "base/memory/memory_pressure_listener.h"
+#include "base/memory/memory_pressure_level.h"
 #include "content/public/browser/content_browser_client.h"
 #include "petal/include/petal_content_abi.h"
 #include "petal/petal_memory_reclaim.h"
@@ -29,6 +29,7 @@ namespace content {
 class BrowserContext;
 class BrowserMainParts;
 class RenderProcessHost;
+class SecurityPrincipal;
 class SiteInstance;
 class WebContents;
 }  // namespace content
@@ -108,11 +109,12 @@ class PetalContentBrowserClient final : public content::ContentBrowserClient {
   // Hook 4 (Prompt 3.2): Adaptive site isolation balancing process security
   // against Petal's 192 / 427 / 437 MB PSS targets.
   // ---------------------------------------------------------------------------
-  bool ShouldUseProcessPerSite(content::BrowserContext* browser_context,
-                               const GURL& site_url) override;
+  bool ShouldUseProcessPerSite(
+      content::BrowserContext* browser_context,
+      const content::SecurityPrincipal& security_principal) override;
   bool ShouldLockProcessToSite(content::BrowserContext* browser_context,
                                const GURL& effective_url) override;
-  bool IsStrictSiteIsolationEnabled() override;
+  bool ShouldEnableStrictSiteIsolation() override;
 
   // ---------------------------------------------------------------------------
   // Hook 5 (Section 5C): Permanently disable Privacy Sandbox (Topics, FLEDGE /
@@ -121,11 +123,10 @@ class PetalContentBrowserClient final : public content::ContentBrowserClient {
   // ---------------------------------------------------------------------------
   bool IsPrivacySandboxReportingDestinationAttested(
       content::BrowserContext* browser_context,
-      const url::Origin& destination_origin,
-      content::PrivacySandboxInvokingAPI invoking_api) override;
+      const url::Origin& destination_origin) override;
 
   // ---------------------------------------------------------------------------
-  // Hook 6 (Prompt 1.2 / 3.1 / 3.3): Propagate audited Chromium 134 //content
+  // Hook 6 (Prompt 1.2 / 3.1 / 3.3): Propagate audited Chromium 159 //content
   // switches (`--js-flags`, `--renderer-process-limit`, UMA zero-copy, Skia
   // Graphite, `BackForwardCache`, `SpareRendererForSitePerProcess` disablement)
   // and enforce native //content `WebPreferences` (`hyperlink_auditing_enabled = false`).
@@ -146,14 +147,14 @@ class PetalContentBrowserClient final : public content::ContentBrowserClient {
   // `MemoryPressureListener` + `PartitionAlloc::MemoryReclaimer::ReclaimAll()`
   // and expose the active/hidden `cc::ManagedMemoryPolicy`.
   // ---------------------------------------------------------------------------
-  void OnMemoryPressure(
-      base::MemoryPressureListener::MemoryPressureLevel level) const;
+  void OnMemoryPressure(base::MemoryPressureLevel level) const;
 
   cc::ManagedMemoryPolicy SelectTileMemoryPolicy(bool is_visible) const;
 
   const PetalBrowserClientConfig& config() const { return config_; }
 
  private:
+  bool IsSensitiveOrIsolatedHost(const std::string& host) const;
   bool IsSensitiveOrIsolatedOrigin(const GURL& url) const;
 
   PetalBrowserClientConfig config_;
