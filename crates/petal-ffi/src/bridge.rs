@@ -672,6 +672,50 @@ pub mod ffi {
             source_url: &str,
             resource_type: &str,
         ) -> FfiThrottleDecision;
+
+        /// Enqueues a UI task whose captured destructor re-entrantly calls `PostTaskToChannel`,
+        /// then executes `shutdown()` to verify `CloseUiTaskChannel` drops queued tasks outside
+        /// `ui_channel_->mutex` without self-deadlock.
+        fn simulate_ui_channel_reentrant_destructor_on_shutdown_for_test(
+            self: Pin<&mut PetalHostBridge>,
+        ) -> bool;
+
+        /// Spawns concurrent C++ IO threads hammering `PostTaskToChannel`, `on_url_throttle_check`,
+        /// and `ffi_on_adblock_check_request` while the UI thread races `pump_ui_tasks`,
+        /// `destroy_tab`, and `shutdown`. Returns total IO iterations completed cleanly.
+        fn simulate_concurrent_io_race_with_tab_close_and_shutdown_for_test(
+            self: Pin<&mut PetalHostBridge>,
+            tab_id: u64,
+            iterations: u32,
+        ) -> u32;
+
+        /// Marshals an IO->UI task for `tab_id`, destroys `tab_id` BEFORE pumping UI tasks,
+        /// then pumps `pump_ui_tasks` and verifies C++ drops the stale marshaled tab event.
+        fn simulate_stale_io_marshal_after_tab_close_for_test(
+            self: Pin<&mut PetalHostBridge>,
+            tab_id: u64,
+        ) -> usize;
+
+        /// Spawns a C++ worker thread attempting off-UI-thread `runtime_info()` and
+        /// `simulate_adblock_check_request_for_test()` calls, verifying both fail closed
+        /// and increment `ui_thread_violation_count()`.
+        fn simulate_wrong_thread_runtime_info_for_test(self: &PetalHostBridge) -> bool;
+
+        /// Queues multiple UI tasks where Task 1 invokes `shutdown()`, then calls
+        /// `pump_ui_tasks()` and returns the executed task count (MUST equal 1, never
+        /// running or miscounting tasks queued behind shutdown).
+        fn simulate_mid_pump_shutdown_cancels_remaining_tasks_for_test(
+            self: Pin<&mut PetalHostBridge>,
+        ) -> usize;
+
+        /// Constructs a real `std::unique_ptr<PetalHostBridge>`, spawns two C++ IO worker
+        /// threads hammering `PostTaskToChannel`, `ffi_on_adblock_check_request`,
+        /// `on_url_throttle_check`, and `is_bridge_token_active`, and destroys (`delete`s)
+        /// the bridge on the UI thread WHILE both IO threads are still actively running.
+        fn simulate_io_race_across_bridge_destruction_for_test(
+            options: &FfiRuntimeOptions,
+            iterations: u32,
+        ) -> u32;
     }
 
     extern "Rust" {

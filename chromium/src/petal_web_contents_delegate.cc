@@ -50,6 +50,7 @@ PetalWebContentsDelegate::PetalWebContentsDelegate(uint64_t tab_id,
     : tab_id_(tab_id), bridge_token_(bridge_token), generation_(generation) {}
 
 PetalWebContentsDelegate::~PetalWebContentsDelegate() {
+  closed_ = true;
   if (bridge_token_)
     UnbindLiveWebContents(bridge_token_, tab_id_, generation_, this);
 }
@@ -57,7 +58,9 @@ PetalWebContentsDelegate::~PetalWebContentsDelegate() {
 bool PetalWebContentsDelegate::TakeFocus(content::WebContents* source,
                                          bool reverse) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  if (!bridge_token_ || !ffi::is_bridge_token_active(bridge_token_))
+  if (!content::BrowserThread::CurrentlyOn(content::BrowserThread::UI) ||
+      closed_ || (source != nullptr && source->IsBeingDestroyed()) ||
+      !bridge_token_ || !ffi::is_bridge_token_active(bridge_token_))
     return false;
   BindLiveWebContents(bridge_token_, tab_id_, generation_, this, source);
   auto event = MakeDelegateEvent(ffi::FfiEventKind::ChromeFocusRequested,
@@ -75,7 +78,9 @@ PetalWebContentsDelegate::PreHandleKeyboardEvent(
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
   using Result = content::KeyboardEventProcessingResult;
   using Type = blink::WebInputEvent::Type;
-  if ((event.GetType() != Type::kRawKeyDown && event.GetType() != Type::kKeyDown) ||
+  if (!content::BrowserThread::CurrentlyOn(content::BrowserThread::UI) ||
+      closed_ || (source != nullptr && source->IsBeingDestroyed()) ||
+      (event.GetType() != Type::kRawKeyDown && event.GetType() != Type::kKeyDown) ||
       event.windows_key_code != ui::VKEY_F6 ||
       (event.GetModifiers() & (blink::WebInputEvent::kControlKey |
                                blink::WebInputEvent::kAltKey |
@@ -95,7 +100,9 @@ void PetalWebContentsDelegate::NavigationStateChanged(
     content::InvalidateTypes changed_flags) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
   (void)changed_flags;
-  if (bridge_token_ == 0 || !petal::ffi::is_bridge_token_active(bridge_token_)) {
+  if (!content::BrowserThread::CurrentlyOn(content::BrowserThread::UI) ||
+      closed_ || (source != nullptr && source->IsBeingDestroyed()) ||
+      bridge_token_ == 0 || !petal::ffi::is_bridge_token_active(bridge_token_)) {
     return;
   }
   BindLiveWebContents(bridge_token_, tab_id_, generation_, this, source);
@@ -112,7 +119,9 @@ void PetalWebContentsDelegate::LoadingStateChanged(
     content::WebContents* source,
     bool should_show_loading_ui) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  if (bridge_token_ == 0 || !petal::ffi::is_bridge_token_active(bridge_token_)) {
+  if (!content::BrowserThread::CurrentlyOn(content::BrowserThread::UI) ||
+      closed_ || (source != nullptr && source->IsBeingDestroyed()) ||
+      bridge_token_ == 0 || !petal::ffi::is_bridge_token_active(bridge_token_)) {
     return;
   }
   BindLiveWebContents(bridge_token_, tab_id_, generation_, this, source);
@@ -125,10 +134,21 @@ void PetalWebContentsDelegate::LoadingStateChanged(
 void PetalWebContentsDelegate::CloseContents(content::WebContents* source) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
   (void)source;
+  if (!content::BrowserThread::CurrentlyOn(content::BrowserThread::UI)) {
+    return;
+  }
+  if (closed_) {
+    return;
+  }
+  closed_ = true;
+  // Always unbind live WebContents / ScopedAccessibilityMode even when the Rust
+  // bridge token was already unregistered during shutdown.
+  if (bridge_token_ != 0) {
+    UnbindLiveWebContents(bridge_token_, tab_id_, generation_, this);
+  }
   if (bridge_token_ == 0 || !petal::ffi::is_bridge_token_active(bridge_token_)) {
     return;
   }
-  UnbindLiveWebContents(bridge_token_, tab_id_, generation_, this);
   // Copy identifiers by value before enqueuing so teardown cannot UaF.
   auto ev = MakeDelegateEvent(petal::ffi::FfiEventKind::TabDestroyed,
                               bridge_token_, tab_id_, generation_);
@@ -142,10 +162,11 @@ void PetalWebContentsDelegate::FindReply(content::WebContents* web_contents,
                                          int active_match_ordinal,
                                          bool final_update) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  (void)web_contents;
   (void)request_id;
   (void)selection_rect;
-  if (!final_update || bridge_token_ == 0 ||
+  if (!content::BrowserThread::CurrentlyOn(content::BrowserThread::UI) ||
+      closed_ || (web_contents != nullptr && web_contents->IsBeingDestroyed()) ||
+      !final_update || bridge_token_ == 0 ||
       !petal::ffi::is_bridge_token_active(bridge_token_)) {
     return;
   }
@@ -162,6 +183,9 @@ void PetalWebContentsDelegate::EvictTilesWhenHidden(
     content::WebContents* source,
     bool freeze_page) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (!content::BrowserThread::CurrentlyOn(content::BrowserThread::UI)) {
+    return;
+  }
   EvictHiddenTabTilesAndReclaim(source, freeze_page);
 }
 

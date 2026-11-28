@@ -468,6 +468,7 @@ fn next_actor_message(
     conn: &mut Connection,
     pending_writes: &mut Vec<StorageWriteOp>,
     batch_deadline: &mut Option<Instant>,
+    max_retained_capacity: usize,
 ) -> Option<ActorMessage> {
     loop {
         let Some(deadline) = *batch_deadline else {
@@ -475,14 +476,14 @@ fn next_actor_message(
         };
         let now = Instant::now();
         if now >= deadline {
-            let _ = commit_write_batch(conn, pending_writes);
+            let _ = commit_write_batch(conn, pending_writes, max_retained_capacity);
             *batch_deadline = None;
             continue;
         }
         match rx.recv_timeout(deadline.saturating_duration_since(now)) {
             Ok(msg) => return Some(msg),
             Err(RecvTimeoutError::Timeout) => {
-                let _ = commit_write_batch(conn, pending_writes);
+                let _ = commit_write_batch(conn, pending_writes, max_retained_capacity);
                 *batch_deadline = None;
             }
             Err(RecvTimeoutError::Disconnected) => return None,
@@ -507,12 +508,17 @@ fn run_actor_loop(
     };
     let _ = init_tx.send(Ok(pragmas));
 
-    let mut pending_writes: Vec<StorageWriteOp> = Vec::with_capacity(config.max_batch_ops);
+    let max_retained_capacity = config.max_batch_ops.max(1);
+    let mut pending_writes: Vec<StorageWriteOp> = Vec::with_capacity(max_retained_capacity);
     let mut batch_deadline: Option<Instant> = None;
 
-    while let Some(msg) =
-        next_actor_message(rx, &mut conn, &mut pending_writes, &mut batch_deadline)
-    {
+    while let Some(msg) = next_actor_message(
+        rx,
+        &mut conn,
+        &mut pending_writes,
+        &mut batch_deadline,
+        max_retained_capacity,
+    ) {
         affinity.assert_same_thread();
 
         match msg {
@@ -522,7 +528,8 @@ fn run_actor_loop(
                 }
                 pending_writes.push(op);
                 if pending_writes.len() >= config.max_batch_ops {
-                    let _ = commit_write_batch(&mut conn, &mut pending_writes);
+                    let _ =
+                        commit_write_batch(&mut conn, &mut pending_writes, max_retained_capacity);
                     batch_deadline = None;
                 }
             }
@@ -532,13 +539,14 @@ fn run_actor_loop(
                 }
                 pending_writes.extend(ops);
                 if pending_writes.len() >= config.max_batch_ops {
-                    let _ = commit_write_batch(&mut conn, &mut pending_writes);
+                    let _ =
+                        commit_write_batch(&mut conn, &mut pending_writes, max_retained_capacity);
                     batch_deadline = None;
                 }
             }
             ActorMessage::Flush { sync_fts, reply } => {
-                let res =
-                    commit_write_batch(&mut conn, &mut pending_writes).and_then(|committed| {
+                let res = commit_write_batch(&mut conn, &mut pending_writes, max_retained_capacity)
+                    .and_then(|committed| {
                         batch_deadline = None;
                         let indexed = if sync_fts {
                             drain_all_fts(&mut conn)?
@@ -556,15 +564,16 @@ fn run_actor_loop(
                 let _ = reply.send(maintain_omnibox_fts_incremental(&mut conn, max_items));
             }
             ActorMessage::Read { op, reply } => {
-                let res = commit_write_batch(&mut conn, &mut pending_writes).and_then(|_| {
-                    batch_deadline = None;
-                    handle_read(&conn, op)
-                });
+                let res = commit_write_batch(&mut conn, &mut pending_writes, max_retained_capacity)
+                    .and_then(|_| {
+                        batch_deadline = None;
+                        handle_read(&conn, op)
+                    });
                 let _ = reply.send(res);
             }
             ActorMessage::Shutdown { reply } => {
-                let res =
-                    commit_write_batch(&mut conn, &mut pending_writes).and_then(|committed| {
+                let res = commit_write_batch(&mut conn, &mut pending_writes, max_retained_capacity)
+                    .and_then(|committed| {
                         let indexed = drain_all_fts(&mut conn)?;
                         let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
                         Ok(FlushStats {
@@ -578,26 +587,40 @@ fn run_actor_loop(
         }
     }
 
-    let _ = commit_write_batch(&mut conn, &mut pending_writes);
+    let _ = commit_write_batch(&mut conn, &mut pending_writes, max_retained_capacity);
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
 }
 
 fn commit_write_batch(
     conn: &mut Connection,
     pending: &mut Vec<StorageWriteOp>,
+    max_retained_capacity: usize,
 ) -> Result<usize, StorageError> {
     if pending.is_empty() {
         return Ok(0);
     }
 
-    let ops = std::mem::take(pending);
-    let count = ops.len();
+    let count = pending.len();
     let tx = conn
         .transaction()
         .map_err(|err| StorageError::Io(format!("WAL batch begin transaction failed: {err}")))?;
 
-    for op in ops {
-        apply_write_op(&tx, op)?;
+    let mut apply_err: Option<StorageError> = None;
+    for op in pending.drain(..) {
+        if let Err(err) = apply_write_op(&tx, op) {
+            apply_err = Some(err);
+            break;
+        }
+    }
+
+    // Reclaim oversized buffers from bulk imports while preserving the steady-state
+    // `max_retained_capacity` working buffer across 500 ms WAL commits.
+    if pending.capacity() > max_retained_capacity {
+        pending.shrink_to(max_retained_capacity);
+    }
+
+    if let Some(err) = apply_err {
+        return Err(err);
     }
 
     tx.commit()
@@ -816,4 +839,71 @@ fn query_all_bookmarks(conn: &Connection) -> Result<Vec<BookmarkRecord>, Storage
         out.push(item.map_err(|err| StorageError::Io(format!("bookmark row decode: {err}")))?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commit_write_batch_retains_preallocated_buffer_capacity() {
+        let dir = std::env::temp_dir().join(format!(
+            "petal_storage_actor_cap_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let db_path = dir.join("batch_cap.db");
+
+        {
+            let (mut conn, pragmas) =
+                open_connection(&DbTarget::File(db_path)).expect("file WAL sqlite open");
+            assert_eq!(pragmas.hard_heap_limit, 4_194_304);
+            assert_eq!(pragmas.mmap_size, 0);
+
+            let mut pending: Vec<StorageWriteOp> = Vec::with_capacity(MAX_WRITE_BATCH_OPS);
+            let initial_cap = pending.capacity();
+            assert!(initial_cap >= MAX_WRITE_BATCH_OPS);
+
+            for i in 0..3u32 {
+                pending.push(StorageWriteOp::SetMetadata {
+                    key: format!("petal.test.key.{i}"),
+                    value: format!("v{i}"),
+                });
+                let committed = commit_write_batch(&mut conn, &mut pending, MAX_WRITE_BATCH_OPS)
+                    .expect("batch commit");
+                assert_eq!(committed, 1);
+                assert!(pending.is_empty());
+                assert_eq!(
+                    pending.capacity(),
+                    initial_cap,
+                    "WAL write batch buffer must retain its preallocated capacity across steady commits"
+                );
+            }
+
+            // Simulate a large bulk WriteBatch spike (e.g., bookmark/history import) and verify
+            // commit_write_batch shrinks the oversized backing buffer back down to MAX_WRITE_BATCH_OPS.
+            let bulk_count = MAX_WRITE_BATCH_OPS * 16;
+            pending.extend((0..bulk_count).map(|i| StorageWriteOp::SetMetadata {
+                key: format!("petal.bulk.key.{i}"),
+                value: format!("bulk-{i}"),
+            }));
+            let spike_cap = pending.capacity();
+            assert!(spike_cap >= bulk_count);
+
+            let committed_bulk = commit_write_batch(&mut conn, &mut pending, MAX_WRITE_BATCH_OPS)
+                .expect("bulk batch commit");
+            assert_eq!(committed_bulk, bulk_count);
+            assert!(pending.is_empty());
+            assert!(
+                pending.capacity() <= MAX_WRITE_BATCH_OPS,
+                "post-spike capacity {} must shrink back to <= {} to prevent Browser USS high-water-mark retention (was {})",
+                pending.capacity(),
+                MAX_WRITE_BATCH_OPS,
+                spike_cap,
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

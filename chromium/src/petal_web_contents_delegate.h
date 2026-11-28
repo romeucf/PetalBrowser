@@ -57,6 +57,7 @@ class PetalWebContentsDelegate final : public content::WebContentsDelegate {
   uint64_t tab_id_;
   uint64_t bridge_token_;
   uint64_t generation_;
+  bool closed_ = false;
 };
 
 }  // namespace petal

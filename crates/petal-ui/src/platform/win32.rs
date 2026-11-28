@@ -17,8 +17,8 @@ use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPAR
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection,
     CreatePen, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawFocusRect, DrawTextW,
-    EndPaint, FillRect, HBITMAP, HDC, InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID,
-    RGBQUAD, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    EndPaint, FillRect, HBITMAP, HDC, HGDIOBJ, InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT,
+    PS_SOLID, RGBQUAD, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Accessibility::NotifyWinEvent;
@@ -90,6 +90,8 @@ struct SharedWindowState {
     requested_web_tree: Option<TabId>,
     strip_dc: HDC,
     strip_bitmap: HBITMAP,
+    strip_old_bitmap: HGDIOBJ,
+    last_bitmap_delete_ok: bool,
     strip_width_px: u32,
     strip_height_px: u32,
     client_width_px: u32,
@@ -112,6 +114,8 @@ impl SharedWindowState {
             requested_web_tree: None,
             strip_dc: ptr::null_mut(),
             strip_bitmap: ptr::null_mut(),
+            strip_old_bitmap: ptr::null_mut(),
+            last_bitmap_delete_ok: true,
             strip_width_px: width_px,
             strip_height_px: CHROME_STRIP_HEIGHT_PX,
             client_width_px: width_px,
@@ -147,11 +151,19 @@ impl SharedWindowState {
     }
 
     fn release_gdi(&mut self) {
-        if !self.strip_bitmap.is_null() {
-            // SAFETY: `strip_bitmap` was created by `CreateDIBSection` on this thread.
+        // Restore the DC's original stock 1x1 bitmap BEFORE deleting our DIB section so
+        // `DeleteObject` reclaims `strip_bitmap` synchronously per Win32 GDI contract.
+        if !self.strip_dc.is_null() && !self.strip_old_bitmap.is_null() {
+            // SAFETY: `strip_old_bitmap` was returned by `SelectObject` on `strip_dc` on this thread.
             unsafe {
-                DeleteObject(self.strip_bitmap.cast());
+                SelectObject(self.strip_dc, self.strip_old_bitmap);
             }
+            self.strip_old_bitmap = ptr::null_mut();
+        }
+        if !self.strip_bitmap.is_null() {
+            // SAFETY: `strip_bitmap` is deselected from `strip_dc` and owned by this thread.
+            let deleted = unsafe { DeleteObject(self.strip_bitmap.cast()) };
+            self.last_bitmap_delete_ok = deleted != 0;
             self.strip_bitmap = ptr::null_mut();
         }
         if !self.strip_dc.is_null() {
@@ -203,6 +215,8 @@ impl Win32ChromeWindow {
                 "viewport {width_px}x{height_px} must be >= 1x{CHROME_STRIP_HEIGHT_PX}"
             )));
         }
+        let w_i32 = to_i32(width_px)?;
+        let h_i32 = to_i32(height_px)?;
 
         ensure_window_class()?;
 
@@ -215,9 +229,6 @@ impl Win32ChromeWindow {
         } else {
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN
         };
-
-        let w_i32 = to_i32(width_px)?;
-        let h_i32 = to_i32(height_px)?;
 
         // SAFETY: `CLASS_NAME_UTF16` is registered once via `ensure_window_class`,
         // `title_utf16` is null-terminated, and `state_raw` stays alive until `Drop`.
@@ -410,9 +421,20 @@ impl Win32ChromeWindow {
             .checked_mul(strip_height_px as usize)
             .and_then(|px| px.checked_mul(4))
             .ok_or_else(|| UiError::InvalidGeometry("DIB strip size overflow".to_owned()))?;
+        // Validate Win32 GDI signed dimensions BEFORE releasing the active DIB or allocating a DC
+        // so invalid geometry never destroys the live strip or leaks an `HDC`.
+        let width_i32 = to_i32(width_px)?;
+        let height_i32 = to_i32(strip_height_px)?;
+        if width_i32 <= 0 || height_i32 <= 0 {
+            return Err(UiError::InvalidGeometry(format!(
+                "DIB strip dimensions {width_px}x{strip_height_px} must be positive"
+            )));
+        }
 
         let mut state = self.state.borrow_mut();
         state.release_gdi();
+        self.dib_bits = ptr::null_mut();
+        self.dib_bytes = 0;
 
         // SAFETY: Creating a CPU-only memory DC and top-down 32bpp BGRA DIB section.
         let dc = unsafe { CreateCompatibleDC(ptr::null_mut()) };
@@ -425,9 +447,9 @@ impl Win32ChromeWindow {
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: u32::try_from(size_of::<BITMAPINFOHEADER>()).unwrap_or(40),
-                biWidth: to_i32(width_px)?,
+                biWidth: width_i32,
                 // Negative height selects a top-down DIB matching screen coordinates.
-                biHeight: -to_i32(strip_height_px)?,
+                biHeight: -height_i32,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB,
@@ -459,8 +481,11 @@ impl Win32ChromeWindow {
         };
 
         if bitmap.is_null() || bits_ptr.is_null() {
-            // SAFETY: `dc` is valid and must be deleted on failure.
+            // SAFETY: Clean up any partially allocated bitmap and the memory DC on failure.
             unsafe {
+                if !bitmap.is_null() {
+                    DeleteObject(bitmap.cast());
+                }
                 DeleteDC(dc);
             }
             return Err(UiError::WindowCreationFailed(
@@ -468,13 +493,24 @@ impl Win32ChromeWindow {
             ));
         }
 
-        // SAFETY: Selecting `bitmap` into `dc` on the owning thread.
-        unsafe {
-            SelectObject(dc, bitmap.cast());
+        // SAFETY: Selecting `bitmap` into `dc` on the owning thread and preserving the stock bitmap
+        // so `release_gdi` can deselect `bitmap` before `DeleteObject`.
+        let old_bitmap = unsafe { SelectObject(dc, bitmap.cast()) };
+        let hgdi_error = ptr::without_provenance_mut::<c_void>(usize::MAX);
+        if old_bitmap.is_null() || old_bitmap == hgdi_error {
+            // SAFETY: Selection failed; `bitmap` is not selected into `dc`, so deleting both is safe.
+            unsafe {
+                DeleteObject(bitmap.cast());
+                DeleteDC(dc);
+            }
+            return Err(UiError::WindowCreationFailed(
+                "SelectObject failed for strip DIB".to_owned(),
+            ));
         }
 
         state.strip_dc = dc;
         state.strip_bitmap = bitmap;
+        state.strip_old_bitmap = old_bitmap;
         state.strip_width_px = width_px;
         state.strip_height_px = strip_height_px;
         self.dib_bits = bits_ptr.cast::<u8>();
@@ -652,6 +688,23 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
                 "viewport {width_px}x{height_px} must be >= 1x{CHROME_STRIP_HEIGHT_PX}"
             )));
         }
+        let _ = to_i32(width_px)?;
+        let _ = to_i32(height_px)?;
+
+        let strip_h = if self.last_show_bookmarks_bar {
+            CHROME_STRIP_HEIGHT_PX + BOOKMARKS_BAR_HEIGHT_PX
+        } else {
+            CHROME_STRIP_HEIGHT_PX
+        };
+        let needs_dib_rebuild = {
+            let state = self.state.borrow();
+            state.strip_bitmap.is_null()
+                || state.strip_width_px != width_px
+                || state.strip_height_px != strip_h
+        };
+        if needs_dib_rebuild {
+            self.rebuild_strip_dib(width_px, strip_h)?;
+        }
 
         self.width_px = width_px;
         self.height_px = height_px;
@@ -660,13 +713,6 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
             state.client_width_px = width_px;
             state.client_height_px = height_px;
         }
-
-        let strip_h = if self.last_show_bookmarks_bar {
-            CHROME_STRIP_HEIGHT_PX + BOOKMARKS_BAR_HEIGHT_PX
-        } else {
-            CHROME_STRIP_HEIGHT_PX
-        };
-        self.rebuild_strip_dib(width_px, strip_h)?;
         self.sync_child_container(self.last_show_bookmarks_bar, self.last_showing_native_home);
         Ok(())
     }
@@ -674,7 +720,13 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
     fn render(&mut self, model: &ChromeViewModel) -> Result<TabStripLayout, UiError> {
         self.guard.assert_same_thread();
         let strip_h = model.chrome_height_px();
-        if strip_h != self.state.borrow().strip_height_px {
+        let needs_dib_rebuild = {
+            let state = self.state.borrow();
+            state.strip_bitmap.is_null()
+                || state.strip_width_px != self.width_px
+                || state.strip_height_px != strip_h
+        };
+        if needs_dib_rebuild {
             self.rebuild_strip_dib(self.width_px, strip_h)?;
         }
 
@@ -1511,5 +1563,131 @@ mod tests {
             win.framebuffer_bytes(),
             1920 * (CHROME_WITH_BOOKMARKS_HEIGHT_PX as usize) * 4
         );
+    }
+
+    #[test]
+    fn win32_strip_dib_release_reclaims_gdi_bitmap_and_private_working_set() {
+        let mut win = Win32ChromeWindow::new("Petal DIB Reclaim Test", 1920, 1080, false)
+            .expect("hidden Win32ChromeWindow should create cleanly");
+        let model = sample_model(true, false);
+        win.render(&model).expect("initial 98px render");
+
+        // Verify original stock bitmap handle is tracked and height-only resize reuses the DIB.
+        let stable_bitmap = win.state.borrow().strip_bitmap;
+        assert!(
+            !win.state.borrow().strip_old_bitmap.is_null(),
+            "original stock bitmap must be preserved for Win32 GDI deselection"
+        );
+        win.set_viewport_size(1920, 900)
+            .expect("height-only resize must succeed");
+        assert_eq!(
+            win.state.borrow().strip_bitmap,
+            stable_bitmap,
+            "height-only resize must reuse the existing top-strip DIB without reallocation"
+        );
+        win.set_viewport_size(1920, 1080)
+            .expect("restore viewport height");
+
+        let before = petal_metrics::sample_current_process()
+            .expect("win32 PROCESS_MEMORY_COUNTERS_EX2 sample");
+
+        let mut failed_bitmap_deletes = 0usize;
+        for step in 0..64u32 {
+            assert!(
+                !win.state.borrow().strip_bitmap.is_null(),
+                "active DIB bitmap must be non-null"
+            );
+
+            // Alternate width so every iteration must replace the 1920x98 (~735 KiB) DIB section.
+            let next_width = if step % 2 == 0 { 1924 } else { 1920 };
+            win.set_viewport_size(next_width, 1080)
+                .expect("viewport resize must succeed");
+            if !win.state.borrow().last_bitmap_delete_ok {
+                failed_bitmap_deletes += 1;
+            }
+            win.render(&model)
+                .expect("render must touch newly allocated DIB pages");
+        }
+
+        let after = petal_metrics::sample_current_process()
+            .expect("win32 PROCESS_MEMORY_COUNTERS_EX2 sample after resizes");
+        let pws_delta_bytes = after
+            .private_working_set_bytes
+            .saturating_sub(before.private_working_set_bytes);
+        let commit_delta_bytes = after
+            .private_commit_bytes
+            .saturating_sub(before.private_commit_bytes);
+        eprintln!(
+            "[win32-dib-reclaim] iterations=64 failed_deletes={failed_bitmap_deletes} \
+             pws_before_mib={:.2} pws_after_mib={:.2} pws_delta_mib={:.2} \
+             commit_delta_mib={:.2}",
+            petal_metrics::bytes_to_mib(before.private_working_set_bytes),
+            petal_metrics::bytes_to_mib(after.private_working_set_bytes),
+            petal_metrics::bytes_to_mib(pws_delta_bytes),
+            petal_metrics::bytes_to_mib(commit_delta_bytes),
+        );
+
+        assert_eq!(
+            failed_bitmap_deletes, 0,
+            "old strip HBITMAP must be deselected before DeleteObject so DeleteObject succeeds synchronously"
+        );
+        // 64 x ~735 KiB = ~45.9 MiB if leaked; reclaimed path must stay well under 4 MiB delta.
+        assert!(
+            commit_delta_bytes < 4 * 1024 * 1024,
+            "private commit grew by {:.2} MiB across 64 strip DIB resizes (expected < 4.00 MiB)",
+            petal_metrics::bytes_to_mib(commit_delta_bytes),
+        );
+    }
+
+    #[test]
+    fn win32_rebuild_strip_dib_rejects_overflow_without_leaking_or_destroying_active_dib() {
+        let mut win = Win32ChromeWindow::new("Petal DIB Overflow Guard", 1280, 720, false)
+            .expect("hidden Win32ChromeWindow should create cleanly");
+        let orig_dc = win.state.borrow().strip_dc;
+        let orig_bitmap = win.state.borrow().strip_bitmap;
+        let orig_bytes = win.framebuffer_bytes();
+        assert!(!orig_dc.is_null());
+        assert!(!orig_bitmap.is_null());
+        assert_eq!(orig_bytes, 1280 * (CHROME_STRIP_HEIGHT_PX as usize) * 4);
+
+        // Width exceeding `i32::MAX` must fail validation BEFORE tearing down the active DIB or
+        // allocating a memory DC (preventing an `HDC` leak on error).
+        let err = win
+            .rebuild_strip_dib(u32::MAX, CHROME_STRIP_HEIGHT_PX)
+            .expect_err("i32-overflow width must be rejected");
+        assert!(matches!(err, UiError::InvalidGeometry(_)));
+        assert_eq!(win.state.borrow().strip_dc, orig_dc);
+        assert_eq!(win.state.borrow().strip_bitmap, orig_bitmap);
+        assert_eq!(win.framebuffer_bytes(), orig_bytes);
+
+        // Public `set_viewport_size` must also reject i32-overflow width or height atomically
+        // without corrupting stored dimensions or breaking subsequent `render` calls.
+        let err_w = win
+            .set_viewport_size(u32::MAX, 720)
+            .expect_err("set_viewport_size must reject i32-overflow width");
+        assert!(matches!(err_w, UiError::InvalidGeometry(_)));
+        let err_h = win
+            .set_viewport_size(1280, u32::MAX)
+            .expect_err("set_viewport_size must reject i32-overflow height");
+        assert!(matches!(err_h, UiError::InvalidGeometry(_)));
+        assert_eq!(win.width_px, 1280);
+        assert_eq!(win.height_px, 720);
+        assert_eq!(win.state.borrow().client_width_px, 1280);
+        assert_eq!(win.state.borrow().client_height_px, 720);
+        assert_eq!(win.state.borrow().strip_dc, orig_dc);
+        assert_eq!(win.state.borrow().strip_bitmap, orig_bitmap);
+        let model = sample_model(false, false);
+        win.render(&model)
+            .expect("render must continue succeeding after rejected set_viewport_size");
+
+        // Constructor must also reject i32-overflow dimensions upfront without leaking state.
+        assert!(matches!(
+            Win32ChromeWindow::new("Petal Overflow New W", u32::MAX, 720, false),
+            Err(UiError::InvalidGeometry(_))
+        ));
+        assert!(matches!(
+            Win32ChromeWindow::new("Petal Overflow New H", 1280, u32::MAX, false),
+            Err(UiError::InvalidGeometry(_))
+        ));
     }
 }

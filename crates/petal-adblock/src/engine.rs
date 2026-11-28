@@ -12,8 +12,8 @@ use petal_core::{FilterAction, FilterEngine, FilterRequest};
 
 use crate::FLATBUFFERS_MMAP_BUDGET_BYTES;
 use crate::bundle::{
-    AdblockError, CompileOptions, FilterListInput, compile_filter_lists, load_and_verify_dat_files,
-    verify_dat_signature,
+    AdblockError, CompileOptions, FilterListInput, compile_filter_lists,
+    load_and_verify_prefixed_dat_files, verify_dat_signature,
 };
 use crate::shields::ShieldExemptionSet;
 
@@ -131,15 +131,17 @@ impl AdblockEngine {
         Self::from_unverified_dat_bytes(dat_bytes)
     }
 
-    /// Loads `.dat` and `.sig` files from disk, verifies the `Ed25519` signature, and
-    /// deserializes the precompiled `FlatBuffers` filter set.
+    /// Loads `.dat` and `.sig` files from disk, verifies the `Ed25519` signature in a single
+    /// domain-prefixed buffer (eliminating a duplicate ~10.34 MiB peak allocation during startup),
+    /// and deserializes the precompiled `FlatBuffers` filter set.
     pub fn from_verified_files(
         dat_path: &Path,
         sig_path: &Path,
         verifying_key: &VerifyingKey,
     ) -> Result<Self, AdblockError> {
-        let dat_bytes = load_and_verify_dat_files(dat_path, sig_path, verifying_key)?;
-        Self::from_unverified_dat_bytes(&dat_bytes)
+        let (prefixed_buf, payload_offset) =
+            load_and_verify_prefixed_dat_files(dat_path, sig_path, verifying_key)?;
+        Self::from_unverified_dat_bytes(&prefixed_buf[payload_offset..])
     }
 
     /// Deserializes precompiled `adblock-rust` 0.13.x `.dat` bytes without signature checks.

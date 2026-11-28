@@ -16,8 +16,8 @@
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/common/content_switches.h"
+#include "petal/petal_ffi_bridge.h"
 #include "petal/petal_url_loader_throttle.h"
-#include "petal/petal_web_contents_delegate.h"
 #include "services/network/public/cpp/resource_request.h"
 #include "url/gurl.h"
 #include "url/origin.h"
@@ -241,10 +241,9 @@ PetalContentBrowserClient::CreateURLLoaderThrottles(
       if (last_url.is_valid()) {
         document_url = last_url.spec();
       }
-      if (auto* delegate =
-              static_cast<PetalWebContentsDelegate*>(wc->GetDelegate())) {
-        tab_id = delegate->tab_id();
-      }
+      // RTTI-free `WebContentsUserData` lookup avoids unchecked `static_cast`
+      // on DevTools or internal `WebContents` with non-Petal delegates.
+      tab_id = LookupBoundTabId(wc);
     }
   }
 

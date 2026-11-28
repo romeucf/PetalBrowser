@@ -8,7 +8,7 @@
 //! 3. `PRAGMA hard_heap_limit = 4194304;` is verified immediately via `PRAGMA hard_heap_limit;`.
 
 use petal_core::StorageError;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 /// Mandatory `SQLite` page size in bytes (4 KiB).
 pub const SQLITE_PAGE_SIZE: u32 = 4096;
@@ -153,9 +153,21 @@ pub fn query_pragma_audit(conn: &Connection) -> Result<PragmaAuditReport, Storag
     let hard_heap_limit: i64 = conn
         .query_row("PRAGMA hard_heap_limit;", [], |row| row.get(0))
         .map_err(|err| StorageError::Io(format!("PRAGMA hard_heap_limit query failed: {err}")))?;
-    let mmap_size: i64 = conn
+    let mmap_size_opt: Option<i64> = conn
         .query_row("PRAGMA mmap_size;", [], |row| row.get(0))
+        .optional()
         .map_err(|err| StorageError::Io(format!("PRAGMA mmap_size query failed: {err}")))?;
+    let mmap_size = match mmap_size_opt {
+        Some(value) => value,
+        // SQLite returns zero rows for `PRAGMA mmap_size;` on `:memory:` connections
+        // because there is no backing file descriptor to map (effectively 0 bytes mapped).
+        None if journal_mode.eq_ignore_ascii_case("memory") => 0,
+        None => {
+            return Err(StorageError::Io(
+                "PRAGMA mmap_size query returned no rows on file-backed database".to_owned(),
+            ));
+        }
+    };
 
     Ok(PragmaAuditReport {
         sqlite_version,

@@ -123,6 +123,7 @@ pub struct ContentEngineAdapter {
     event_callback: Option<EngineEventCallback>,
     draining: bool,
     shut_down: bool,
+    shutdown_event_dispatched: bool,
     last_seen_overflow_drops: u64,
     stale_tab_events_rejected: u64,
     auxiliary_events_observed: u64,
@@ -183,6 +184,7 @@ impl ContentEngineAdapter {
             event_callback: None,
             draining: false,
             shut_down: false,
+            shutdown_event_dispatched: false,
             last_seen_overflow_drops: 0,
             stale_tab_events_rejected: 0,
             auxiliary_events_observed: 0,
@@ -294,11 +296,16 @@ impl ContentEngineAdapter {
 
         let processed = raw_events.len();
         let mut dispatch_queue = Vec::with_capacity(processed);
+        let mut saw_engine_shutdown = false;
 
         for raw in &raw_events {
             if !self.accept_event_generation(raw) {
                 self.stale_tab_events_rejected += 1;
                 continue;
+            }
+            if raw.kind == FfiEventKind::EngineShutdown {
+                saw_engine_shutdown = true;
+                self.shutdown_event_dispatched = true;
             }
             if let Some(engine_event) = convert_ffi_event(raw) {
                 dispatch_queue.push(engine_event);
@@ -327,6 +334,17 @@ impl ContentEngineAdapter {
                 for tab in vanished_tabs {
                     dispatch_queue.push(EngineEvent::TabDestroyed { tab });
                 }
+            }
+        }
+
+        // If shutdown completed before this drain, clear any remaining tab tracking in Phase 1
+        // (before Phase 2 user callbacks can panic) and synthesize `EngineShutdown` if it was
+        // dropped by bounded-queue overflow.
+        if self.shut_down {
+            self.live_tabs.clear();
+            if !self.shutdown_event_dispatched && !saw_engine_shutdown {
+                self.shutdown_event_dispatched = true;
+                dispatch_queue.push(EngineEvent::EngineShutdown);
             }
         }
 
@@ -492,6 +510,103 @@ impl ContentEngineAdapter {
         ffi::simulate_global_adblock_check_for_test(request_url, source_url, resource_type)
     }
 
+    /// Exercises a queued C++ `UiTaskChannel` task whose captured destructor re-entrantly calls
+    /// `PostTaskToChannel` during `shutdown()`, verifying zero mutex self-deadlock.
+    pub fn simulate_ui_channel_reentrant_destructor_on_shutdown_for_test(&mut self) -> bool {
+        self.affinity.assert_same_thread();
+        let ok = self.bridge.as_mut().is_some_and(
+            PetalHostBridge::simulate_ui_channel_reentrant_destructor_on_shutdown_for_test,
+        );
+        self.shut_down = true;
+        self.registration.unregister();
+        self.drain_events();
+        ok
+    }
+
+    /// Runs concurrent C++ IO worker threads hammering `PostTaskToChannel`, `on_url_throttle_check`,
+    /// and `ffi_on_adblock_check_request` while the UI thread races `pump_ui_tasks`, `destroy_tab`,
+    /// and `shutdown`.
+    pub fn simulate_concurrent_io_race_with_tab_close_and_shutdown_for_test(
+        &mut self,
+        tab: TabId,
+        iterations: u32,
+    ) -> u32 {
+        self.affinity.assert_same_thread();
+        let completed = self.bridge.as_mut().map_or(0, |bridge| {
+            bridge.simulate_concurrent_io_race_with_tab_close_and_shutdown_for_test(
+                tab.get(),
+                iterations,
+            )
+        });
+        self.shut_down = true;
+        self.registration.unregister();
+        self.drain_events();
+        completed
+    }
+
+    /// Marshals a C++ IO->UI task for `tab`, closes `tab` before pumping UI tasks, and drains
+    /// events to verify C++ drops stale marshaled tab tasks cleanly.
+    pub fn simulate_stale_io_marshal_after_tab_close_for_test(&mut self, tab: TabId) -> usize {
+        self.affinity.assert_same_thread();
+        let pumped = self.bridge.as_mut().map_or(0, |bridge| {
+            bridge.simulate_stale_io_marshal_after_tab_close_for_test(tab.get())
+        });
+        self.drain_events();
+        pumped
+    }
+
+    /// Spawns a C++ worker thread attempting off-UI-thread `runtime_info()` and
+    /// `simulate_adblock_check_request_for_test()` calls, verifying both fail closed.
+    pub fn simulate_wrong_thread_runtime_info_for_test(&self) -> bool {
+        self.affinity.assert_same_thread();
+        self.bridge
+            .as_ref()
+            .is_some_and(PetalHostBridge::simulate_wrong_thread_runtime_info_for_test)
+    }
+
+    /// Queues multiple C++ UI tasks where Task 1 triggers `shutdown()`, pumps the UI task
+    /// queue, and returns the exact count of tasks executed (MUST equal 1).
+    pub fn simulate_mid_pump_shutdown_cancels_remaining_tasks_for_test(&mut self) -> usize {
+        self.affinity.assert_same_thread();
+        let executed = self.bridge.as_mut().map_or(0, |bridge| {
+            bridge.simulate_mid_pump_shutdown_cancels_remaining_tasks_for_test()
+        });
+        self.shut_down = true;
+        self.registration.unregister();
+        self.drain_events();
+        executed
+    }
+
+    /// Runs a standalone C++ `PetalHostBridge` whose heap object is deleted (`~PetalHostBridge`)
+    /// on the UI thread WHILE two C++ IO worker threads actively hammer `PostTaskToChannel`,
+    /// `ffi_on_adblock_check_request`, `on_url_throttle_check`, and `is_bridge_token_active`.
+    pub fn simulate_io_race_across_bridge_destruction_for_test(
+        config: &FfiRuntimeConfig,
+        iterations: u32,
+    ) -> u32 {
+        let (mut registration, _event_rx) = BridgeRegistration::allocate();
+        registration.set_throttle_handler(Some(Arc::new(|url, _src, _res| {
+            if url.contains("tracker.invalid") {
+                FfiThrottleDecision::Cancel
+            } else {
+                FfiThrottleDecision::Proceed
+            }
+        })));
+        let ffi_options = FfiRuntimeOptions {
+            bridge_token: registration.token(),
+            http_cache_dir: config.http_cache_dir.clone(),
+            memory_cache_cap_bytes: config.memory_cache_cap_bytes,
+            incognito_ram_cache_cap_bytes: INCOGNITO_RAM_CACHE_MAX_BYTES,
+            max_renderer_pool_slots: DEFAULT_MAX_RENDERER_POOL_SLOTS,
+            enable_skia_graphite: config.enable_skia_graphite,
+            v8_pointer_compression: config.v8_pointer_compression,
+        };
+        let completed =
+            ffi::simulate_io_race_across_bridge_destruction_for_test(&ffi_options, iterations);
+        registration.unregister();
+        completed
+    }
+
     fn bridge_ref(&self) -> Result<&PetalHostBridge, EngineError> {
         self.bridge.as_ref().ok_or_else(|| {
             EngineError::BackendUnavailable("PetalHostBridge UniquePtr is null".to_owned())
@@ -542,6 +657,7 @@ impl Drop for ContentEngineAdapter {
         // can enqueue into a dying MPSC receiver.
         self.registration.unregister();
         if !self.shut_down
+            && self.affinity.check().is_ok()
             && let Some(bridge) = self.bridge.as_mut()
         {
             let _ = bridge.shutdown();
@@ -557,6 +673,7 @@ impl EngineAdapter for ContentEngineAdapter {
     fn set_web_accessibility(&mut self, tab: TabId, enabled: bool) -> Result<(), EngineError> {
         self.affinity.assert_same_thread();
         let result = self.bridge_pin()?.set_web_accessibility(tab.get(), enabled);
+        self.drain_events();
         status_to_result(result.status, tab, &result.error_message)
     }
 
@@ -567,6 +684,7 @@ impl EngineAdapter for ContentEngineAdapter {
             reverse.is_some(),
             reverse.unwrap_or(false),
         );
+        self.drain_events();
         status_to_result(result.status, tab, &result.error_message)
     }
 
@@ -879,11 +997,18 @@ impl EngineAdapter for ContentEngineAdapter {
 
     fn shutdown(&mut self) -> Result<(), EngineError> {
         self.affinity.assert_same_thread();
+        // Fail-close all concurrent `BrowserThread::IO` throttle/adblock checks BEFORE
+        // C++ begins tearing down tabs, renderers, and `WebContents`, while keeping the
+        // MPSC channel open long enough for C++ to enqueue final teardown events.
+        self.registration.begin_shutdown();
         let res = self.bridge_pin()?.shutdown();
         self.shut_down = true;
+        // Unregister immediately AFTER C++ shutdown enqueues teardown events and BEFORE
+        // draining user callbacks: a panicking user callback cannot leak a live token,
+        // and already-buffered events remain readable from `self.event_rx`.
+        self.registration.unregister();
         self.drain_events();
         self.live_tabs.clear();
-        self.registration.unregister();
         status_to_result(res.status, TabId::new(0), &res.error_message)
     }
 }

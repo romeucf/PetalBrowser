@@ -87,48 +87,53 @@ mod platform {
 
     #[allow(unsafe_code)]
     extern "C" fn on_memory_pressure_event(ctx: *mut c_void) {
-        if ctx.is_null() {
-            return;
-        }
-        // SAFETY: `ctx` is a valid `Arc<MacOsSensorState>` pointer retained for the lifetime of
-        // the dispatch source until `on_memory_pressure_cancel` releases it.
-        let state = unsafe { &*ctx.cast::<MacOsSensorState>() };
-        let source = state.source.load(Ordering::Acquire);
-        if source.is_null() {
-            return;
-        }
-        // SAFETY: `source` is a live `dispatch_source_t` owned by this sensor.
-        let flags = unsafe { dispatch_source_get_data(source) };
-        let level = classify_macos_memory_pressure_flags(flags);
-        let prev = decode_level(
-            state
-                .current_level
-                .swap(encode_level(level), Ordering::AcqRel),
-        );
-        if level != prev {
-            if let Some(active) = level {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if ctx.is_null() {
+                return;
+            }
+            // SAFETY: `ctx` is a valid `Arc<MacOsSensorState>` pointer retained for the lifetime of
+            // the dispatch source until `on_memory_pressure_cancel` releases it.
+            let state = unsafe { &*ctx.cast::<MacOsSensorState>() };
+            let source = state.source.load(Ordering::Acquire);
+            if source.is_null() {
+                return;
+            }
+            // SAFETY: `source` is a live `dispatch_source_t` owned by this sensor.
+            let flags = unsafe { dispatch_source_get_data(source) };
+            let level = classify_macos_memory_pressure_flags(flags);
+            let prev = decode_level(
+                state
+                    .current_level
+                    .swap(encode_level(level), Ordering::AcqRel),
+            );
+            if level != prev
+                && let Some(active) = level
+            {
                 let _ = state.tx.try_send(active);
             }
-        }
+        }));
     }
 
     #[allow(unsafe_code)]
     extern "C" fn on_memory_pressure_cancel(ctx: *mut c_void) {
-        if ctx.is_null() {
-            return;
-        }
-        // SAFETY: `ctx` was created via `Arc::into_raw` when configuring the dispatch source and
-        // is reclaimed exactly once here when `libdispatch` invokes the cancel handler.
-        let state = unsafe { Arc::from_raw(ctx.cast::<MacOsSensorState>()) };
-        state.running.store(false, Ordering::Release);
-        let (lock, cvar) = &state.cancel_done;
-        {
-            let mut done = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *done = true;
-        }
-        cvar.notify_all();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if ctx.is_null() {
+                return;
+            }
+            // SAFETY: `ctx` was created via `Arc::into_raw` when configuring the dispatch source and
+            // is reclaimed exactly once here when `libdispatch` invokes the cancel handler.
+            let state = unsafe { Arc::from_raw(ctx.cast::<MacOsSensorState>()) };
+            state.source.store(ptr::null_mut(), Ordering::Release);
+            state.running.store(false, Ordering::Release);
+            let (lock, cvar) = &state.cancel_done;
+            {
+                let mut done = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *done = true;
+            }
+            cvar.notify_all();
+        }));
     }
 
     /// macOS `libdispatch` memory pressure sensor backed by `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`.

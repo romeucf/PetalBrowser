@@ -301,3 +301,34 @@ fn local_html_json_export_import_and_sessions() {
     store.shutdown().expect("shutdown store 1");
     store2.shutdown().expect("shutdown store 2");
 }
+
+#[test]
+fn in_memory_storage_handle_applies_and_verifies_mandatory_pragmas() {
+    let store = StorageHandle::open_in_memory().expect("open in-memory SQLite storage actor");
+    let audit = store.audit_pragmas().expect("query in-memory PRAGMAs");
+
+    assert_eq!(audit.page_size, SQLITE_PAGE_SIZE);
+    assert_eq!(audit.synchronous, 1);
+    assert_eq!(audit.cache_size, SQLITE_CACHE_SIZE_KIB);
+    assert_eq!(audit.temp_store, 1);
+    assert_eq!(audit.locking_mode.to_ascii_lowercase(), "exclusive");
+    assert_eq!(audit.hard_heap_limit, SQLITE_HARD_HEAP_LIMIT_BYTES);
+    assert_eq!(audit.mmap_size, SQLITE_MMAP_SIZE_BYTES);
+    audit
+        .validate(false)
+        .expect("in-memory PRAGMA audit passes");
+
+    store
+        .enqueue_write(StorageWriteOp::SetMetadata {
+            key: "mem_probe".to_owned(),
+            value: "ok".to_owned(),
+        })
+        .expect("enqueue metadata");
+    let flushed = store.flush(true).expect("flush in-memory writes");
+    assert_eq!(flushed.committed_ops, 1);
+    assert_eq!(
+        store.get_metadata("mem_probe").expect("read metadata"),
+        Some("ok".to_owned())
+    );
+    store.shutdown().expect("clean in-memory shutdown");
+}

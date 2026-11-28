@@ -6,6 +6,7 @@
 
 use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use adblock::Engine;
@@ -32,6 +33,7 @@ pub const ED25519_SECRET_KEY_LEN: usize = 32;
 pub const ED25519_SIGNATURE_LEN: usize = 64;
 
 const SIGNING_DOMAIN_PREFIX: &[u8] = b"petal-adblock-dat-v1\0";
+const SIGNING_HEADER_LEN: usize = SIGNING_DOMAIN_PREFIX.len() + 8;
 
 /// Errors produced during filter compilation, `Ed25519` signing/verification, or `.dat` loading.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -345,6 +347,85 @@ pub fn write_signed_bundle(
     Ok(())
 }
 
+/// Reads `.sig` first, verifies its header and `.dat` file length before reading `.dat`,
+/// then loads `.dat` into a single domain-prefixed buffer and verifies `Ed25519` in place
+/// without allocating a second full copy of the `.dat` payload (~10.34 MiB peak saving).
+///
+/// Returns `(prefixed_buffer, payload_offset)` where `&prefixed_buffer[payload_offset..]`
+/// is the verified raw `.dat` payload.
+pub(crate) fn load_and_verify_prefixed_dat_files(
+    dat_path: &Path,
+    sig_path: &Path,
+    verifying_key: &VerifyingKey,
+) -> Result<(Vec<u8>, usize), AdblockError> {
+    let mut sig_bytes = Vec::with_capacity(BUNDLE_SIG_LEN + 1);
+    fs::File::open(sig_path)
+        .map_err(|err| AdblockError::Io(format!("open {}: {err}", sig_path.display())))?
+        .take((BUNDLE_SIG_LEN + 1) as u64)
+        .read_to_end(&mut sig_bytes)
+        .map_err(|err| AdblockError::Io(format!("read {}: {err}", sig_path.display())))?;
+    let envelope = SignatureEnvelope::from_bytes(&sig_bytes)?;
+
+    let mut file = fs::File::open(dat_path)
+        .map_err(|err| AdblockError::Io(format!("open {}: {err}", dat_path.display())))?;
+    let metadata_len = file
+        .metadata()
+        .map_err(|err| AdblockError::Io(format!("metadata {}: {err}", dat_path.display())))?
+        .len();
+    if envelope.dat_len != metadata_len {
+        return Err(AdblockError::InvalidSignatureFormat(format!(
+            "dat length mismatch: envelope records {}, actual {}",
+            envelope.dat_len, metadata_len
+        )));
+    }
+
+    let expected_dat_len = usize::try_from(envelope.dat_len)
+        .map_err(|_| AdblockError::InvalidSignatureFormat("dat length overflow".to_owned()))?;
+    let total_len = SIGNING_HEADER_LEN
+        .checked_add(expected_dat_len)
+        .ok_or_else(|| {
+            AdblockError::InvalidSignatureFormat("signing buffer length overflow".to_owned())
+        })?;
+
+    let mut buf = vec![0u8; total_len];
+    buf[..SIGNING_DOMAIN_PREFIX.len()].copy_from_slice(SIGNING_DOMAIN_PREFIX);
+    buf[SIGNING_DOMAIN_PREFIX.len()..SIGNING_HEADER_LEN]
+        .copy_from_slice(&envelope.dat_len.to_le_bytes());
+
+    if let Err(err) = file.read_exact(&mut buf[SIGNING_HEADER_LEN..]) {
+        if err.kind() == std::io::ErrorKind::UnexpectedEof {
+            return Err(AdblockError::InvalidSignatureFormat(format!(
+                "dat length mismatch: envelope records {}, file truncated during read",
+                envelope.dat_len
+            )));
+        }
+        return Err(AdblockError::Io(format!(
+            "read {}: {err}",
+            dat_path.display()
+        )));
+    }
+
+    // Probe one trailing byte on the stack so concurrent file growth is rejected without
+    // ever triggering a `Vec` reallocation/doubling of the ~10.34 MiB payload buffer.
+    let mut trailing = [0u8; 1];
+    let extra = file
+        .read(&mut trailing)
+        .map_err(|err| AdblockError::Io(format!("read {}: {err}", dat_path.display())))?;
+    if extra != 0 {
+        return Err(AdblockError::InvalidSignatureFormat(format!(
+            "dat length mismatch: envelope records {}, file grew during read",
+            envelope.dat_len
+        )));
+    }
+
+    let signature = Signature::from_bytes(&envelope.signature_bytes);
+    verifying_key
+        .verify_strict(&buf, &signature)
+        .map_err(|_| AdblockError::SignatureVerificationFailed)?;
+
+    Ok((buf, SIGNING_HEADER_LEN))
+}
+
 /// Reads `.dat` and `.sig` files from disk and verifies the `Ed25519` signature before
 /// returning the verified `.dat` payload.
 pub fn load_and_verify_dat_files(
@@ -352,12 +433,10 @@ pub fn load_and_verify_dat_files(
     sig_path: &Path,
     verifying_key: &VerifyingKey,
 ) -> Result<Vec<u8>, AdblockError> {
-    let dat_bytes = fs::read(dat_path)
-        .map_err(|err| AdblockError::Io(format!("read {}: {err}", dat_path.display())))?;
-    let sig_bytes = fs::read(sig_path)
-        .map_err(|err| AdblockError::Io(format!("read {}: {err}", sig_path.display())))?;
-    verify_dat_signature(&dat_bytes, &sig_bytes, verifying_key)?;
-    Ok(dat_bytes)
+    let (mut buf, payload_offset) =
+        load_and_verify_prefixed_dat_files(dat_path, sig_path, verifying_key)?;
+    buf.drain(..payload_offset);
+    Ok(buf)
 }
 
 /// Generates a fresh `Ed25519` signing key using the OS cryptographic RNG (`getrandom`).
@@ -445,4 +524,84 @@ pub fn parse_verifying_key_bytes(raw: &[u8]) -> Result<VerifyingKey, AdblockErro
     let bytes = decode_32_byte_key(raw, "verifying key")?;
     VerifyingKey::from_bytes(&bytes)
         .map_err(|err| AdblockError::InvalidKey(format!("invalid Ed25519 point: {err}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_buffer_prefixed_file_verify_matches_wire_format_and_rejects_mismatches() {
+        let dir = std::env::temp_dir().join(format!(
+            "petal_adblock_prefixed_verify_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let dat_path = dir.join("filters.dat");
+        let sig_path = dir.join("filters.dat.sig");
+        let signing_key = SigningKey::from_bytes(&[0x55u8; 32]);
+        let verifying_key = signing_key.verifying_key();
+
+        let bundle = compile_and_sign(
+            vec![FilterListInput::standard("||ads.example.invalid^$script\n")],
+            CompileOptions::default(),
+            &signing_key,
+        )
+        .expect("compile_and_sign");
+        write_signed_bundle(&dat_path, &sig_path, &bundle).expect("write bundle");
+
+        // 1. Single-buffer prefixed load matches `build_signing_message` byte-for-byte with exact length.
+        let (prefixed, offset) =
+            load_and_verify_prefixed_dat_files(&dat_path, &sig_path, &verifying_key)
+                .expect("prefixed file verification must succeed");
+        assert_eq!(offset, SIGNING_HEADER_LEN);
+        assert_eq!(
+            prefixed.capacity(),
+            prefixed.len(),
+            "single-buffer prefixed read must not over-allocate or reallocate/double the Vec"
+        );
+        assert_eq!(prefixed, build_signing_message(&bundle.dat_bytes));
+        assert_eq!(&prefixed[offset..], bundle.dat_bytes.as_slice());
+
+        // 2. Public `load_and_verify_dat_files` strips the header in place and returns exact payload.
+        let loaded = load_and_verify_dat_files(&dat_path, &sig_path, &verifying_key)
+            .expect("load_and_verify_dat_files must succeed");
+        assert_eq!(loaded, bundle.dat_bytes);
+
+        // 3. Truncated/extended `.dat` file is rejected by metadata length check before reading payload.
+        let truncated_path = dir.join("truncated.dat");
+        fs::write(
+            &truncated_path,
+            &bundle.dat_bytes[..bundle.dat_bytes.len() - 1],
+        )
+        .expect("write truncated dat");
+        assert!(matches!(
+            load_and_verify_prefixed_dat_files(&truncated_path, &sig_path, &verifying_key),
+            Err(AdblockError::InvalidSignatureFormat(_))
+        ));
+
+        // 4. Same-length tampered `.dat` file fails strict Ed25519 verification.
+        let mut tampered = bundle.dat_bytes;
+        let mid = tampered.len() / 2;
+        tampered[mid] ^= 0x01;
+        let tampered_path = dir.join("tampered.dat");
+        fs::write(&tampered_path, &tampered).expect("write tampered dat");
+        assert_eq!(
+            load_and_verify_prefixed_dat_files(&tampered_path, &sig_path, &verifying_key),
+            Err(AdblockError::SignatureVerificationFailed)
+        );
+
+        // 5. Oversized `.sig` file is rejected after reading at most `BUNDLE_SIG_LEN + 1` bytes.
+        let oversized_sig_path = dir.join("oversized.dat.sig");
+        fs::write(&oversized_sig_path, vec![0xAAu8; BUNDLE_SIG_LEN * 4])
+            .expect("write oversized sig");
+        assert!(matches!(
+            load_and_verify_prefixed_dat_files(&dat_path, &oversized_sig_path, &verifying_key),
+            Err(AdblockError::InvalidSignatureFormat(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -116,11 +116,22 @@ class PetalHostBridge final {
       rust::Str request_url,
       rust::Str source_url,
       rust::Str resource_type) const;
+  bool simulate_ui_channel_reentrant_destructor_on_shutdown_for_test();
+  uint32_t simulate_concurrent_io_race_with_tab_close_and_shutdown_for_test(
+      uint64_t tab_id,
+      uint32_t iterations);
+  size_t simulate_stale_io_marshal_after_tab_close_for_test(uint64_t tab_id);
+  bool simulate_wrong_thread_runtime_info_for_test() const;
+  size_t simulate_mid_pump_shutdown_cancels_remaining_tasks_for_test();
+
+  // Bounded depth for locally queued IO->UI marshaled tasks (matches Rust MPSC bound).
+  static constexpr size_t kMaxUiTaskQueueDepth = 1024;
 
   // Thread-safe cross-thread UI task channel shared weakly with IO workers so
   // off-thread callers NEVER hold a raw `PetalHostBridge*` during teardown.
   struct UiTaskChannel {
     std::atomic<bool> alive{true};
+    std::atomic<uint64_t> dropped_tasks{0};
     std::mutex mutex;
     std::deque<std::function<void()>> queue;
   };
@@ -168,6 +179,7 @@ class PetalHostBridge final {
   };
 
   bool CheckUiThread() const;
+  void CloseUiTaskChannel();
   void EmitEvent(FfiEngineEvent event) const;
   FfiEngineEvent MakeBaseEvent(FfiEventKind kind,
                                uint64_t tab_id,
@@ -224,6 +236,10 @@ FfiThrottleDecision simulate_global_adblock_check_for_test(
     rust::Str request_url,
     rust::Str source_url,
     rust::Str resource_type);
+
+uint32_t simulate_io_race_across_bridge_destruction_for_test(
+    const FfiRuntimeOptions& options,
+    uint32_t iterations);
 
 }  // namespace petal::ffi
 

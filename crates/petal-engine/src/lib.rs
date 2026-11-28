@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use petal_core::chromium_flags::{ChromiumFlagConfig, FlagAuditError, build_chromium_flags};
 use petal_core::{
     CreateTabRequest, EngineAdapter, EngineBackendKind, EngineError, EngineEventCallback,
     FindInPageOptions, FindInPageResult, HTTP_MEMORY_CACHE_DEFAULT_BYTES,
@@ -20,24 +21,26 @@ use petal_ffi::{
 /// Minimum fraction of Chromium integration that must stay outside core patches (>95%).
 pub const PUBLIC_SURFACE_INTEGRATION_MIN_RATIO: f64 = 0.95;
 
-/// Canonical Chromium `//content` startup flags enforcing Bloat Exclusion (Section 5C),
-/// Skia Graphite, and zero speculative background network activity.
+/// Canonical Chromium 134 `//content`-active base startup flags enforcing Skia Graphite,
+/// `SpareRendererForSitePerProcess` disablement (eliminating 30–50 MB idle spare renderer PSS),
+/// and Section 5C `//content` feature exclusions.
+///
+/// Mirrors `petal_core::chromium_flags::PERMANENTLY_DISABLED_FEATURES` and
+/// `chromium/src/petal_content_browser_client.cc::kPermanentlyDisabledFeatures` with zero
+/// `//chrome`-only silently-ignored switches.
 pub const REQUIRED_CONTENT_FLAGS: &[&str] = &[
     "--enable-skia-graphite",
-    "--disable-background-networking",
-    "--disable-client-side-phishing-detection",
-    "--disable-component-update",
-    "--disable-default-apps",
-    "--disable-domain-reliability",
-    "--disable-features=PrivacySandboxAdsAPIsOverride,TopicsAPI,InterestGroupStorage,Fledge,AttributionReporting,PreloadMediaEngagementData,Prerender2,OptimizationHints,AutofillServerCommunication",
-    "--disable-field-trial-config",
-    "--disable-preconnect",
-    "--disable-sync",
-    "--dns-prefetch-disable",
-    "--metrics-recording-only",
-    "--no-first-run",
-    "--no-pings",
+    "--disable-features=SpareRendererForSitePerProcess,Prerender2,PrivacySandboxAdsAPIsOverride,BrowsingTopics,InterestGroupStorage,Fledge,ConversionMeasurement,AttributionReporting",
 ];
+
+/// Synthesizes and self-audits the full Chromium 134 `//content` startup flag vector
+/// (including `--renderer-process-limit`, `--js-flags`, `BackForwardCache`, UMA zero-copy,
+/// Skia Graphite, and `SpareRendererForSitePerProcess` disablement) for `config`.
+pub fn build_audited_content_flags(
+    config: &ChromiumFlagConfig,
+) -> Result<Vec<String>, FlagAuditError> {
+    build_chromium_flags(config)
+}
 
 /// Validates and constructs an [`FfiRuntimeConfig`] honoring the 8–16 MiB `MemoryCache` cap.
 pub fn build_runtime_config(
@@ -364,5 +367,64 @@ mod tests {
         assert_eq!(engine.active_renderer_count(), 1);
         engine.shutdown().expect("clean shutdown");
         assert_eq!(engine.active_renderer_count(), 0);
+    }
+
+    #[test]
+    fn required_content_flags_disable_spare_renderer_and_use_verified_content_switches_only() {
+        use petal_core::chromium_flags::{
+            PERMANENTLY_DISABLED_FEATURES, TargetOs, VERIFIED_CHROMIUM_134_SWITCHES,
+            VERIFIED_DISABLED_FEATURES, audit_chromium_flags,
+        };
+
+        let mut found_disable_features = false;
+        for flag in REQUIRED_CONTENT_FLAGS {
+            let stripped = flag
+                .strip_prefix("--")
+                .expect("every flag must start with --");
+            let (switch_name, value) = match stripped.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (stripped, None),
+            };
+            assert!(
+                VERIFIED_CHROMIUM_134_SWITCHES.contains(&switch_name),
+                "REQUIRED_CONTENT_FLAGS contains unverified or //chrome-only switch `{flag}`"
+            );
+            if switch_name == "disable-features" {
+                found_disable_features = true;
+                let disabled: Vec<&str> = value
+                    .expect("--disable-features must carry a value")
+                    .split(',')
+                    .collect();
+                assert!(
+                    disabled.contains(&"SpareRendererForSitePerProcess"),
+                    "REQUIRED_CONTENT_FLAGS must disable SpareRendererForSitePerProcess to prevent 30-50 MB idle PSS regression"
+                );
+                assert_eq!(
+                    disabled, PERMANENTLY_DISABLED_FEATURES,
+                    "REQUIRED_CONTENT_FLAGS must match PERMANENTLY_DISABLED_FEATURES 1:1"
+                );
+                for feat in &disabled {
+                    assert!(
+                        VERIFIED_DISABLED_FEATURES.contains(feat),
+                        "unverified disabled feature `{feat}` in REQUIRED_CONTENT_FLAGS"
+                    );
+                }
+            }
+        }
+        assert!(
+            found_disable_features,
+            "REQUIRED_CONTENT_FLAGS must include --disable-features=..."
+        );
+
+        let cfg = ChromiumFlagConfig::for_ram_gib(TargetOs::Windows, 8, false);
+        let full_flags =
+            build_audited_content_flags(&cfg).expect("audited content flags must build cleanly");
+        audit_chromium_flags(&full_flags, &cfg).expect("full flags must pass chromium flag audit");
+        for required in REQUIRED_CONTENT_FLAGS {
+            assert!(
+                full_flags.iter().any(|f| f == required),
+                "full audited flag vector missing required base flag `{required}`"
+            );
+        }
     }
 }

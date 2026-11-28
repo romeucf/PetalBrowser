@@ -33,6 +33,9 @@ constexpr double kDefaultZoomFactor = 1.0;
 constexpr double kMaxZoomFactor = 5.0;
 constexpr double kMinPdfScale = 0.1;
 constexpr double kMaxPdfScale = 2.0;
+// PDF specification user-unit ceiling (200 in = 14,400 pt); prevents UBSan
+// `float-cast-overflow` when converting page dimensions to integer MediaBox points.
+constexpr double kMaxPdfDimensionInches = 200.0;
 
 constexpr uint64_t kActiveTabUssBytes = 48ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kActiveTabPssBytes = 54ULL * 1024ULL * 1024ULL;
@@ -114,17 +117,44 @@ PetalHostBridge::PetalHostBridge(const FfiRuntimeOptions& options)
       v8_pointer_compression_(options.v8_pointer_compression),
       ui_channel_(std::make_shared<UiTaskChannel>()) {}
 
+void PetalHostBridge::CloseUiTaskChannel() {
+  if (!ui_channel_) {
+    return;
+  }
+  // Atomically mark closed and swap queued tasks out under lock so destroying
+  // captured task objects happens strictly OUTSIDE `ui_channel_->mutex`
+  // (prevents self-deadlock if a task destructor calls `PostTaskToChannel`).
+  std::deque<std::function<void()>> discarded;
+  {
+    std::lock_guard<std::mutex> lock(ui_channel_->mutex);
+    ui_channel_->alive.store(false, std::memory_order_release);
+    discarded.swap(ui_channel_->queue);
+  }
+  discarded.clear();
+}
+
 PetalHostBridge::~PetalHostBridge() {
   // Atomically close the shared UI task channel first so any concurrent IO
   // thread posting via `std::weak_ptr<UiTaskChannel>` drops cleanly with zero UaF.
-  if (ui_channel_) {
-    std::lock_guard<std::mutex> lock(ui_channel_->mutex);
-    ui_channel_->alive.store(false, std::memory_order_release);
-    ui_channel_->queue.clear();
-  }
-  if (!CheckUiThread()) {
+  CloseUiTaskChannel();
+  const bool same_os_thread = (std::this_thread::get_id() == ui_thread_id_);
+  const bool on_ui = CheckUiThread();
+#if defined(PETAL_CHROMIUM_CONTENT)
+  const bool late_shutdown_on_ui_thread =
+      same_os_thread &&
+      !content::BrowserThread::IsThreadInitialized(content::BrowserThread::UI);
+  if (!on_ui && !late_shutdown_on_ui_thread) {
     ui_thread_violations_.fetch_add(1, std::memory_order_relaxed);
   }
+  if ((on_ui || late_shutdown_on_ui_thread) && bridge_token_ != 0) {
+    ::petal::UnbindAllWebContentsForBridge(bridge_token_);
+  }
+#else
+  (void)same_os_thread;
+  if (!on_ui) {
+    ui_thread_violations_.fetch_add(1, std::memory_order_relaxed);
+  }
+#endif
   tabs_.clear();
   renderers_.clear();
   host_zoom_map_.clear();
@@ -155,6 +185,10 @@ size_t PetalHostBridge::effective_memory_cache_cap_bytes() const {
 
 FfiHostRuntimeInfo PetalHostBridge::runtime_info() const {
   FfiHostRuntimeInfo info{};
+  if (!CheckUiThread()) {
+    ui_thread_violations_.fetch_add(1, std::memory_order_relaxed);
+    return info;
+  }
   info.http_cache_dir = ToRustString(http_cache_dir_);
   info.memory_cache_cap_bytes = memory_cache_cap_bytes_;
   info.incognito_ram_cache_cap_bytes = incognito_ram_cache_cap_bytes_;
@@ -187,16 +221,28 @@ void PetalHostBridge::PostTaskToChannel(
   };
 
 #if defined(PETAL_CHROMIUM_CONTENT)
+  if (!content::BrowserThread::IsThreadInitialized(content::BrowserThread::UI)) {
+    return;
+  }
   content::GetUIThreadTaskRunner({})->PostTask(
       FROM_HERE, base::BindOnce(
                      [](std::function<void()> cb) { cb(); },
                      std::move(wrapped)));
 #else
-  std::lock_guard<std::mutex> lock(locked_channel->mutex);
-  if (!locked_channel->alive.load(std::memory_order_acquire)) {
-    return;
+  std::function<void()> rejected;
+  {
+    std::lock_guard<std::mutex> lock(locked_channel->mutex);
+    if (!locked_channel->alive.load(std::memory_order_acquire)) {
+      rejected = std::move(wrapped);
+    } else if (locked_channel->queue.size() >= kMaxUiTaskQueueDepth) {
+      locked_channel->dropped_tasks.fetch_add(1, std::memory_order_relaxed);
+      rejected = std::move(wrapped);
+    } else {
+      locked_channel->queue.push_back(std::move(wrapped));
+    }
   }
-  locked_channel->queue.push_back(std::move(wrapped));
+  // Destroy any rejected task strictly outside `locked_channel->mutex`.
+  rejected = nullptr;
 #endif
 }
 
@@ -223,11 +269,17 @@ size_t PetalHostBridge::pump_ui_tasks() {
 
   size_t executed = 0;
   for (auto& task : local_tasks) {
+    if (!ui_channel_ || !ui_channel_->alive.load(std::memory_order_acquire)) {
+      break;
+    }
     if (task) {
       task();
+      task = nullptr;
       ++executed;
     }
   }
+  // Destroy any remaining cancelled tasks strictly outside `ui_channel_->mutex`.
+  local_tasks.clear();
   return executed;
 }
 
@@ -246,6 +298,7 @@ FfiEngineEvent PetalHostBridge::MakeBaseEvent(FfiEventKind kind,
   ev.reload_mode = FfiReloadMode::Normal;
   ev.pressure_level = FfiMemoryPressureLevel::Moderate;
   ev.flag = false;
+  ev.focus_through_tab = false;
   ev.has_pid = false;
   ev.pid = 0;
   ev.zoom_factor = kDefaultZoomFactor;
@@ -512,6 +565,11 @@ FfiStatusResult PetalHostBridge::destroy_tab(uint64_t tab_id) {
   const uint64_t generation = it->second.generation;
   DetachTabFromRenderer(it->second);
   tabs_.erase(it);
+#if defined(PETAL_CHROMIUM_CONTENT)
+  if (bridge_token_ != 0) {
+    ::petal::UnbindTabWebContents(bridge_token_, tab_id, generation);
+  }
+#endif
 
   // Safe: map entry is fully erased before invoking Rust callback.
   EmitEvent(MakeBaseEvent(FfiEventKind::TabDestroyed, tab_id, generation));
@@ -1109,8 +1167,10 @@ FfiPdfResult PetalHostBridge::print_to_pdf(uint64_t tab_id,
   if (!std::isfinite(options.scale) || options.scale < kMinPdfScale ||
       options.scale > kMaxPdfScale || !std::isfinite(options.page_width_inches) ||
       options.page_width_inches <= 0.0 ||
+      options.page_width_inches > kMaxPdfDimensionInches ||
       !std::isfinite(options.page_height_inches) ||
-      options.page_height_inches <= 0.0) {
+      options.page_height_inches <= 0.0 ||
+      options.page_height_inches > kMaxPdfDimensionInches) {
     out.status = FfiStatusCode::InvalidArgument;
     out.error_message = ToRustString("invalid PrintToPdfOptions dimensions or scale");
     return out;
@@ -1332,11 +1392,13 @@ FfiStatusResult PetalHostBridge::set_web_accessibility(uint64_t tab_id,
   const auto it = tabs_.find(tab_id);
   if (it == tabs_.end())
     return MakeErrStatus(FfiStatusCode::TabNotFound, "tab not found");
+  const uint64_t generation = it->second.generation;
 #if defined(PETAL_CHROMIUM_CONTENT)
-  if (petal::SetWebAccessibilityForTab(bridge_token_, tab_id,
-                                       it->second.generation, enabled))
+  if (petal::SetWebAccessibilityForTab(bridge_token_, tab_id, generation,
+                                       enabled))
     return MakeOkStatus();
 #else
+  (void)generation;
   if (!enabled)
     return MakeOkStatus();
 #endif
@@ -1356,11 +1418,13 @@ FfiStatusResult PetalHostBridge::focus_web_content(uint64_t tab_id,
   const auto it = tabs_.find(tab_id);
   if (it == tabs_.end())
     return MakeErrStatus(FfiStatusCode::TabNotFound, "tab not found");
+  const uint64_t generation = it->second.generation;
 #if defined(PETAL_CHROMIUM_CONTENT)
-  if (petal::FocusWebContentsForTab(bridge_token_, tab_id, it->second.generation,
+  if (petal::FocusWebContentsForTab(bridge_token_, tab_id, generation,
                                    through_tab, reverse))
     return MakeOkStatus();
 #else
+  (void)generation;
   (void)through_tab;
   (void)reverse;
 #endif
@@ -1412,11 +1476,12 @@ FfiStatusResult PetalHostBridge::shutdown() {
   tabs_.clear();
   renderers_.clear();
   extension_workers_.clear();
-  if (ui_channel_) {
-    std::lock_guard<std::mutex> lock(ui_channel_->mutex);
-    ui_channel_->alive.store(false, std::memory_order_release);
-    ui_channel_->queue.clear();
+  CloseUiTaskChannel();
+#if defined(PETAL_CHROMIUM_CONTENT)
+  if (bridge_token_ != 0) {
+    ::petal::UnbindAllWebContentsForBridge(bridge_token_);
   }
+#endif
   shut_down_ = true;
 
   for (const auto& [tab_id, generation] : destroyed) {
@@ -1497,6 +1562,11 @@ FfiStatusResult PetalHostBridge::simulate_mid_callback_tab_close_for_test(
   if (close_it != tabs_.end()) {
     DetachTabFromRenderer(close_it->second);
     tabs_.erase(close_it);
+#if defined(PETAL_CHROMIUM_CONTENT)
+    if (bridge_token_ != 0) {
+      ::petal::UnbindTabWebContents(bridge_token_, tab_id, generation);
+    }
+#endif
     EmitEvent(MakeBaseEvent(FfiEventKind::TabDestroyed, tab_id, generation));
   }
   return MakeOkStatus();
@@ -1560,10 +1630,17 @@ PetalHostBridge::simulate_io_thread_marshal_and_throttle_for_test(
     observed = on_url_throttle_check(req);
 
     // 2. Marshal UI-thread event via weak `UiTaskChannel` (never dereferences
-    //    `this` on the IO thread, and becomes a no-op if shut down or destroyed).
+    //    `this` on the IO thread, and becomes a no-op if shut down, destroyed,
+    //    or if the target tab was closed before `pump_ui_tasks()` executes).
     PostTaskToChannel(weak_channel, [this, tab_id, generation]() {
-      if (!CheckUiThread()) {
+      if (!CheckUiThread() || shut_down_) {
         return;
+      }
+      if (tab_id != 0) {
+        auto live_it = tabs_.find(tab_id);
+        if (live_it == tabs_.end() || live_it->second.generation != generation) {
+          return;
+        }
       }
       FfiEngineEvent ev =
           MakeBaseEvent(FfiEventKind::LoadingStateChanged, tab_id, generation);
@@ -1619,6 +1696,10 @@ FfiThrottleDecision PetalHostBridge::simulate_adblock_check_request_for_test(
     rust::Str request_url,
     rust::Str source_url,
     rust::Str resource_type) const {
+  if (!CheckUiThread()) {
+    ui_thread_violations_.fetch_add(1, std::memory_order_relaxed);
+    return FfiThrottleDecision::Cancel;
+  }
   const std::string req_url = ToStdString(request_url);
   const std::string src_url = ToStdString(source_url);
   const std::string res_type = ToStdString(resource_type);
@@ -1633,6 +1714,197 @@ FfiThrottleDecision PetalHostBridge::simulate_adblock_check_request_for_test(
       });
   io_thread.join();
   return observed;
+}
+
+bool PetalHostBridge::simulate_ui_channel_reentrant_destructor_on_shutdown_for_test() {
+  if (!CheckUiThread()) {
+    ui_thread_violations_.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+
+  auto destructor_ran = std::make_shared<std::atomic<bool>>(false);
+  struct ReentrantGuard {
+    std::weak_ptr<UiTaskChannel> weak_channel;
+    std::shared_ptr<std::atomic<bool>> ran;
+    ~ReentrantGuard() {
+      // Re-entrantly touches `PostTaskToChannel` during `CloseUiTaskChannel()`.
+      // Deadlocks if `ui_channel_->mutex` is still held while clearing the queue.
+      PostTaskToChannel(weak_channel, []() {});
+      if (ran) {
+        ran->store(true, std::memory_order_release);
+      }
+    }
+  };
+
+  auto guard = std::make_shared<ReentrantGuard>(
+      ReentrantGuard{GetUiTaskChannel(), destructor_ran});
+  PostTaskToUiThread([guard = std::move(guard)]() { (void)guard; });
+
+  (void)shutdown();
+  return destructor_ran->load(std::memory_order_acquire);
+}
+
+uint32_t PetalHostBridge::simulate_concurrent_io_race_with_tab_close_and_shutdown_for_test(
+    uint64_t tab_id,
+    uint32_t iterations) {
+  if (!CheckUiThread()) {
+    ui_thread_violations_.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+  }
+
+  uint64_t generation = 0;
+  if (auto it = tabs_.find(tab_id); it != tabs_.end()) {
+    generation = it->second.generation;
+  }
+  const uint64_t token = bridge_token_;
+  const std::weak_ptr<UiTaskChannel> weak_channel = GetUiTaskChannel();
+  std::atomic<bool> start_flag{false};
+  std::atomic<uint32_t> completed{0};
+
+  auto worker = [this, weak_channel, token, tab_id, generation, iterations,
+                 &start_flag, &completed](uint32_t worker_idx) {
+    while (!start_flag.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    const std::string req_url =
+        worker_idx == 0 ? "https://cdn.tracker.invalid/race.js"
+                        : "https://petal.dev/race.js";
+    const std::string src_url = "https://petal.dev/concurrent";
+    const std::string res_type = "script";
+
+    for (uint32_t i = 0; i < iterations; ++i) {
+      (void)ffi_on_adblock_check_request(token, tab_id, rust::Str(req_url),
+                                         rust::Str(src_url),
+                                         rust::Str(res_type));
+      FfiUrlThrottleRequest req{};
+      req.bridge_token = token;
+      req.tab_id = tab_id;
+      req.url = ToRustString(req_url);
+      req.source_url = ToRustString(src_url);
+      req.resource_type = ToRustString(res_type);
+      (void)on_url_throttle_check(req);
+
+      PostTaskToChannel(weak_channel, [this, tab_id, generation]() {
+        if (!CheckUiThread() || shut_down_) {
+          return;
+        }
+        auto live_it = tabs_.find(tab_id);
+        if (live_it == tabs_.end() || live_it->second.generation != generation) {
+          return;
+        }
+        FfiEngineEvent ev =
+            MakeBaseEvent(FfiEventKind::LoadingStateChanged, tab_id, generation);
+        ev.flag = true;
+        EmitEvent(std::move(ev));
+      });
+      completed.fetch_add(1, std::memory_order_relaxed);
+    }
+  };
+
+  std::thread io_a(worker, 0u);
+  std::thread io_b(worker, 1u);
+  start_flag.store(true, std::memory_order_release);
+
+  // Race UI-thread pumping, tab destruction, and full bridge shutdown against
+  // both active IO worker threads.
+  for (int step = 0; step < 8; ++step) {
+    (void)pump_ui_tasks();
+    if (step == 3) {
+      (void)destroy_tab(tab_id);
+    }
+    if (step == 6) {
+      (void)shutdown();
+    }
+    std::this_thread::yield();
+  }
+
+  io_a.join();
+  io_b.join();
+  return completed.load(std::memory_order_acquire);
+}
+
+size_t PetalHostBridge::simulate_stale_io_marshal_after_tab_close_for_test(
+    uint64_t tab_id) {
+  if (!CheckUiThread()) {
+    ui_thread_violations_.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+  }
+  uint64_t generation = 0;
+  if (auto it = tabs_.find(tab_id); it != tabs_.end()) {
+    generation = it->second.generation;
+  } else {
+    return 0;
+  }
+
+  const std::weak_ptr<UiTaskChannel> weak_channel = GetUiTaskChannel();
+  std::thread io_thread([this, weak_channel, tab_id, generation]() {
+    PostTaskToChannel(weak_channel, [this, tab_id, generation]() {
+      if (!CheckUiThread() || shut_down_) {
+        return;
+      }
+      auto live_it = tabs_.find(tab_id);
+      if (live_it == tabs_.end() || live_it->second.generation != generation) {
+        return;
+      }
+      FfiEngineEvent ev =
+          MakeBaseEvent(FfiEventKind::LoadingStateChanged, tab_id, generation);
+      ev.flag = true;
+      EmitEvent(std::move(ev));
+    });
+  });
+  io_thread.join();
+
+  // Destroy the tab BEFORE pumping the marshaled UI task; the C++ task MUST
+  // observe the missing tab and drop cleanly without emitting a stale event.
+  (void)destroy_tab(tab_id);
+  return pump_ui_tasks();
+}
+
+bool PetalHostBridge::simulate_wrong_thread_runtime_info_for_test() const {
+  if (!CheckUiThread()) {
+    ui_thread_violations_.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  const uint64_t before = ui_thread_violations_.load(std::memory_order_acquire);
+  bool runtime_info_empty = false;
+  bool adblock_failed_closed = false;
+
+  std::thread wrong_thread([this, &runtime_info_empty, &adblock_failed_closed]() {
+    auto info = this->runtime_info();
+    runtime_info_empty = info.http_cache_dir.empty() &&
+                         info.memory_cache_cap_bytes == 0;
+    auto decision = this->simulate_adblock_check_request_for_test(
+        0, rust::Str("https://petal.dev/x.js"), rust::Str("https://petal.dev/"),
+        rust::Str("script"));
+    adblock_failed_closed = (decision == FfiThrottleDecision::Cancel);
+  });
+  wrong_thread.join();
+
+  const uint64_t after = ui_thread_violations_.load(std::memory_order_acquire);
+  return runtime_info_empty && adblock_failed_closed && (after >= before + 2);
+}
+
+size_t
+PetalHostBridge::simulate_mid_pump_shutdown_cancels_remaining_tasks_for_test() {
+  if (!CheckUiThread()) {
+    ui_thread_violations_.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+  }
+
+  auto post_shutdown_ran = std::make_shared<std::atomic<uint32_t>>(0);
+  PostTaskToUiThread([this]() { (void)this->shutdown(); });
+  for (int i = 0; i < 3; ++i) {
+    PostTaskToUiThread([post_shutdown_ran]() {
+      post_shutdown_ran->fetch_add(1, std::memory_order_relaxed);
+    });
+  }
+
+  const size_t executed = pump_ui_tasks();
+  if (post_shutdown_ran->load(std::memory_order_acquire) != 0) {
+    // Return sentinel > 1 so tests catch any execution of post-shutdown tasks.
+    return executed + post_shutdown_ran->load(std::memory_order_acquire);
+  }
+  return executed;
 }
 
 FfiThrottleDecision simulate_global_adblock_check_for_test(
@@ -1650,6 +1922,100 @@ FfiThrottleDecision simulate_global_adblock_check_for_test(
   });
   io_thread.join();
   return observed;
+}
+
+uint32_t simulate_io_race_across_bridge_destruction_for_test(
+    const FfiRuntimeOptions& options,
+    uint32_t iterations) {
+  auto bridge = create_petal_host_bridge(options);
+  if (!bridge) {
+    return 0;
+  }
+
+  FfiCreateTabParams params{};
+  params.profile = FfiProfileMode::Normal;
+  params.nav_kind = FfiNavigationKind::WebUrl;
+  params.url = ToRustString("https://petal.dev/destroy-race");
+  params.pinned = false;
+  const FfiTabResult created = bridge->create_tab(params);
+  if (created.status != FfiStatusCode::Ok) {
+    return 0;
+  }
+
+  const uint64_t token = options.bridge_token;
+  const uint64_t tab_id = created.tab_id;
+  const uint64_t generation = created.generation;
+  const std::weak_ptr<PetalHostBridge::UiTaskChannel> weak_channel =
+      bridge->GetUiTaskChannel();
+  // Raw pointer captured ONLY inside UI-marshaled closures gated by `weak_channel`
+  // + `alive`. Must NEVER be dereferenced once `bridge.reset()` deletes the object.
+  PetalHostBridge* raw_bridge = bridge.get();
+
+  std::atomic<bool> start_flag{false};
+  std::atomic<uint32_t> completed{0};
+
+  auto worker = [raw_bridge, weak_channel, token, tab_id, generation,
+                 iterations, &start_flag, &completed](uint32_t worker_idx) {
+    while (!start_flag.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    const std::string req_url =
+        worker_idx == 0 ? "https://cdn.tracker.invalid/dtor-race.js"
+                        : "https://petal.dev/dtor-race.js";
+    const std::string src_url = "https://petal.dev/destroy-race";
+    const std::string res_type = "script";
+
+    for (uint32_t i = 0; i < iterations; ++i) {
+      (void)is_bridge_token_active(token);
+      (void)ffi_on_adblock_check_request(token, tab_id, rust::Str(req_url),
+                                         rust::Str(src_url),
+                                         rust::Str(res_type));
+      FfiUrlThrottleRequest req{};
+      req.bridge_token = token;
+      req.tab_id = tab_id;
+      req.url = ToRustString(req_url);
+      req.source_url = ToRustString(src_url);
+      req.resource_type = ToRustString(res_type);
+      (void)on_url_throttle_check(req);
+
+      PetalHostBridge::PostTaskToChannel(
+          weak_channel, [raw_bridge, tab_id, generation]() {
+            // Only runs on UI thread while `UiTaskChannel::alive == true`, which
+            // is strictly BEFORE `~PetalHostBridge()` deletes `raw_bridge`.
+            if (!raw_bridge->is_on_ui_thread()) {
+              return;
+            }
+            const auto snap = raw_bridge->tab_snapshot(tab_id);
+            (void)snap;
+            (void)generation;
+          });
+      completed.fetch_add(1, std::memory_order_relaxed);
+    }
+  };
+
+  std::thread io_a(worker, 0u);
+  std::thread io_b(worker, 1u);
+  start_flag.store(true, std::memory_order_release);
+
+  for (int step = 0; step < 6; ++step) {
+    if (bridge) {
+      (void)bridge->pump_ui_tasks();
+      if (step == 2) {
+        (void)bridge->destroy_tab(tab_id);
+      }
+      if (step == 4) {
+        // Destroy & `delete` the C++ `PetalHostBridge` heap allocation WHILE
+        // both IO threads are actively hammering `PostTaskToChannel` and FFI!
+        bridge.reset();
+      }
+    }
+    std::this_thread::yield();
+  }
+  bridge.reset();
+
+  io_a.join();
+  io_b.join();
+  return completed.load(std::memory_order_acquire);
 }
 
 }  // namespace petal::ffi

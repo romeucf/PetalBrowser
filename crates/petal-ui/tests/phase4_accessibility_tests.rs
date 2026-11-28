@@ -76,11 +76,75 @@ mod windows {
     use petal_ui::platform::win32::Win32ChromeWindow;
     use petal_ui::{AudioState, ChromeViewModel, NativeWindowChrome, TabStripItem, UiCommand};
     use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, GetKeyboardState, SetKeyboardState, VK_CONTROL, VK_LCONTROL, VK_LMENU,
+        VK_LSHIFT, VK_MENU, VK_SHIFT,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SendMessageW, WM_GETOBJECT, WM_KEYDOWN,
     };
 
     use super::FocusTarget;
+
+    #[derive(Clone, Copy, Default)]
+    struct KeyModifiers {
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+    }
+
+    struct KeyboardStateGuard {
+        saved: [u8; 256],
+        restore: bool,
+    }
+
+    impl KeyboardStateGuard {
+        fn set(modifiers: KeyModifiers) -> Self {
+            let mut saved = [0_u8; 256];
+            let mut next = [0_u8; 256];
+            if modifiers.ctrl {
+                next[usize::from(VK_CONTROL)] = 0x80;
+                next[usize::from(VK_LCONTROL)] = 0x80;
+            }
+            if modifiers.shift {
+                next[usize::from(VK_SHIFT)] = 0x80;
+                next[usize::from(VK_LSHIFT)] = 0x80;
+            }
+            if modifiers.alt {
+                next[usize::from(VK_MENU)] = 0x80;
+                next[usize::from(VK_LMENU)] = 0x80;
+            }
+            // SAFETY: Both buffers are 256 bytes as required by Win32 Get/SetKeyboardState,
+            // and `SetKeyboardState` only mutates the calling thread's keyboard input-state table.
+            let restore = unsafe {
+                let got = GetKeyboardState(saved.as_mut_ptr()) != 0;
+                assert_ne!(
+                    SetKeyboardState(next.as_ptr()),
+                    0,
+                    "SetKeyboardState must initialize thread keyboard state"
+                );
+                got
+            };
+            Self { saved, restore }
+        }
+    }
+
+    impl Drop for KeyboardStateGuard {
+        fn drop(&mut self) {
+            if self.restore {
+                // SAFETY: `self.saved` is a 256-byte buffer previously populated by `GetKeyboardState`.
+                unsafe {
+                    SetKeyboardState(self.saved.as_ptr());
+                }
+            }
+        }
+    }
+
+    fn send_keydown(hwnd: HWND, vk: usize, modifiers: KeyModifiers) {
+        let _guard = KeyboardStateGuard::set(modifiers);
+        // SAFETY: The test owns this live HWND on the current thread.
+        unsafe { SendMessageW(hwnd, WM_KEYDOWN, vk, 0) };
+    }
 
     fn model(active_tab: TabId, show_bookmarks_bar: bool) -> ChromeViewModel {
         ChromeViewModel {
@@ -107,13 +171,11 @@ mod windows {
         window.render(&model(tab, true)).unwrap();
 
         let hwnd = window.parent_hwnd() as HWND;
-        // SAFETY: The test owns this live HWND on the current thread.
-        unsafe { SendMessageW(hwnd, WM_KEYDOWN, 0x09, 0) };
+        send_keydown(hwnd, 0x09, KeyModifiers::default());
         assert_eq!(window.focus_target(), FocusTarget::Bookmarks);
         window.handle_key_accelerator(0x09, false, true, false);
         assert_eq!(window.focus_target(), FocusTarget::Address);
-        // SAFETY: The test owns this live HWND on the current thread.
-        unsafe { SendMessageW(hwnd, WM_KEYDOWN, 0x75, 0) };
+        send_keydown(hwnd, 0x75, KeyModifiers::default());
         assert_eq!(window.focus_target(), FocusTarget::Web);
         window.handle_engine_event(&EngineEvent::ChromeFocusRequested {
             tab: TabId::new(2),
@@ -130,6 +192,102 @@ mod windows {
                 UiCommand::FocusAddressBar,
             ]
         );
+        assert!(!window.accessibility_installed());
+        assert_eq!(window.accessibility_node_count(), 0);
+    }
+
+    #[test]
+    fn win32_keydown_uses_explicit_thread_modifiers_independently_of_ambient_state() {
+        let tab = TabId::new(1);
+        let mut window = Win32ChromeWindow::new("Petal modifier test", 960, 640, false).unwrap();
+        window.render(&model(tab, true)).unwrap();
+        let hwnd = window.parent_hwnd() as HWND;
+
+        // Poison the calling thread's ambient keyboard state with stale Ctrl+Shift+Alt
+        // (matching the pre-fix flaky failure mode) and verify `send_keydown` ignores ambient
+        // modifier bits during dispatch and restores the thread's prior state on return.
+        let _poisoned_ambient = KeyboardStateGuard::set(KeyModifiers {
+            ctrl: true,
+            shift: true,
+            alt: true,
+        });
+        // SAFETY: Querying this thread's synthetic keyboard state table.
+        unsafe {
+            assert!(GetKeyState(i32::from(VK_CONTROL)) < 0);
+            assert!(GetKeyState(i32::from(VK_SHIFT)) < 0);
+            assert!(GetKeyState(i32::from(VK_MENU)) < 0);
+        }
+
+        // Unmodified Tab must still move forward Address -> Bookmarks despite poisoned ambient state.
+        send_keydown(hwnd, 0x09, KeyModifiers::default());
+        assert_eq!(window.focus_target(), FocusTarget::Bookmarks);
+        // RAII guard must restore the pre-existing thread keyboard state after `send_keydown`.
+        // SAFETY: Querying this thread's synthetic keyboard state table.
+        unsafe {
+            assert!(GetKeyState(i32::from(VK_CONTROL)) < 0);
+            assert!(GetKeyState(i32::from(VK_SHIFT)) < 0);
+            assert!(GetKeyState(i32::from(VK_MENU)) < 0);
+        }
+        // Reset back to Address via explicit Shift+Tab.
+        send_keydown(
+            hwnd,
+            0x09,
+            KeyModifiers {
+                shift: true,
+                ..KeyModifiers::default()
+            },
+        );
+        assert_eq!(window.focus_target(), FocusTarget::Address);
+
+        // Ambient or synthetic Ctrl/Alt must prevent Tab from moving focus out of Address.
+        send_keydown(
+            hwnd,
+            0x09,
+            KeyModifiers {
+                ctrl: true,
+                ..KeyModifiers::default()
+            },
+        );
+        assert_eq!(window.focus_target(), FocusTarget::Address);
+        send_keydown(
+            hwnd,
+            0x09,
+            KeyModifiers {
+                alt: true,
+                ..KeyModifiers::default()
+            },
+        );
+        assert_eq!(window.focus_target(), FocusTarget::Address);
+
+        // Shift+Tab must traverse backward from Address to Tabs.
+        send_keydown(
+            hwnd,
+            0x09,
+            KeyModifiers {
+                shift: true,
+                ..KeyModifiers::default()
+            },
+        );
+        assert_eq!(window.focus_target(), FocusTarget::Tabs);
+
+        // Clearing thread modifiers restores deterministic forward Tab traversal.
+        send_keydown(hwnd, 0x09, KeyModifiers::default());
+        assert_eq!(window.focus_target(), FocusTarget::Address);
+        send_keydown(hwnd, 0x09, KeyModifiers::default());
+        assert_eq!(window.focus_target(), FocusTarget::Bookmarks);
+
+        // Ctrl+F6 must not jump panes, while unmodified F6 hands focus to Web.
+        send_keydown(
+            hwnd,
+            0x75,
+            KeyModifiers {
+                ctrl: true,
+                ..KeyModifiers::default()
+            },
+        );
+        assert_eq!(window.focus_target(), FocusTarget::Bookmarks);
+        send_keydown(hwnd, 0x75, KeyModifiers::default());
+        assert_eq!(window.focus_target(), FocusTarget::Web);
         assert!(!window.accessibility_installed());
         assert_eq!(window.accessibility_node_count(), 0);
     }

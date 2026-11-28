@@ -11,7 +11,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Barrier, Mutex};
 
 use petal_core::{
     CreateTabRequest, EngineAdapter, EngineError, EngineEvent, FilterAction, FilterEngine,
@@ -21,8 +21,11 @@ use petal_core::{
 };
 use petal_ffi::{
     ContentEngineAdapter, EVENT_QUEUE_CAPACITY, FfiRuntimeConfig, FfiStatusCode,
-    FfiThrottleDecision, set_global_adblock_handler,
+    FfiThrottleDecision, global_adblock_panic_count, set_global_adblock_handler,
 };
+
+/// Serializes tests that mutate the process-wide global adblock handler.
+static GLOBAL_ADBLOCK_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn default_test_config() -> FfiRuntimeConfig {
     FfiRuntimeConfig {
@@ -754,6 +757,9 @@ fn ffi_on_adblock_check_request_global_handler_on_io_thread() {
             set_global_adblock_handler(None);
         }
     }
+    let _serial = GLOBAL_ADBLOCK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _reset = GlobalHandlerResetGuard;
 
     set_global_adblock_handler(Some(Arc::new(|url, _src, res_type| {
@@ -777,4 +783,339 @@ fn ffi_on_adblock_check_request_global_handler_on_io_thread() {
         "script",
     );
     assert_eq!(allowed, FfiThrottleDecision::Proceed);
+}
+
+#[test]
+fn panicking_drop_of_io_throttle_handler_never_unwinds_across_ffi() {
+    struct GlobalHandlerResetGuard;
+    impl Drop for GlobalHandlerResetGuard {
+        fn drop(&mut self) {
+            set_global_adblock_handler(None);
+        }
+    }
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("simulated panicking Drop of UrlThrottleCallback on BrowserThread::IO");
+        }
+    }
+    let _serial = GLOBAL_ADBLOCK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _reset = GlobalHandlerResetGuard;
+
+    let enter_barrier = Arc::new(Barrier::new(2));
+    let release_barrier = Arc::new(Barrier::new(2));
+    let enter_io = Arc::clone(&enter_barrier);
+    let release_io = Arc::clone(&release_barrier);
+    let panics_before = global_adblock_panic_count();
+
+    let drop_bomb = PanicOnDrop;
+    set_global_adblock_handler(Some(Arc::new(move |_url, _src, _res| {
+        let _captured = &drop_bomb;
+        enter_io.wait();
+        release_io.wait();
+        FfiThrottleDecision::Proceed
+    })));
+
+    let io_caller = std::thread::spawn(|| {
+        ContentEngineAdapter::simulate_global_adblock_check_for_test(
+            "https://petal.dev/drop-bomb.js",
+            "https://petal.dev/",
+            "script",
+        )
+    });
+
+    // Wait until the C++ BrowserThread::IO thread is inside `invoke_handler` holding an Arc clone.
+    enter_barrier.wait();
+    // Clear the global slot so the C++ IO thread owns the LAST Arc reference!
+    set_global_adblock_handler(None);
+    // Let the IO thread finish the closure and drop `PanicOnDrop` inside `invoke_handler`.
+    release_barrier.wait();
+
+    let decision = io_caller
+        .join()
+        .expect("IO thread must not abort when handler Drop panics");
+    assert_eq!(
+        decision,
+        FfiThrottleDecision::Cancel,
+        "panicking Drop of UrlThrottleCallback must fail closed as Cancel"
+    );
+    assert!(
+        global_adblock_panic_count() > panics_before,
+        "global adblock panic counter must record Drop panic"
+    );
+}
+
+#[test]
+fn panicking_callback_during_shutdown_still_unregisters_token_and_fails_closed() {
+    let mut engine = ContentEngineAdapter::new(&default_test_config()).expect("bridge init");
+    let tab = engine
+        .create_tab(CreateTabRequest::normal(NavigationTarget::Url(
+            "https://petal.dev/shutdown-panic".to_owned(),
+        )))
+        .expect("tab created");
+
+    engine.set_url_throttle_handler(Some(Arc::new(|_url, _src, _res| {
+        FfiThrottleDecision::Proceed
+    })));
+    assert_eq!(
+        engine.simulate_adblock_check_request_for_test(
+            tab,
+            "https://petal.dev/before-shutdown.js",
+            "https://petal.dev/shutdown-panic",
+            "script",
+        ),
+        FfiThrottleDecision::Proceed
+    );
+
+    engine.set_event_callback(Some(Box::new(|ev| {
+        assert!(
+            !matches!(ev, EngineEvent::TabDestroyed { .. }),
+            "simulated user callback panic during shutdown()"
+        );
+    })));
+
+    let shutdown_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = engine.shutdown();
+    }));
+    assert!(shutdown_res.is_err(), "user callback panic must propagate");
+
+    // Bridge MUST be marked shut down AND unregistered so concurrent/late IO requests fail closed.
+    assert!(engine.is_shut_down());
+    assert_eq!(
+        engine.simulate_adblock_check_request_for_test(
+            tab,
+            "https://petal.dev/after-panicking-shutdown.js",
+            "https://petal.dev/shutdown-panic",
+            "script",
+        ),
+        FfiThrottleDecision::Cancel,
+        "bridge token must be unregistered even if shutdown() user callback panics"
+    );
+}
+
+#[test]
+fn overflow_during_shutdown_synthesizes_tab_destroyed_and_engine_shutdown() {
+    let mut engine = ContentEngineAdapter::new(&default_test_config()).expect("bridge init");
+    let observed: Rc<RefCell<Vec<EngineEvent>>> = Rc::new(RefCell::new(Vec::new()));
+    let observed_clone = Rc::clone(&observed);
+    engine.set_event_callback(Some(Box::new(move |ev| {
+        observed_clone.borrow_mut().push(ev);
+    })));
+
+    let tab = engine
+        .create_tab(CreateTabRequest::normal(NavigationTarget::Url(
+            "https://petal.dev/overflow-shutdown".to_owned(),
+        )))
+        .expect("tab created");
+    observed.borrow_mut().clear();
+
+    // Completely saturate the bounded MPSC queue before shutdown() so C++'s
+    // `TabDestroyed` and `EngineShutdown` events are dropped at `try_send`.
+    let burst = u32::try_from(EVENT_QUEUE_CAPACITY).expect("capacity fits u32") + 32;
+    assert_eq!(
+        engine.simulate_event_burst_without_drain_for_test(tab, burst),
+        burst
+    );
+
+    engine
+        .shutdown()
+        .expect("shutdown succeeds despite full MPSC queue");
+
+    let events = observed.borrow();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::TabDestroyed { tab: id } if *id == tab)),
+        "TabDestroyed must be synthesized on shutdown overflow"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, EngineEvent::EngineShutdown))
+            .count(),
+        1,
+        "EngineShutdown must be synthesized exactly once on shutdown overflow"
+    );
+    drop(events);
+
+    // Second shutdown / drain must remain idempotent with zero duplicate EngineShutdown.
+    observed.borrow_mut().clear();
+    engine.shutdown().expect("idempotent second shutdown");
+    assert!(observed.borrow().is_empty());
+}
+
+#[test]
+fn cpp_ui_channel_reentrant_destructor_on_shutdown_does_not_deadlock() {
+    let mut engine = ContentEngineAdapter::new(&default_test_config()).expect("bridge init");
+    assert!(
+        engine.simulate_ui_channel_reentrant_destructor_on_shutdown_for_test(),
+        "UiTaskChannel destructor re-entrancy during shutdown must complete without mutex deadlock"
+    );
+    assert!(engine.is_shut_down());
+}
+
+#[test]
+fn concurrent_io_threads_racing_tab_close_and_shutdown_zero_uaf_or_deadlock() {
+    let mut engine = ContentEngineAdapter::new(&default_test_config()).expect("bridge init");
+    engine.set_filter_engine(Some(Arc::new(MockTestFilterEngine)));
+
+    let tab = engine
+        .create_tab(CreateTabRequest::normal(NavigationTarget::Url(
+            "https://petal.dev/concurrent-race".to_owned(),
+        )))
+        .expect("tab created");
+
+    let per_worker_iters = 700u32;
+    let completed = engine
+        .simulate_concurrent_io_race_with_tab_close_and_shutdown_for_test(tab, per_worker_iters);
+    assert_eq!(completed, per_worker_iters * 2);
+    assert!(engine.is_shut_down());
+    assert_eq!(engine.active_renderer_count(), 0);
+    assert_eq!(engine.diagnostics().cpp_ui_thread_violations, 0);
+    assert_eq!(
+        engine.simulate_adblock_check_request_for_test(
+            tab,
+            "https://petal.dev/post-race.js",
+            "https://petal.dev/concurrent-race",
+            "script",
+        ),
+        FfiThrottleDecision::Cancel
+    );
+}
+
+#[test]
+fn stale_marshaled_io_task_dropped_by_cpp_after_tab_close() {
+    let mut engine = ContentEngineAdapter::new(&default_test_config()).expect("bridge init");
+    let tab = engine
+        .create_tab(CreateTabRequest::normal(NavigationTarget::Url(
+            "https://petal.dev/stale-marshal".to_owned(),
+        )))
+        .expect("tab created");
+
+    let aux_before = engine.diagnostics().auxiliary_events_observed;
+    let pumped = engine.simulate_stale_io_marshal_after_tab_close_for_test(tab);
+    assert_eq!(pumped, 1, "marshaled task should execute on UI pump");
+    assert!(engine.tab_snapshot(tab).is_none());
+    assert_eq!(
+        engine.diagnostics().auxiliary_events_observed,
+        aux_before,
+        "C++ must drop stale marshaled LoadingStateChanged for already-destroyed tab"
+    );
+    assert_eq!(engine.diagnostics().stale_tab_events_rejected, 0);
+}
+
+#[test]
+fn off_ui_thread_runtime_info_and_adblock_hook_rejected_and_pdf_overflow_guarded() {
+    let mut engine = ContentEngineAdapter::new(&default_test_config()).expect("bridge init");
+    let tab = engine
+        .create_tab(CreateTabRequest::normal(NavigationTarget::Url(
+            "https://petal.dev/ubsan-pdf".to_owned(),
+        )))
+        .expect("tab created");
+
+    assert!(
+        engine.simulate_wrong_thread_runtime_info_for_test(),
+        "off-UI-thread runtime_info() and adblock test hook must fail closed and record violations"
+    );
+    assert!(engine.diagnostics().cpp_ui_thread_violations >= 2);
+
+    // Guard against C++ UBSan `float-cast-overflow` when computing MediaBox points.
+    assert!(matches!(
+        engine.print_to_pdf(
+            tab,
+            PrintToPdfOptions {
+                page_width_inches: 1e20,
+                ..PrintToPdfOptions::default()
+            }
+        ),
+        Err(EngineError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        engine.print_to_pdf(
+            tab,
+            PrintToPdfOptions {
+                page_height_inches: 1e20,
+                ..PrintToPdfOptions::default()
+            }
+        ),
+        Err(EngineError::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn double_panic_in_io_throttle_callback_and_drop_never_aborts_across_ffi() {
+    struct GlobalHandlerResetGuard;
+    impl Drop for GlobalHandlerResetGuard {
+        fn drop(&mut self) {
+            set_global_adblock_handler(None);
+        }
+    }
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("simulated secondary panic inside Drop across BrowserThread::IO");
+        }
+    }
+
+    let _serial = GLOBAL_ADBLOCK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _reset = GlobalHandlerResetGuard;
+
+    let enter_barrier = Arc::new(Barrier::new(2));
+    let release_barrier = Arc::new(Barrier::new(2));
+    let enter_io = Arc::clone(&enter_barrier);
+    let release_io = Arc::clone(&release_barrier);
+    let panics_before = global_adblock_panic_count();
+
+    let bomb = PanicOnDrop;
+    set_global_adblock_handler(Some(Arc::new(move |_url, _src, _res| {
+        let _captured = &bomb;
+        enter_io.wait();
+        release_io.wait();
+        panic!("simulated primary panic inside throttle closure across BrowserThread::IO");
+    })));
+
+    let io_caller = std::thread::spawn(|| {
+        ContentEngineAdapter::simulate_global_adblock_check_for_test(
+            "https://petal.dev/double-panic-ffi.js",
+            "https://petal.dev/",
+            "script",
+        )
+    });
+
+    enter_barrier.wait();
+    // Clear global handler so the C++ IO thread owns the last Arc reference when the
+    // closure panics AND subsequently drops `PanicOnDrop`.
+    set_global_adblock_handler(None);
+    release_barrier.wait();
+
+    let decision = io_caller
+        .join()
+        .expect("double panic across cxx extern Rust boundary must NEVER abort process");
+    assert_eq!(decision, FfiThrottleDecision::Cancel);
+    assert!(global_adblock_panic_count() > panics_before);
+}
+
+#[test]
+fn mid_pump_shutdown_cancels_remaining_ui_tasks_without_miscounting() {
+    let mut engine = ContentEngineAdapter::new(&default_test_config()).expect("bridge init");
+    let executed = engine.simulate_mid_pump_shutdown_cancels_remaining_tasks_for_test();
+    assert_eq!(
+        executed, 1,
+        "pump_ui_tasks must stop immediately once a task calls shutdown() without running or counting later tasks"
+    );
+    assert!(engine.is_shut_down());
+}
+
+#[test]
+fn concurrent_io_threads_racing_actual_cpp_bridge_destruction_zero_uaf() {
+    let per_worker_iters = 700u32;
+    let completed = ContentEngineAdapter::simulate_io_race_across_bridge_destruction_for_test(
+        &default_test_config(),
+        per_worker_iters,
+    );
+    assert_eq!(completed, per_worker_iters * 2);
 }
