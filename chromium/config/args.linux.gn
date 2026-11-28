@@ -1,0 +1,12 @@
+# Petal Browser — Thin Linux x64 GN Overlay
+target_os = "linux"
+target_cpu = "x64"
+use_sysroot = true
+use_lld = true
+use_thin_lto = true
+use_ozone = true
+ozone_auto_platforms = false
+ozone_platform_wayland = true
+ozone_platform_x11 = true
+use_pulseaudio = false
+use_alsa = true

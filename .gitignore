@@ -16,6 +16,13 @@ target
 # rustc will dump stack traces when hitting an internal compiler error to PWD
 rustc-ice-*.txt
 
+# Python bytecode from deterministic audit scripts & unit tests
+__pycache__/
+*.py[cod]
+
+# Local temporary unlock sentinel for petal_guard.py (never commit)
+.agents/.unlock-protected
+
 # RustRover
 #  JetBrains specific template is maintained in a separate JetBrains.gitignore that can
 #  be found at https://github.com/github/gitignore/blob/main/Global/JetBrains.gitignore

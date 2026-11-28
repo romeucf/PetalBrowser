@@ -1,0 +1,25 @@
+[package]
+name = "petal-metrics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Cross-platform OS physical memory (PrivateWorkingSetSize, smaps_rollup, phys_footprint) and UMA GPU telemetry for Petal Browser."
+
+[dependencies]
+petal-core = { path = "../petal-core" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

@@ -1,0 +1,45 @@
+name: Native Translation Utility
+
+on:
+  pull_request:
+    paths:
+      - 'chromium/translation/**'
+      - 'scripts/ci/smoke_translation.py'
+      - '.github/workflows/build-translation.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'chromium/translation/**'
+      - 'scripts/ci/smoke_translation.py'
+      - '.github/workflows/build-translation.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bergamot:
+    name: Static Bergamot (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config libseccomp-dev libpcre2-dev libboost-dev zlib1g-dev
+      - name: Check out pinned Bergamot and Marian
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/browsermt/bergamot-translator.git "$RUNNER_TEMP/bergamot"
+          git -C "$RUNNER_TEMP/bergamot" checkout --detach 9271618ebbdc5d21ac4dc4df9e72beb7ce644774
+          git -C "$RUNNER_TEMP/bergamot" submodule update --init --recursive --depth 1
+      - name: Build the real utility
+        run: |
+          cmake -S chromium/translation -B "$RUNNER_TEMP/translate-build" -G Ninja \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release -DPETAL_BERGAMOT_SOURCE="$RUNNER_TEMP/bergamot"
+          cmake --build "$RUNNER_TEMP/translate-build" --target petal_translate_utility --parallel 2
+      - name: Smoke-test the sandboxed translation process
+        run: python scripts/ci/smoke_translation.py "$RUNNER_TEMP/translate-build/petal_translate_utility" --model-dir "$RUNNER_TEMP/translate-smoke-model"

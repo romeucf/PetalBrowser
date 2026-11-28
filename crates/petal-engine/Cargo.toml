@@ -1,0 +1,15 @@
+[package]
+name = "petal-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Stripped Chromium //content EngineAdapter orchestration, startup flags, and patch policy."
+
+[dependencies]
+petal-core = { path = "../petal-core" }
+petal-ffi = { path = "../petal-ffi" }
+
+[lints]
+workspace = true

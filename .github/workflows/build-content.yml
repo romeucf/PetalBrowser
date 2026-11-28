@@ -1,0 +1,185 @@
+name: Build Stripped Chromium //content Prebuilt
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "chromium/**"
+      - "scripts/ci/build_content.py"
+      - "scripts/fetch_prebuilt_content.py"
+      - ".github/workflows/build-content.yml"
+  push:
+    branches:
+      - main
+    tags:
+      - "content-v*"
+    paths:
+      - "chromium/**"
+      - "scripts/ci/build_content.py"
+      - ".github/workflows/build-content.yml"
+  workflow_dispatch:
+    inputs:
+      chromium_tag:
+        description: "Chromium release tag to sync via depot_tools (--no-history)"
+        required: false
+        default: "134.0.6998.88"
+        type: string
+      target:
+        description: "Target triple (all, windows-x64, linux-x64, macos-arm64)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - windows-x64
+          - linux-x64
+          - macos-arm64
+      dry_run:
+        description: "Run dry-run GN/sccache/depot_tools validation only"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-content-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pr-content-validate:
+    name: Untrusted PR Content Validation (Read-Only Cache, No Secrets)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    env:
+      SCCACHE_BUCKET: ${{ vars.SCCACHE_BUCKET }}
+      SCCACHE_ENDPOINT: ${{ vars.SCCACHE_ENDPOINT }}
+      SCCACHE_REGION: auto
+      SCCACHE_S3_KEY_PREFIX: petal-content/pr
+      SCCACHE_S3_RW_MODE: ${{ github.event_name == 'pull_request' && 'READ_ONLY' || 'READ_WRITE' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify Chromium patch hygiene (>95% public surface, 0 Blink/V8 forks)
+        run: python .agents/skills/verify-chromium-patch-hygiene/scripts/check_patch_hygiene.py
+
+      - name: Verify zero-bloat hygiene (0 //chrome, 0 Section 5C)
+        run: python .agents/skills/audit-zero-bloat/scripts/check_zero_bloat.py
+
+      - name: Dry-run GN args and sccache configuration for all targets
+        run: |
+          python scripts/ci/build_content.py --dry-run --target windows-x64
+          python scripts/ci/build_content.py --dry-run --target linux-x64
+          python scripts/ci/build_content.py --dry-run --target macos-arm64
+
+      - name: Verify prebuilt manifest and fetcher self-test
+        run: python scripts/fetch_prebuilt_content.py --self-test
+
+  build-prebuilt-content:
+    name: Build petal_content_lib (${{ matrix.target }})
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-x64
+            runner: ${{ vars.WINDOWS_CONTENT_RUNNER || 'self-hosted' }}
+          - target: linux-x64
+            runner: ${{ vars.LINUX_CONTENT_RUNNER || 'self-hosted' }}
+          - target: macos-arm64
+            runner: ${{ vars.MACOS_CONTENT_RUNNER || 'macos-15-xlarge' }}
+    env:
+      CHROMIUM_TAG: ${{ inputs.chromium_tag || vars.CHROMIUM_TAG || '134.0.6998.88' }}
+      SCCACHE_BUCKET: ${{ vars.SCCACHE_BUCKET }}
+      SCCACHE_ENDPOINT: ${{ vars.SCCACHE_ENDPOINT }}
+      SCCACHE_REGION: auto
+      SCCACHE_S3_KEY_PREFIX: petal-content/${{ matrix.target }}
+      SCCACHE_S3_RW_MODE: ${{ github.event_name == 'pull_request' && 'READ_ONLY' || 'READ_WRITE' }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+    steps:
+      - name: Check target filter
+        id: filter
+        shell: bash
+        run: |
+          SELECTED="${{ inputs.target || 'all' }}"
+          if [ "$SELECTED" = "all" ] || [ "$SELECTED" = "${{ matrix.target }}" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.filter.outputs.run == 'true'
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3
+        if: steps.filter.outputs.run == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify patch hygiene and zero-bloat before compiling
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          python .agents/skills/verify-chromium-patch-hygiene/scripts/check_patch_hygiene.py
+          python .agents/skills/audit-zero-bloat/scripts/check_zero_bloat.py
+
+      - name: Run build_content.py orchestrator
+        if: steps.filter.outputs.run == 'true'
+        shell: bash
+        run: |
+          EXTRA_ARGS=""
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            EXTRA_ARGS="--dry-run"
+          fi
+          python scripts/ci/build_content.py \
+            --target "${{ matrix.target }}" \
+            --chromium-tag "${CHROMIUM_TAG}" \
+            --out-dir "dist/content-${{ matrix.target }}" \
+            ${EXTRA_ARGS}
+
+      - name: Upload versioned prebuilt //content artifact
+        if: steps.filter.outputs.run == 'true' && inputs.dry_run != true
+        uses: actions/upload-artifact@v4
+        with:
+          name: petal-content-${{ env.CHROMIUM_TAG }}-${{ matrix.target }}
+          path: dist/content-${{ matrix.target }}/**
+          retention-days: 30
+          if-no-files-found: error
+
+  publish-prebuilt-release:
+    name: Publish Trusted Prebuilt Release Bundle
+    needs: build-prebuilt-content
+    if: github.event_name != 'pull_request' && inputs.dry_run != true && startsWith(github.ref, 'refs/tags/content-v')
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all target artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/release-artifacts
+
+      - name: Verify SHA-256 manifests and list release payloads
+        shell: bash
+        run: |
+          find dist/release-artifacts -maxdepth 3 -type f -print
+          for f in dist/release-artifacts/*/SHA256SUMS.txt; do
+            if [ -f "$f" ]; then
+              (cd "$(dirname "$f")" && sha256sum -c SHA256SUMS.txt)
+            fi
+          done

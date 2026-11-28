@@ -1,0 +1,30 @@
+[package]
+name = "petal-adblock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Content filtering engine backed by adblock-rust 0.13.x precompiled FlatBuffers with Ed25519 verification and O(1) shield exemptions."
+
+[lib]
+name = "petal_adblock"
+path = "src/lib.rs"
+
+[[bin]]
+name = "petal-adblock-compile"
+path = "src/bin/petal-adblock-compile.rs"
+
+[features]
+default = []
+# Retained for feature-flag compatibility; adblock 0.13.x is compiled natively in pure Rust.
+adblock-engine = []
+
+[dependencies]
+adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "fast", "zeroize"] }
+getrandom = "0.2"
+petal-core = { path = "../petal-core" }
+
+[lints]
+workspace = true

@@ -1,0 +1,7 @@
+# Petal Browser — Thin macOS arm64 GN Overlay
+target_os = "mac"
+target_cpu = "arm64"
+use_lld = true
+use_thin_lto = true
+mac_views_browser = false
+enable_dsyms = false

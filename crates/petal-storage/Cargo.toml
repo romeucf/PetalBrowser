@@ -1,0 +1,20 @@
+[package]
+name = "petal-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Unified SQLite WAL database actor, verified PRAGMAs, FTS5 omnibox index, 500ms write batcher, HTTP cache policy, and local HTML/JSON export."
+
+[features]
+default = []
+# Retained compatibility alias (bundled modern SQLite is enabled by default).
+sqlite-bundled = []
+
+[dependencies]
+petal-core = { path = "../petal-core" }
+rusqlite = { version = "0.32", features = ["bundled", "modern_sqlite", "limits"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,9 @@
+Package: petal-browser
+Version: @VERSION@
+Section: web
+Priority: optional
+Architecture: amd64
+Maintainer: Petal Browser contributors
+Depends: libc6, libgcc-s1, libstdc++6
+Homepage: https://github.com/romeucf/PetalBrowser
+Description: Petal Browser command-line bootstrap candidate

@@ -1,0 +1,20 @@
+[package]
+name = "petal-chrome"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Thin OS-native CPU-rendered browser chrome (1920x72 strip, 2-6 MB USS, 0 GPU/Blink contexts)."
+
+[features]
+default = []
+# Optional Slint software renderer fallback (`i-slint-renderer-software` only — never GPU).
+slint-software-fallback = []
+
+[dependencies]
+libloading = "0.8"
+petal-core = { path = "../petal-core" }
+
+[lints]
+workspace = true

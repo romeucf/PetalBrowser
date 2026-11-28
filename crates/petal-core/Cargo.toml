@@ -1,0 +1,11 @@
+[package]
+name = "petal-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Core domain types, traits, memory budgets, adaptive process model, and OS memory pressure sensors for Petal Browser."
+
+[lints]
+workspace = true

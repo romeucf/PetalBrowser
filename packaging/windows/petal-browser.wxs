@@ -1,0 +1,24 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Petal Browser Bootstrap" Manufacturer="Petal" Version="$(var.PetalVersion)" UpgradeCode="4DF645F2-F882-469F-A136-BB4527EB6047" Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Petal Browser Bootstrap is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="PetalDirectory" Name="Petal Browser Bootstrap">
+        <Component Id="ProgramComponent" Guid="*" Bitness="always64">
+          <File Id="ProgramFile" Source="$(var.PayloadDir)\petal-browser.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="LicenseComponent" Guid="*" Bitness="always64">
+          <File Id="LicenseFile" Source="$(var.PayloadDir)\LICENSE" KeyPath="yes" />
+        </Component>
+        <Component Id="NoticeComponent" Guid="*" Bitness="always64">
+          <File Id="NoticeFile" Source="$(var.PayloadDir)\RELEASE-NOTICE.txt" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="Main" Title="Petal Browser Bootstrap" Level="1">
+      <ComponentRef Id="ProgramComponent" />
+      <ComponentRef Id="LicenseComponent" />
+      <ComponentRef Id="NoticeComponent" />
+    </Feature>
+  </Package>
+</Wix>

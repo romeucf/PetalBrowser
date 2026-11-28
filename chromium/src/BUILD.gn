@@ -1,0 +1,158 @@
+# ==============================================================================
+# Petal Browser — Isolated Stripped Chromium //content GN Build Definition
+# ==============================================================================
+# Staged into `<chromium>/src/petal/BUILD.gn` by scripts/ci/build_content.py.
+# Strictly depends ONLY on public //content, embedder_support, //net, network
+# service public C++, Blink public common, and our Rust :petal_ffi target.
+# ZERO //chrome dependencies. ZERO Blink or V8 source modifications.
+# PartitionAlloc remains preserved untouched across all //content processes.
+# ==============================================================================
+
+import("//build/config/features.gni")
+import("//build/rust/rust_static_library.gni")
+
+config("petal_public_config") {
+  include_dirs = [
+    "include",
+    "crates/petal-ffi/cpp",
+  ]
+  defines = [ "PETAL_CHROMIUM_CONTENT=1" ]
+}
+
+shared_library("petal_content") {
+  output_name = "petal_content"
+  public_configs = [ ":petal_public_config" ]
+
+  sources = [
+    "crates/petal-ffi/cpp/petal_host_bridge.cc",
+    "crates/petal-ffi/cpp/petal_host_bridge.h",
+    "include/petal_content_abi.h",
+    "petal_browser_context.cc",
+    "petal_browser_context.h",
+    "petal_content_browser_client.cc",
+    "petal_content_browser_client.h",
+    "petal_ffi_bridge.cc",
+    "petal_ffi_bridge.h",
+    "petal_main_delegate.cc",
+    "petal_main_delegate.h",
+    "petal_memory_reclaim.cc",
+    "petal_memory_reclaim.h",
+    "petal_url_loader_throttle.cc",
+    "petal_url_loader_throttle.h",
+    "petal_web_contents_delegate.cc",
+    "petal_web_contents_delegate.h",
+  ]
+
+  # Strictly whitelisted public //content, //base, //cc, //gpu, //partition_alloc + :petal_ffi ONLY.
+  deps = [
+    ":petal_ffi",
+    "//base",
+    "//base/allocator/partition_allocator/src/partition_alloc:partition_alloc",
+    "//cc",
+    "//components/embedder_support",
+    "//components/input",
+    "//content/public/app",
+    "//content/public/browser",
+    "//content/public/common",
+    "//content/public/renderer",
+    "//gpu/command_buffer/common",
+    "//net",
+    "//services/network/public/cpp",
+    "//third_party/blink/public/common",
+    "//ui/accessibility:ax_base",
+    "//ui/events:events_base",
+  ]
+
+  defines = [ "PETAL_CONTENT_IMPLEMENTATION=1" ]
+}
+
+# Pure Rust Layer 0 domain types & ThreadAffinityGuard (zero external deps).
+# Staged into `<chromium>/src/petal/crates/petal-core/` by scripts/ci/build_content.py.
+rust_static_library("petal_core") {
+  crate_name = "petal_core"
+  crate_root = "crates/petal-core/src/lib.rs"
+  sources = [
+    "crates/petal-core/src/budget.rs",
+    "crates/petal-core/src/chromium_flags.rs",
+    "crates/petal-core/src/engine.rs",
+    "crates/petal-core/src/essentials/clipboard_dnd.rs",
+    "crates/petal-core/src/essentials/cookies.rs",
+    "crates/petal-core/src/essentials/external_uri.rs",
+    "crates/petal-core/src/essentials/js_dialogs.rs",
+    "crates/petal-core/src/essentials/media_ua.rs",
+    "crates/petal-core/src/essentials/mod.rs",
+    "crates/petal-core/src/essentials/omnibox.rs",
+    "crates/petal-core/src/essentials/permissions.rs",
+    "crates/petal-core/src/essentials/reader_mode.rs",
+    "crates/petal-core/src/essentials/session_restore.rs",
+    "crates/petal-core/src/essentials/shortcuts.rs",
+    "crates/petal-core/src/essentials/tls_https.rs",
+    "crates/petal-core/src/features/controls_zoom_reload.rs",
+    "crates/petal-core/src/features/downloads_history.rs",
+    "crates/petal-core/src/features/incognito_bookmarks.rs",
+    "crates/petal-core/src/features/mod.rs",
+    "crates/petal-core/src/features/tabs_groups.rs",
+    "crates/petal-core/src/invariants.rs",
+    "crates/petal-core/src/lib.rs",
+    "crates/petal-core/src/lifecycle/clock.rs",
+    "crates/petal-core/src/lifecycle/manager.rs",
+    "crates/petal-core/src/lifecycle/mod.rs",
+    "crates/petal-core/src/lifecycle/policy.rs",
+    "crates/petal-core/src/lifecycle/priority.rs",
+    "crates/petal-core/src/lifecycle/storage.rs",
+    "crates/petal-core/src/lifecycle/transitions.rs",
+    "crates/petal-core/src/mock_engine.rs",
+    "crates/petal-core/src/pdfium.rs",
+    "crates/petal-core/src/pressure/contract.rs",
+    "crates/petal-core/src/pressure/host.rs",
+    "crates/petal-core/src/pressure/linux.rs",
+    "crates/petal-core/src/pressure/macos.rs",
+    "crates/petal-core/src/pressure/mod.rs",
+    "crates/petal-core/src/pressure/win32.rs",
+    "crates/petal-core/src/process_model.rs",
+    "crates/petal-core/src/reclaim/contract.rs",
+    "crates/petal-core/src/reclaim/linux.rs",
+    "crates/petal-core/src/reclaim/macos.rs",
+    "crates/petal-core/src/reclaim/mod.rs",
+    "crates/petal-core/src/reclaim/win32.rs",
+    "crates/petal-core/src/security/anti_phishing.rs",
+    "crates/petal-core/src/security/ed25519.rs",
+    "crates/petal-core/src/security/mod.rs",
+    "crates/petal-core/src/security/sha256.rs",
+    "crates/petal-core/src/thread_affinity.rs",
+    "crates/petal-core/src/traits.rs",
+    "crates/petal-core/src/translation/mod.rs",
+    "crates/petal-core/src/translation/model.rs",
+    "crates/petal-core/src/translation/process.rs",
+    "crates/petal-core/src/translation/protocol.rs",
+    "crates/petal-core/src/translation/supervisor.rs",
+    "crates/petal-core/src/updater.rs",
+  ]
+  edition = "2024"
+  visibility = [ ":petal_ffi" ]
+}
+
+# Single workspace FFI static library target wired per Chromium //docs/rust/ffi.md.
+# `cxx_bindings` invokes Chromium's cxxbridge toolchain on the sole
+# `#[cxx::bridge(namespace = "petal::ffi")]` in `crates/petal-ffi/src/bridge.rs`,
+# generating `$root_gen_dir/petal/crates/petal-ffi/src/bridge.rs.h`.
+rust_static_library("petal_ffi") {
+  crate_name = "petal_ffi"
+  crate_root = "crates/petal-ffi/src/lib.rs"
+  sources = [
+    "crates/petal-ffi/src/adapter.rs",
+    "crates/petal-ffi/src/bridge.rs",
+    "crates/petal-ffi/src/events.rs",
+    "crates/petal-ffi/src/lib.rs",
+  ]
+  cxx_bindings = [ "crates/petal-ffi/src/bridge.rs" ]
+  public_configs = [ ":petal_public_config" ]
+  edition = "2024"
+  deps = [ ":petal_core" ]
+  visibility = [ ":petal_content" ]
+}
+
+# Canonical top-level build target invoked by scripts/ci/build_content.py.
+group("petal_content_lib") {
+  public_deps = [ ":petal_content" ]
+}

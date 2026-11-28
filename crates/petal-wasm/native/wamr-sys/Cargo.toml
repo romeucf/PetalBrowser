@@ -1,0 +1,19 @@
+[package]
+name = "wamr-sys"
+version = "1.0.0"
+edition = "2024"
+license = "Apache-2.0 WITH LLVM-exception"
+publish = false
+
+[build-dependencies]
+bindgen = "0.72"
+cmake = "0.1"
+
+[features]
+custom-section = []
+dump-call-stack = []
+esp-idf = []
+hw-bound-check = []
+multi-module = []
+name-section = ["custom-section"]
+std = []

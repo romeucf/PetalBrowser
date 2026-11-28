@@ -1,0 +1,10 @@
+{
+  "idle_pss_mb": 116.0,
+  "one_tab_pss_mb": 192.0,
+  "ten_tabs_pss_mb": 427.0,
+  "thirty_tabs_pss_mb": 437.0,
+  "idle_uss_mb": 64.0,
+  "idle_renderers": 0,
+  "idle_network_requests": 0,
+  "chrome_ui_uss_mb": 6.0
+}

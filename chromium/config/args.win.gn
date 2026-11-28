@@ -1,0 +1,7 @@
+# Petal Browser — Thin Windows x64 GN Overlay
+target_os = "win"
+target_cpu = "x64"
+enable_stripping = true
+use_thin_lto = true
+enable_precompiled_headers = false
+win_enable_cfg_guards = false

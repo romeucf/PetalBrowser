@@ -1,0 +1,17 @@
+cmake_minimum_required(VERSION 3.16)
+project(petal_wamr C CXX ASM)
+
+set(WAMR_BUILD_INTERP 1)
+set(WAMR_BUILD_AOT 1)
+set(WAMR_BUILD_JIT 0)
+set(WAMR_BUILD_FAST_JIT 0)
+set(WAMR_BUILD_LIBC_WASI 0)
+set(WAMR_BUILD_LIBC_BUILTIN 0)
+set(WAMR_BUILD_BULK_MEMORY 1)
+set(WAMR_BUILD_SIMD 0)
+set(WAMR_DISABLE_HW_BOUND_CHECK 1)
+include("${PETAL_WAMR_SOURCE}/build-scripts/runtime_lib.cmake")
+
+add_library(petal_wamr STATIC ${WAMR_RUNTIME_LIB_SOURCE} no_wasi.c)
+target_include_directories(petal_wamr PRIVATE "${PETAL_WAMR_SOURCE}/core/iwasm/include")
+install(TARGETS petal_wamr ARCHIVE DESTINATION lib)

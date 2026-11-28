@@ -1,0 +1,59 @@
+# ==============================================================================
+# Petal Browser — Platform-Agnostic Stripped Chromium //content GN Base Args
+# ==============================================================================
+# Architectural invariants enforced permanently (see AGENTS.md):
+#   - Stripped //content API ONLY (Blink + V8 pointer compression + Skia Graphite)
+#   - Zero //chrome, zero CEF, zero QtWebEngine
+#   - PartitionAlloc preserved untouched inside all //content processes
+#   - Section 5C bloat features compiled out at build time
+# ==============================================================================
+
+# Release optimization & minimal binary/debug footprint
+is_debug = false
+is_official_build = true
+is_component_build = false
+is_clang = true
+symbol_level = 0
+blink_symbol_level = 0
+v8_symbol_level = 0
+treat_warnings_as_errors = false
+
+# Allocator, JS heap compression, and Skia GPU/compositor backend
+use_partition_alloc = true
+use_partition_alloc_as_malloc = true
+v8_enable_pointer_compression = true
+v8_enable_sandbox = true
+skia_use_graphite = true
+
+# Enable Rust toolchain integration for rust_static_library("petal_ffi") (Prompt 1.3)
+enable_rust = true
+enable_rust_cxx = true
+
+# Section 5C bloat exclusions — compile out forbidden browser subsystems
+enable_nacl = false
+enable_extensions = false
+enable_pdf = false
+enable_print_preview = false
+enable_reporting = false
+enable_vr = false
+enable_remoting = false
+enable_background_mode = false
+enable_google_now = false
+enable_supervised_users = false
+enable_widevine = false
+enable_plugins = false
+enable_captive_portal_detection = false
+enable_mdns = false
+enable_service_discovery = false
+enable_basic_printing = true
+enable_oop_printing = false
+enable_field_trial_testing_config = false
+use_unofficial_version_number = false
+
+# Strip proprietary Google API keys & cloud telemetry hooks
+google_api_key = ""
+google_default_client_id = ""
+google_default_client_secret = ""
+safe_browsing_mode = 0
+media_use_ffmpeg = true
+proprietary_codecs = false

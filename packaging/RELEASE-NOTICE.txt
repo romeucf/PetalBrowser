@@ -1,0 +1,5 @@
+Petal Browser v1 bootstrap candidate
+
+This package contains the command-line bootstrap executable and its license.
+Run petal-browser --version to show the package version or --bootstrap to
+exercise the zero-renderer startup session.

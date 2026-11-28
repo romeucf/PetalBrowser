@@ -1,0 +1,29 @@
+[package]
+name = "petal-browser"
+version = "1.0.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Petal Browser executable and control-plane runtime composition root."
+
+[[bin]]
+name = "petal-browser"
+path = "src/main.rs"
+
+[features]
+default = []
+# Production default global allocator: mimalloc (requires C compiler when native crate is linked).
+alloc-mimalloc = []
+# Optional tuned Linux jemalloc: dirty_decay_ms:1000,muzzy_decay_ms:1000,narenas:2.
+alloc-jemalloc = []
+
+[dependencies]
+petal-adblock = { path = "../petal-adblock" }
+petal-chrome = { path = "../petal-chrome" }
+petal-core = { path = "../petal-core" }
+petal-engine = { path = "../petal-engine" }
+petal-storage = { path = "../petal-storage" }
+
+[lints]
+workspace = true

@@ -1,0 +1,36 @@
+[package]
+name = "petal-wasm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+
+[workspace]
+resolver = "3"
+
+[features]
+default = []
+wamr-native = ["dep:wamr-rust-sdk"]
+
+[dependencies]
+url = "2.5"
+wasmparser = { version = "0.240", default-features = false, features = ["std", "validate", "features", "prefer-btree-collections"] }
+wamr-rust-sdk = { git = "https://github.com/wasm-micro-runtime/wamr-rust-sdk.git", rev = "4c811b1d90b32b320919ce9afc632a4178175830", optional = true, default-features = false }
+
+[dev-dependencies]
+wat = "=1.240.0"
+
+[[bench]]
+name = "userscript_matcher"
+harness = false
+
+[lints.rust]
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+
+[patch."https://github.com/wasm-micro-runtime/wamr-rust-sdk.git"]
+wamr-sys = { path = "native/wamr-sys" }

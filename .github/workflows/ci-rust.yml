@@ -1,0 +1,104 @@
+name: Rust Workspace & Hygiene CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-rust-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-workspace:
+    name: Rust Check, Clippy, Fmt & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-latest
+          - ubuntu-latest
+          - macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Setup Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify AGENTS.md size and format
+        shell: bash
+        run: |
+          python -c "import os, pathlib; p = pathlib.Path('AGENTS.md'); txt = p.read_text(encoding='utf-8'); assert not txt.startswith('---'), 'AGENTS.md must not have YAML frontmatter'; sz = os.path.getsize(p); assert 2000 < sz <= 16000, f'AGENTS.md size {sz} out of range'; print('AGENTS.md bytes:', sz)"
+
+      - name: Cargo check workspace
+        run: cargo check --workspace
+
+      - name: Cargo clippy workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Cargo fmt check
+        run: cargo fmt --all -- --check
+
+      - name: Cargo test workspace
+        run: cargo test --workspace
+
+  audit-and-hygiene:
+    name: Constitutional Audits & Pipeline Dry-Run (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-latest
+          - ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run zero-bloat audit
+        run: python .agents/skills/audit-zero-bloat/scripts/check_zero_bloat.py
+
+      - name: Run memory budget audit
+        run: python .agents/skills/audit-memory-budget/scripts/check_memory_budget.py
+
+      - name: Run FFI safety audit
+        run: python .agents/skills/audit-ffi-safety/scripts/check_ffi_bridge.py
+
+      - name: Run Chromium patch hygiene audit
+        run: python .agents/skills/verify-chromium-patch-hygiene/scripts/check_patch_surface.py
+
+      - name: Run Python audit and guard unit tests
+        run: python -m unittest discover -s scripts/tests -v
+
+      - name: Validate build_content.py dry-run
+        run: |
+          python scripts/ci/build_content.py --dry-run --target windows-x64
+          python scripts/ci/build_content.py --dry-run --target linux-x64
+          python scripts/ci/build_content.py --dry-run --target macos-arm64
+
+      - name: Run fetch_prebuilt_content.py self-test
+        run: python scripts/fetch_prebuilt_content.py --self-test
+
+      - name: Validate workflow definitions
+        run: python scripts/ci/validate_workflows.py

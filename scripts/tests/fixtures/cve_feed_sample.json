@@ -1,0 +1,147 @@
+{
+  "releases": {
+    "Windows": [
+      {
+        "channel": "Stable",
+        "platform": "Windows",
+        "version": "134.0.6998.99"
+      },
+      {
+        "channel": "Stable",
+        "platform": "Windows",
+        "version": "134.0.6998.100"
+      },
+      {
+        "channel": "Stable",
+        "platform": "Windows",
+        "version": "134.0.6998.96"
+      },
+      {
+        "channel": "Stable",
+        "platform": "Windows",
+        "version": "134.0.6998.94"
+      },
+      {
+        "channel": "Stable",
+        "platform": "Windows",
+        "version": "134.0.6998.105"
+      }
+    ],
+    "Mac": [
+      {
+        "channel": "Stable",
+        "platform": "Mac",
+        "version": "134.0.6998.98"
+      },
+      {
+        "channel": "Stable",
+        "platform": "Mac",
+        "version": "134.0.6998.103"
+      },
+      {
+        "channel": "Stable",
+        "platform": "Mac",
+        "version": "134.0.6998.92"
+      },
+      {
+        "channel": "Stable",
+        "platform": "Mac",
+        "version": "134.0.6998.101"
+      },
+      {
+        "channel": "Stable",
+        "platform": "Mac",
+        "version": "134.0.6998.89"
+      }
+    ],
+    "Linux": [
+      {
+        "channel": "Stable",
+        "platform": "Linux",
+        "version": "134.0.6998.90"
+      },
+      {
+        "channel": "Stable",
+        "platform": "Linux",
+        "version": "134.0.6998.91"
+      },
+      {
+        "channel": "Stable",
+        "platform": "Linux",
+        "version": "134.0.6998.105"
+      },
+      {
+        "channel": "Stable",
+        "platform": "Linux",
+        "version": "134.0.6998.93"
+      },
+      {
+        "channel": "Stable",
+        "platform": "Linux",
+        "version": "134.0.6998.97"
+      }
+    ]
+  },
+  "announcements": {
+    "feed": {
+      "entry": [
+        {
+          "title": {
+            "$t": "Stable Channel Update for Desktop"
+          },
+          "content": {
+            "$t": "<p>The Stable channel moved to <b>134.0.6998.100/.105</b>.</p><p>CVE-2099-1001 CVE-2099-1001 CVE-2099-1002</p>"
+          },
+          "link": [
+            {
+              "rel": "alternate",
+              "href": "https://chromereleases.googleblog.com/2025/03/synthetic-desktop.html"
+            }
+          ]
+        },
+        {
+          "title": {
+            "$t": "Stable Channel Update for Desktop"
+          },
+          "content": {
+            "$t": "<p>The Stable channel moved to <b>134.0.6998.88</b>.</p><p>CVE-2099-1003</p>"
+          },
+          "link": [
+            {
+              "rel": "alternate",
+              "href": "https://chromereleases.googleblog.com/2025/03/synthetic-older.html"
+            }
+          ]
+        },
+        {
+          "title": {
+            "$t": "Chrome for Android Update"
+          },
+          "content": {
+            "$t": "<p>The Stable channel moved to <b>134.0.6998.105</b>.</p><p>CVE-2099-1004</p>"
+          },
+          "link": [
+            {
+              "rel": "alternate",
+              "href": "https://chromereleases.googleblog.com/2025/03/synthetic-mobile.html"
+            }
+          ]
+        },
+        {
+          "title": {
+            "$t": "Stable Channel Update for Desktop"
+          },
+          "content": {
+            "$t": "<p>The Stable channel moved to <b>134.0.6998.106</b>.</p><p>CVE-2099-1005</p>"
+          },
+          "link": [
+            {
+              "rel": "alternate",
+              "href": "https://chromereleases.googleblog.com/2025/03/synthetic-future.html"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

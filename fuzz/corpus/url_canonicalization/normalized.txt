@@ -1,0 +1,1 @@
+HTTPS://EXAMPLE.invalid/path/../test?q=1#fragment

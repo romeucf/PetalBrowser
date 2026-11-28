@@ -1,0 +1,39 @@
+name: Weekly Parser Fuzzing
+
+on:
+  schedule:
+    - cron: "31 2 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: weekly-parser-fuzzing
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [mv3_manifest, url_canonicalization, prefix_database, update_delta]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install nightly and cargo-fuzz
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo +nightly install cargo-fuzz --locked --version 0.13.2
+      - name: Fuzz the parser using a writable corpus copy
+        env:
+          FUZZ_TARGET: ${{ matrix.target }}
+        run: |
+          work_dir="$RUNNER_TEMP/petal-fuzz-$FUZZ_TARGET"
+          mkdir -p "$work_dir"
+          cp -R "fuzz/corpus/$FUZZ_TARGET" "$work_dir/corpus"
+          cargo +nightly fuzz run "$FUZZ_TARGET" "$work_dir/corpus" -- \
+            -max_total_time=90 -timeout=5 -max_len=8192 -rss_limit_mb=1024

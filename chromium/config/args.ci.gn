@@ -1,0 +1,4 @@
+# Petal Browser — Cloud CI Compiler Cache Overlay (Cloudflare R2 via sccache)
+cc_wrapper = "sccache"
+use_remoteexec = false
+use_siso = false

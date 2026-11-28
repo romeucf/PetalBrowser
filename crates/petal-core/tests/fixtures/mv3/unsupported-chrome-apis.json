@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Compatibility warnings",
+  "version": "1.0",
+  "permissions": [
+    "storage",
+    "tabGroups",
+    "debugger"
+  ],
+  "optional_permissions": [
+    "debugger",
+    "nativeMessaging"
+  ]
+}

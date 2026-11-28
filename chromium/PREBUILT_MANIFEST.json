@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "engine": "stripped-chromium-content",
+  "chromium_tag": "134.0.6998.88",
+  "petal_content_abi_version": 1,
+  "min_free_disk_gb": 10,
+  "invariants": {
+    "zero_chrome": true,
+    "zero_cef": true,
+    "zero_qtwebengine": true,
+    "partition_alloc_preserved": true,
+    "v8_pointer_compression": true,
+    "skia_graphite": true,
+    "cc_wrapper": "sccache"
+  },
+  "artifacts": {
+    "windows-x64": {
+      "status": "pending-ci-publish",
+      "filename": "petal-content-134.0.6998.88-windows-x64.tar.gz",
+      "url": "https://github.com/romeucf/PetalBrowser/releases/download/content-v134.0.6998.88/petal-content-134.0.6998.88-windows-x64.tar.gz",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size_bytes": 0,
+      "extracted_size_bytes": 0,
+      "required_entries": [
+        "include/petal_content_abi.h",
+        "lib/petal_content.lib",
+        "bin/petal_content.dll",
+        "bundle_manifest.json"
+      ]
+    },
+    "linux-x64": {
+      "status": "pending-ci-publish",
+      "filename": "petal-content-134.0.6998.88-linux-x64.tar.gz",
+      "url": "https://github.com/romeucf/PetalBrowser/releases/download/content-v134.0.6998.88/petal-content-134.0.6998.88-linux-x64.tar.gz",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size_bytes": 0,
+      "extracted_size_bytes": 0,
+      "required_entries": [
+        "include/petal_content_abi.h",
+        "lib/libpetal_content.a",
+        "bin/libpetal_content.so",
+        "bundle_manifest.json"
+      ]
+    },
+    "macos-arm64": {
+      "status": "pending-ci-publish",
+      "filename": "petal-content-134.0.6998.88-macos-arm64.tar.gz",
+      "url": "https://github.com/romeucf/PetalBrowser/releases/download/content-v134.0.6998.88/petal-content-134.0.6998.88-macos-arm64.tar.gz",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size_bytes": 0,
+      "extracted_size_bytes": 0,
+      "required_entries": [
+        "include/petal_content_abi.h",
+        "lib/libpetal_content.a",
+        "bin/libpetal_content.dylib",
+        "bundle_manifest.json"
+      ]
+    }
+  }
+}

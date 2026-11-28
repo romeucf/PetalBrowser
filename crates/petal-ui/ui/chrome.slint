@@ -1,0 +1,467 @@
+// Declarative Slint CPU-only top chrome strip (72 px, or 98 px with compact bookmarks bar)
+// and native zero-renderer Home/Bookmarks surface for Petal Browser.
+//
+// Strictly rendered via `i-slint-renderer-software` (`MinimalSoftwareWindow`) with zero GPU contexts
+// and zero Blink renderers.
+
+export struct SlintTabSlot {
+    tab-id: int,
+    x-px: length,
+    width-px: length,
+    title: string,
+    is-pinned: bool,
+    is-active: bool,
+    is-playing-audio: bool,
+    is-muted: bool,
+    is-keep-active: bool,
+    is-discarded: bool,
+}
+
+export struct SlintGroupPill {
+    group-id: int,
+    x-px: length,
+    width-px: length,
+    label: string,
+    color-rgb: color,
+    tab-count: int,
+    collapsed: bool,
+}
+
+export struct SlintBookmarkTile {
+    bookmark-id: int,
+    title: string,
+    url: string,
+    accent: color,
+}
+
+export component PetalChromeWindow inherits Window {
+    in property <length> viewport-width: 1920px;
+    in property <length> viewport-height: 72px;
+    in property <bool> show-bookmarks-bar: false;
+    in property <bool> showing-native-home: false;
+    in property <bool> show-bookmarks-view: false;
+
+    in property <[SlintTabSlot]> visible-tabs: [];
+    in property <[SlintGroupPill]> visible-group-pills: [];
+    in-out property <string> address-bar-text: "";
+    in property <bool> can-go-back: false;
+    in property <bool> can-go-forward: false;
+    in property <bool> is-loading: false;
+
+    in-out property <string> home-search-query: "";
+    in property <[SlintBookmarkTile]> pinned-tiles: [];
+
+    callback new-tab();
+    callback select-tab(int);
+    callback close-tab(int);
+    callback toggle-pin(int);
+    callback toggle-mute(int);
+    callback toggle-group-collapse(int);
+    callback go-back();
+    callback go-forward();
+    callback reload-page();
+    callback navigate(string);
+    callback toggle-bookmarks-bar();
+    callback open-bookmarks();
+
+    width: viewport-width;
+    height: viewport-height;
+    background: #181a1f;
+
+    // Top CPU-rendered chrome strip: 72 px (or 98 px with bookmarks bar).
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: root.show-bookmarks-bar ? 98px : 72px;
+        background: #1e2128;
+
+        // Row 1 (36 px): Virtualized tab strip (pinned zone + normal slots + group pills + '+' button).
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: 36px;
+            background: #16181d;
+
+            for pill in root.visible-group-pills: Rectangle {
+                x: pill.x-px;
+                y: 4px;
+                width: pill.width-px;
+                height: 28px;
+                border-radius: 6px;
+                background: pill.color-rgb;
+
+                Text {
+                    text: pill.collapsed ? pill.label + " (" + pill.tab-count + ")" : pill.label;
+                    color: #ffffff;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                }
+
+                TouchArea {
+                    clicked => {
+                        root.toggle-group-collapse(pill.group-id);
+                    }
+                }
+            }
+
+            for slot in root.visible-tabs: Rectangle {
+                x: slot.x-px;
+                y: 3px;
+                width: slot.width-px;
+                height: 33px;
+                border-top-left-radius: 6px;
+                border-top-right-radius: 6px;
+                background: slot.is-active ? #2b303a : (slot.is-discarded ? #1a1c22 : #22262e);
+
+                // Compact pinned indicator dot.
+                if slot.is-pinned: Rectangle {
+                    x: 4px;
+                    y: 4px;
+                    width: 6px;
+                    height: 6px;
+                    border-radius: 3px;
+                    background: slot.is-keep-active ? #10b981 : #3b82f6;
+
+                    TouchArea {
+                        clicked => {
+                            root.toggle-pin(slot.tab-id);
+                        }
+                    }
+                }
+
+                // Audio / mute indicator on normal tabs.
+                if !slot.is-pinned && (slot.is-playing-audio || slot.is-muted): Rectangle {
+                    x: 6px;
+                    y: 10px;
+                    width: 12px;
+                    height: 12px;
+                    border-radius: 6px;
+                    background: slot.is-muted ? #ef4444 : #10b981;
+
+                    TouchArea {
+                        clicked => {
+                            root.toggle-mute(slot.tab-id);
+                        }
+                    }
+                }
+
+                Text {
+                    x: slot.is-pinned ? 12px : ((slot.is-playing-audio || slot.is-muted) ? 22px : 8px);
+                    y: 0px;
+                    width: max(0px, parent.width - (slot.is-pinned ? 14px : 32px));
+                    height: parent.height;
+                    text: slot.is-pinned ? "•" : slot.title;
+                    color: slot.is-active ? #f8fafc : #94a3b8;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                if !slot.is-pinned && slot.width-px >= 48px: Rectangle {
+                    x: parent.width - 20px;
+                    y: 8px;
+                    width: 16px;
+                    height: 16px;
+                    border-radius: 4px;
+                    background: #333945;
+
+                    Text {
+                        text: "×";
+                        color: #cbd5e1;
+                        font-size: 11px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    TouchArea {
+                        clicked => {
+                            root.close-tab(slot.tab-id);
+                        }
+                    }
+                }
+
+                TouchArea {
+                    clicked => {
+                        root.select-tab(slot.tab-id);
+                    }
+                }
+            }
+
+            // Trailing new-tab ('+') button.
+            Rectangle {
+                x: max(0px, parent.width - 32px);
+                y: 4px;
+                width: 28px;
+                height: 28px;
+                border-radius: 6px;
+                background: #2b303a;
+
+                Text {
+                    text: "+";
+                    color: #e2e8f0;
+                    font-size: 14px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                TouchArea {
+                    clicked => {
+                        root.new-tab();
+                    }
+                }
+            }
+        }
+
+        // Row 2 (36 px): Navigation buttons & omnibox / address bar.
+        Rectangle {
+            x: 0px;
+            y: 36px;
+            width: parent.width;
+            height: 36px;
+            background: #232730;
+
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                padding-top: 4px;
+                padding-bottom: 4px;
+                spacing: 6px;
+
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 6px;
+                    background: root.can-go-back ? #2f3542 : #1e2128;
+
+                    Text {
+                        text: "←";
+                        color: root.can-go-back ? #f8fafc : #64748b;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    TouchArea {
+                        enabled: root.can-go-back;
+                        clicked => {
+                            root.go-back();
+                        }
+                    }
+                }
+
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 6px;
+                    background: root.can-go-forward ? #2f3542 : #1e2128;
+
+                    Text {
+                        text: "→";
+                        color: root.can-go-forward ? #f8fafc : #64748b;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    TouchArea {
+                        enabled: root.can-go-forward;
+                        clicked => {
+                            root.go-forward();
+                        }
+                    }
+                }
+
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 6px;
+                    background: #2f3542;
+
+                    Text {
+                        text: root.is-loading ? "×" : "↻";
+                        color: #f8fafc;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    TouchArea {
+                        clicked => {
+                            root.reload-page();
+                        }
+                    }
+                }
+
+                // Address bar.
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 28px;
+                    border-radius: 6px;
+                    background: #14161a;
+                    border-width: 1px;
+                    border-color: #363c48;
+
+                    TextInput {
+                        x: 10px;
+                        y: 4px;
+                        width: max(0px, parent.width - 20px);
+                        height: 20px;
+                        text <=> root.address-bar-text;
+                        color: #f1f5f9;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                        accepted => {
+                            root.navigate(root.address-bar-text);
+                        }
+                    }
+                }
+
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 6px;
+                    background: root.show-bookmarks-bar ? #3b82f6 : #2f3542;
+
+                    Text {
+                        text: "★";
+                        color: #f8fafc;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    TouchArea {
+                        clicked => {
+                            root.toggle-bookmarks-bar();
+                        }
+                    }
+                }
+            }
+        }
+
+        // Row 3 (26 px, optional): Compact bookmarks bar.
+        if root.show-bookmarks-bar: Rectangle {
+            x: 0px;
+            y: 72px;
+            width: parent.width;
+            height: 26px;
+            background: #1b1e24;
+
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 8px;
+
+                for tile in root.pinned-tiles: Rectangle {
+                    width: 120px;
+                    height: 22px;
+                    border-radius: 4px;
+                    background: #252932;
+
+                    Text {
+                        x: 6px;
+                        width: parent.width - 12px;
+                        text: tile.title;
+                        color: #cbd5e1;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    TouchArea {
+                        clicked => {
+                            root.navigate(tile.url);
+                        }
+                    }
+                }
+
+                Rectangle {
+                    width: 84px;
+                    height: 22px;
+                    border-radius: 4px;
+                    background: #2b303a;
+
+                    Text {
+                        text: "Bookmarks";
+                        color: #93c5fd;
+                        font-size: 11px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    TouchArea {
+                        clicked => {
+                            root.open-bookmarks();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Native CPU Home / Bookmarks surface (0 Blink renderers).
+    if root.showing-native-home: Rectangle {
+        x: 0px;
+        y: root.show-bookmarks-bar ? 98px : 72px;
+        width: parent.width;
+        height: max(0px, parent.height - (root.show-bookmarks-bar ? 98px : 72px));
+        background: #13151a;
+
+        VerticalLayout {
+            padding: 24px;
+            spacing: 16px;
+
+            Text {
+                text: root.show-bookmarks-view ? "Petal Bookmarks (Native CPU)" : "Petal Home (0 Renderers)";
+                color: #f8fafc;
+                font-size: 20px;
+            }
+
+            Rectangle {
+                height: 34px;
+                border-radius: 6px;
+                background: #1e2128;
+                border-width: 1px;
+                border-color: #334155;
+
+                TextInput {
+                    x: 10px;
+                    y: 6px;
+                    width: max(0px, parent.width - 20px);
+                    height: 22px;
+                    text <=> root.home-search-query;
+                    color: #f1f5f9;
+                    font-size: 13px;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 12px;
+
+                for tile in root.pinned-tiles: Rectangle {
+                    width: 150px;
+                    height: 64px;
+                    border-radius: 8px;
+                    background: #1e222b;
+                    border-width: 1px;
+                    border-color: tile.accent;
+
+                    Text {
+                        x: 10px;
+                        y: 12px;
+                        width: parent.width - 20px;
+                        text: tile.title;
+                        color: #e2e8f0;
+                        font-size: 13px;
+                        overflow: elide;
+                    }
+
+                    TouchArea {
+                        clicked => {
+                            root.navigate(tile.url);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
