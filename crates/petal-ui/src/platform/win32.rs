@@ -1,8 +1,12 @@
 //! Win32 CPU-only GDI/DIB chrome surface and child `WebContents` container `HWND`.
 //!
-//! Renders the 72 px (or 98 px with bookmarks bar) top chrome strip and optional
-//! zero-renderer native Home/Bookmarks surface using pure CPU `CreateDIBSection` +
+//! Renders the 72 px (or 98 px with bookmarks bar) frameless CSD top chrome strip and
+//! optional zero-renderer native Home/Bookmarks surface using pure CPU `CreateDIBSection` +
 //! `BitBlt` with zero GPU, Direct3D, Vulkan, OpenGL, `wgpu`, or `WebView` contexts.
+
+mod branding;
+mod desktop;
+pub use desktop::{DesktopChrome, show_error};
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -13,42 +17,62 @@ use std::rc::Rc;
 use std::sync::Once;
 
 use petal_core::{ReloadMode, TabId, ThreadAffinityGuard};
-use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection,
-    CreatePen, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawFocusRect, DrawTextW,
-    EndPaint, FillRect, HBITMAP, HDC, HGDIOBJ, InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT,
-    PS_SOLID, RGBQUAD, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+    CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DeleteDC, DeleteObject,
+    DrawFocusRect, DrawTextW, EndPaint, FF_SWISS, FW_NORMAL, FillRect, HBITMAP, HBRUSH, HDC, HFONT,
+    HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, RGBQUAD, SRCCOPY, ScreenToClient,
+    SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::Accessibility::NotifyWinEvent;
-use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, SetFocus, VK_ADD, VK_CONTROL, VK_ESCAPE, VK_F5, VK_F6, VK_F12, VK_MENU,
-    VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_SHIFT, VK_SUBTRACT, VK_TAB,
+    GetFocus, GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ADD,
+    VK_CONTROL, VK_ESCAPE, VK_F5, VK_F6, VK_F12, VK_MENU, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS,
+    VK_SHIFT, VK_SUBTRACT, VK_TAB,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, EVENT_OBJECT_SHOW,
-    GWLP_USERDATA, GetWindowLongPtrW, IDC_ARROW, LoadCursorW, MoveWindow, OBJID_CLIENT,
-    PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOW, SetWindowLongPtrW, ShowWindow, WM_APP,
-    WM_DESTROY, WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONUP, WM_PAINT, WM_SETFOCUS,
-    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    AppendMenuW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DestroyWindow, EVENT_OBJECT_SHOW, GWLP_USERDATA, GetWindowLongPtrW, GetWindowRect,
+    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, IDC_ARROW, IsZoomed, LoadCursorW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MoveWindow,
+    NCCALCSIZE_PARAMS, OBJID_CLIENT, PostMessageW, RegisterClassExW, SM_CXFRAME, SM_CXPADDEDBORDER,
+    SM_CYFRAME, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN, TrackPopupMenu, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_SIZE, WNDCLASSEXW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::NativeWindowChrome;
 use crate::accessibility::{LazyAccessibilityBridge, Snapshot, sync_web_request};
+use crate::canvas::PixelCanvas;
 use crate::focus::{FocusKey, FocusMove, FocusRing, FocusTarget};
+use crate::icons;
 use crate::model::{
     AudioState, BOOKMARKS_BAR_HEIGHT_PX, CHROME_STRIP_HEIGHT_PX, ChromeViewModel,
-    NativeSurfaceHandle, TabStripItem, UiCommand, UiError,
+    NativeSurfaceHandle, UiCommand, UiError,
 };
-use crate::tab_strip::{TabStripHit, TabStripLayout, VirtualizedTabStrip};
+use crate::tab_strip::{
+    NEW_TAB_BUTTON_WIDTH_PX, TAB_ROW_HEIGHT_PX, TabStripHit, TabStripLayout, VirtualizedTabStrip,
+};
+use crate::theme::{
+    self, BookmarkChipSlot, ChromeGeometry, ICON_BUTTON_RADIUS_PX, OMNIBOX_RADIUS_PX,
+    RIGHT_CONTROLS_WIDTH_PX, RgbHex, TAB_PILL_RADIUS_PX, TAB_PILL_VERTICAL_MARGIN_PX, colors,
+};
 
 const DEFAULT_DPI: u32 = 96;
 const INSTALL_ACCESSKIT: u32 = WM_APP + 1;
 const UIA_ROOT_OBJECT: i32 = -25;
 const DT_SINGLELINE_VCENTER: u32 = 0x0000_0024;
 const DT_LEFT_ELLIPSIS: u32 = 0x0000_8024;
+const EN_SETFOCUS_CODE: u32 = 0x0100;
+const EN_KILLFOCUS_CODE: u32 = 0x0200;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 static REGISTER_CLASS: Once = Once::new();
 const CLASS_NAME_UTF16: &[u16] = &[
@@ -78,25 +102,62 @@ const STATIC_CLASS_UTF16: &[u16] = &[
     0,
 ];
 
+/// Interactive chrome hover target for visual feedback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChromeHover {
+    Tab(TabId),
+    CloseTab(TabId),
+    NewTabButton,
+    TabListButton,
+    MinButton,
+    MaxButton,
+    CloseButton,
+    BackButton,
+    ForwardButton,
+    ReloadButton,
+    BookmarkStarButton,
+    OmniboxShieldButton,
+    ExtensionsButton,
+    DownloadsButton,
+    MenuButton,
+    BookmarksAppsButton,
+    BookmarkChip(usize),
+}
+
 /// Shared per-window state accessed from both `Win32ChromeWindow` and `wnd_proc`
 /// strictly on the owning UI thread.
+#[allow(clippy::struct_excessive_bools)]
 struct SharedWindowState {
     commands: VecDeque<UiCommand>,
     last_layout: Option<TabStripLayout>,
+    last_model: Option<ChromeViewModel>,
+    bookmark_chips: Vec<BookmarkChipSlot>,
     active_tab: Option<TabId>,
     content_hwnd: HWND,
+    omnibox_hwnd: HWND,
     focus: FocusRing,
     access: LazyAccessibilityBridge,
     requested_web_tree: Option<TabId>,
     strip_dc: HDC,
     strip_bitmap: HBITMAP,
     strip_old_bitmap: HGDIOBJ,
+    dib_bits: *mut u8,
+    dib_bytes: usize,
+    ui_font: HFONT,
+    small_font: HFONT,
+    omnibox_brush: HBRUSH,
     last_bitmap_delete_ok: bool,
     strip_width_px: u32,
     strip_height_px: u32,
     client_width_px: u32,
     client_height_px: u32,
     showing_native_home: bool,
+    show_bookmarks_bar: bool,
+    omnibox_focused: bool,
+    is_maximized: bool,
+    hovered: Option<ChromeHover>,
+    tracking_mouse: bool,
+    reload_action: UiCommand,
     native_home_search: String,
     native_home_tile_count: usize,
     native_home_show_bookmarks: bool,
@@ -107,20 +168,34 @@ impl SharedWindowState {
         Self {
             commands: VecDeque::new(),
             last_layout: None,
+            last_model: None,
+            bookmark_chips: Vec::new(),
             active_tab: None,
             content_hwnd: ptr::null_mut(),
+            omnibox_hwnd: ptr::null_mut(),
             focus: FocusRing::default(),
             access: LazyAccessibilityBridge::default(),
             requested_web_tree: None,
             strip_dc: ptr::null_mut(),
             strip_bitmap: ptr::null_mut(),
             strip_old_bitmap: ptr::null_mut(),
+            dib_bits: ptr::null_mut(),
+            dib_bytes: 0,
+            ui_font: ptr::null_mut(),
+            small_font: ptr::null_mut(),
+            omnibox_brush: ptr::null_mut(),
             last_bitmap_delete_ok: true,
             strip_width_px: width_px,
             strip_height_px: CHROME_STRIP_HEIGHT_PX,
             client_width_px: width_px,
             client_height_px: height_px,
             showing_native_home: false,
+            show_bookmarks_bar: false,
+            omnibox_focused: false,
+            is_maximized: false,
+            hovered: None,
+            tracking_mouse: false,
+            reload_action: UiCommand::Reload(ReloadMode::Normal),
             native_home_search: String::new(),
             native_home_tile_count: 0,
             native_home_show_bookmarks: false,
@@ -150,6 +225,19 @@ impl SharedWindowState {
         movement.enqueue(self.active_tab, &mut self.commands);
     }
 
+    fn ensure_fonts_and_brushes(&mut self) {
+        if self.ui_font.is_null() {
+            self.ui_font = create_segoe_font(-13);
+        }
+        if self.small_font.is_null() {
+            self.small_font = create_segoe_font(-12);
+        }
+        if self.omnibox_brush.is_null() {
+            // SAFETY: Creating cached `#08080A` solid brush for `WM_CTLCOLOREDIT`.
+            self.omnibox_brush = unsafe { CreateSolidBrush(color_from_u32(colors::OMNIBOX_FILL)) };
+        }
+    }
+
     fn release_gdi(&mut self) {
         // Restore the DC's original stock 1x1 bitmap BEFORE deleting our DIB section so
         // `DeleteObject` reclaims `strip_bitmap` synchronously per Win32 GDI contract.
@@ -173,6 +261,189 @@ impl SharedWindowState {
             }
             self.strip_dc = ptr::null_mut();
         }
+        self.dib_bits = ptr::null_mut();
+        self.dib_bytes = 0;
+    }
+
+    fn release_cached_resources(&mut self) {
+        self.release_gdi();
+        if !self.ui_font.is_null() {
+            // SAFETY: Owned HFONT created on this thread.
+            unsafe { DeleteObject(self.ui_font.cast()) };
+            self.ui_font = ptr::null_mut();
+        }
+        if !self.small_font.is_null() {
+            // SAFETY: Owned HFONT created on this thread.
+            unsafe { DeleteObject(self.small_font.cast()) };
+            self.small_font = ptr::null_mut();
+        }
+        if !self.omnibox_brush.is_null() {
+            // SAFETY: Owned HBRUSH created on this thread.
+            unsafe { DeleteObject(self.omnibox_brush.cast()) };
+            self.omnibox_brush = ptr::null_mut();
+        }
+    }
+
+    fn repaint_from_cached(&mut self) {
+        let Some(model) = self.last_model.clone() else {
+            return;
+        };
+        let Some(layout) = self.last_layout.clone() else {
+            return;
+        };
+        self.paint_strip_to_dib(&model, &layout);
+    }
+
+    fn paint_strip_to_dib(&mut self, model: &ChromeViewModel, layout: &TabStripLayout) {
+        let dc = self.strip_dc;
+        if dc.is_null() || self.dib_bits.is_null() || self.dib_bytes == 0 {
+            return;
+        }
+        self.ensure_fonts_and_brushes();
+
+        let width_px = self.strip_width_px;
+        let strip_h = self.strip_height_px;
+        let geom = ChromeGeometry::compute(width_px, model.show_bookmarks_bar);
+        let chips = if model.show_bookmarks_bar {
+            geom.bookmark_chips(&model.native_home.pinned_tiles)
+        } else {
+            Vec::new()
+        };
+        self.bookmark_chips.clone_from(&chips);
+
+        let hovered = self.hovered;
+        let omnibox_focused = self.omnibox_focused;
+        let is_maximized = self.is_maximized;
+
+        // Paint crisp anti-aliased backgrounds, pills, borders, and vector icons into the CPU DIB.
+        {
+            // SAFETY: `self.dib_bits` is valid for `self.dib_bytes` bytes while `strip_bitmap` is alive.
+            let bits = unsafe { std::slice::from_raw_parts_mut(self.dib_bits, self.dib_bytes) };
+            let mut canvas = PixelCanvas::new(bits, width_px, strip_h);
+            paint_chrome_pixels(
+                &mut canvas,
+                &geom,
+                model,
+                layout,
+                &chips,
+                hovered,
+                omnibox_focused,
+                is_maximized,
+            );
+        }
+
+        paint_chrome_text(
+            dc,
+            self.ui_font,
+            self.small_font,
+            &geom,
+            model,
+            layout,
+            &chips,
+            self.omnibox_hwnd.is_null(),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_chrome_text(
+    dc: HDC,
+    ui_font: HFONT,
+    small_font: HFONT,
+    geom: &ChromeGeometry,
+    model: &ChromeViewModel,
+    layout: &TabStripLayout,
+    chips: &[BookmarkChipSlot],
+    draw_omnibox_fallback: bool,
+) {
+    let old_font = if ui_font.is_null() {
+        ptr::null_mut()
+    } else {
+        // SAFETY: Selecting cached `ui_font` into `dc`.
+        unsafe { SelectObject(dc, ui_font.cast()) }
+    };
+
+    for pill in &layout.visible_group_pills {
+        let label = model
+            .groups
+            .iter()
+            .find(|g| g.id == pill.group_id)
+            .map_or("Group", |g| g.label.as_str());
+        let x1 = to_i32(pill.x_px).unwrap_or(0);
+        let x2 = to_i32(pill.x_px.saturating_add(pill.width_px)).unwrap_or(x1);
+        draw_text_line(
+            dc,
+            label,
+            x1 + 10,
+            5,
+            x2 - 8,
+            31,
+            color_from_u32(colors::WHITE),
+        );
+    }
+
+    for slot in &layout.visible_tabs {
+        if slot.is_pinned {
+            continue;
+        }
+        if let Some(tab) = model.tabs.get(slot.tab_index) {
+            let x1 = to_i32(slot.x_px).unwrap_or(0);
+            let x2 = to_i32(slot.x_px.saturating_add(slot.width_px)).unwrap_or(x1);
+            let has_audio = slot.audio_state != AudioState::Silent && slot.width_px >= 64;
+            let text_left = x1 + if has_audio { 48 } else { 32 };
+            let text_right = (x2 - 26).max(text_left);
+            let fg = if slot.is_active {
+                color_from_u32(colors::TEXT_PRIMARY)
+            } else {
+                color_from_u32(colors::TEXT_SECONDARY)
+            };
+            draw_text_line(dc, &tab.title, text_left, 4, text_right, 32, fg);
+        }
+    }
+
+    if draw_omnibox_fallback {
+        let r = geom.omnibox_edit_rect;
+        let (text, fg) = if model.address_bar_text.is_empty() {
+            ("Search or enter address", colors::ICON_MUTED)
+        } else {
+            (model.address_bar_text.as_str(), colors::TEXT_PRIMARY)
+        };
+        draw_text_line(
+            dc,
+            text,
+            to_i32(r.x1).unwrap_or(0),
+            to_i32(r.y1).unwrap_or(0),
+            to_i32(r.x2).unwrap_or(0),
+            to_i32(r.y2).unwrap_or(0),
+            color_from_u32(fg),
+        );
+    }
+
+    if model.show_bookmarks_bar {
+        if !small_font.is_null() {
+            // SAFETY: Selecting cached `small_font` into `dc`.
+            unsafe { SelectObject(dc, small_font.cast()) };
+        }
+        for chip in chips {
+            if let Some(tile) = model.native_home.pinned_tiles.get(chip.tile_index) {
+                let x1 = to_i32(chip.rect.x1.saturating_add(22)).unwrap_or(0);
+                let x2 = to_i32(chip.rect.x2.saturating_sub(6)).unwrap_or(x1);
+                draw_text_line(
+                    dc,
+                    &tile.title,
+                    x1,
+                    to_i32(chip.rect.y1).unwrap_or(0),
+                    x2,
+                    to_i32(chip.rect.y2).unwrap_or(0),
+                    color_from_u32(colors::TEXT_SECONDARY),
+                );
+            }
+        }
+    }
+
+    if !old_font.is_null() {
+        // SAFETY: Restoring previous font on `dc`.
+        unsafe { SelectObject(dc, old_font) };
     }
 }
 
@@ -205,8 +476,8 @@ impl std::fmt::Debug for Win32ChromeWindow {
 }
 
 impl Win32ChromeWindow {
-    /// Creates a new Win32 CPU-rendered chrome window and child `WebContents` container `HWND`
-    /// bound to the current UI thread.
+    /// Creates a new frameless Win32 CPU-rendered chrome window and child `WebContents` container
+    /// `HWND` bound to the current UI thread.
     ///
     /// Pass `visible = false` for headless/automated tests.
     pub fn new(title: &str, width_px: u32, height_px: u32, visible: bool) -> Result<Self, UiError> {
@@ -260,8 +531,19 @@ impl Win32ChromeWindow {
             ));
         }
 
-        // SAFETY: `hwnd` is a valid window created on this thread.
+        // SAFETY: `hwnd` is a valid window created on this thread. Trigger `WM_NCCALCSIZE`
+        // before publishing `GWLP_USERDATA` so constructor frame setup does not queue `Resize`.
         unsafe {
+            apply_dwm_frameless_attributes(hwnd);
+            SetWindowPos(
+                hwnd,
+                ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_raw as isize);
         }
 
@@ -511,6 +793,8 @@ impl Win32ChromeWindow {
         state.strip_dc = dc;
         state.strip_bitmap = bitmap;
         state.strip_old_bitmap = old_bitmap;
+        state.dib_bits = bits_ptr.cast::<u8>();
+        state.dib_bytes = byte_len;
         state.strip_width_px = width_px;
         state.strip_height_px = strip_height_px;
         self.dib_bits = bits_ptr.cast::<u8>();
@@ -532,136 +816,6 @@ impl Win32ChromeWindow {
                         SW_SHOW
                     },
                 );
-            }
-        }
-    }
-
-    fn paint_strip_to_dib(&mut self, model: &ChromeViewModel, layout: &TabStripLayout) {
-        let strip_h = model.chrome_height_px();
-        let dc = self.state.borrow().strip_dc;
-        if dc.is_null() {
-            return;
-        }
-
-        let w_i32 = to_i32(self.width_px).unwrap_or(0);
-        let h_i32 = to_i32(strip_h).unwrap_or(0);
-
-        // Background fill for the 72 px (or 98 px) top chrome strip.
-        fill_solid_rect(dc, 0, 0, w_i32, h_i32, rgb(0x1E, 0x20, 0x28));
-        // Toolbar row background (y = 36..72).
-        fill_solid_rect(dc, 0, 36, w_i32, 72, rgb(0x28, 0x2B, 0x36));
-
-        // Paint group pills.
-        for pill in &layout.visible_group_pills {
-            let color = model
-                .groups
-                .iter()
-                .find(|g| g.id == pill.group_id)
-                .map_or(0x4B_55_63, |g| g.color_rgb);
-            let x1 = to_i32(pill.x_px).unwrap_or(0);
-            let x2 = to_i32(pill.x_px.saturating_add(pill.width_px)).unwrap_or(x1);
-            fill_solid_rect(dc, x1 + 2, 6, x2 - 2, 30, color_from_u32(color));
-            let label = model
-                .groups
-                .iter()
-                .find(|g| g.id == pill.group_id)
-                .map_or("Group", |g| g.label.as_str());
-            draw_text_line(dc, label, x1 + 8, 6, x2 - 6, 30, rgb(0xFF, 0xFF, 0xFF));
-        }
-
-        // Paint visible tab slots (O(visible_count)).
-        for slot in &layout.visible_tabs {
-            let x1 = to_i32(slot.x_px).unwrap_or(0);
-            let x2 = to_i32(slot.x_px.saturating_add(slot.width_px)).unwrap_or(x1);
-            let bg = if slot.is_active {
-                rgb(0x28, 0x2B, 0x36)
-            } else {
-                rgb(0x22, 0x25, 0x2E)
-            };
-            fill_solid_rect(dc, x1 + 1, 4, x2 - 1, 36, bg);
-
-            if let Some(tab) = model.tabs.get(slot.tab_index) {
-                self.paint_tab_favicon(tab, slot.x_px.saturating_add(8), 10, strip_h);
-                if !slot.is_pinned {
-                    let text_left = x1
-                        + if tab.favicon_rgba_16x16.is_some() {
-                            28
-                        } else {
-                            10
-                        };
-                    let text_right = (x2 - 22).max(text_left);
-                    let fg = if slot.is_active {
-                        rgb(0xF3, 0xF4, 0xF6)
-                    } else {
-                        rgb(0x9C, 0xA3, 0xAF)
-                    };
-                    draw_text_line(dc, &tab.title, text_left, 4, text_right, 34, fg);
-                    if slot.width_px >= 48 {
-                        draw_text_line(dc, "x", x2 - 16, 4, x2 - 4, 34, rgb(0x9C, 0xA3, 0xAF));
-                    }
-                    if slot.audio_state != AudioState::Silent && slot.width_px >= 64 {
-                        let badge = match slot.audio_state {
-                            AudioState::Playing => "A",
-                            AudioState::Muted => "M",
-                            AudioState::Silent => "",
-                        };
-                        draw_text_line(dc, badge, x1 + 6, 4, x1 + 20, 34, rgb(0x93, 0xC5, 0xFD));
-                    }
-                }
-            }
-        }
-
-        // Paint trailing '+' new-tab button.
-        let new_tab_x = to_i32(self.width_px.saturating_sub(32)).unwrap_or(0);
-        draw_text_line(
-            dc,
-            "+",
-            new_tab_x + 8,
-            4,
-            w_i32 - 4,
-            34,
-            rgb(0xD1, 0xD5, 0xDB),
-        );
-
-        paint_toolbar_and_bookmarks(dc, w_i32, h_i32, model);
-    }
-
-    fn paint_tab_favicon(&self, tab: &TabStripItem, dst_x: u32, dst_y: u32, strip_h: u32) {
-        let Some(ref rgba) = tab.favicon_rgba_16x16 else {
-            return;
-        };
-        if self.dib_bits.is_null() {
-            return;
-        }
-        let stride = self.width_px as usize;
-        for row in 0_u32..16 {
-            let py = dst_y + row;
-            if py >= strip_h {
-                break;
-            }
-            for col in 0_u32..16 {
-                let px = dst_x + col;
-                if px >= self.width_px {
-                    break;
-                }
-                let src_idx = ((row * 16 + col) * 4) as usize;
-                let r = rgba[src_idx];
-                let g = rgba[src_idx + 1];
-                let b = rgba[src_idx + 2];
-                let a = rgba[src_idx + 3];
-                if a == 0 {
-                    continue;
-                }
-                let dst_idx = (py as usize * stride + px as usize) * 4;
-                if dst_idx + 3 < self.dib_bytes {
-                    // SAFETY: `dst_idx + 3 < self.dib_bytes` guarantees in-bounds write to top-down BGRA DIB.
-                    unsafe {
-                        *self.dib_bits.add(dst_idx) = b;
-                        *self.dib_bits.add(dst_idx + 1) = g;
-                        *self.dib_bits.add(dst_idx + 2) = r;
-                        *self.dib_bits.add(dst_idx + 3) = a;
-                    }
-                }
             }
         }
     }
@@ -712,6 +866,8 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
             let mut state = self.state.borrow_mut();
             state.client_width_px = width_px;
             state.client_height_px = height_px;
+            // SAFETY: Querying window maximize state on the owning thread.
+            state.is_maximized = unsafe { IsZoomed(self.hwnd) } != 0;
         }
         self.sync_child_container(self.last_show_bookmarks_bar, self.last_showing_native_home);
         Ok(())
@@ -730,8 +886,9 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
             self.rebuild_strip_dib(self.width_px, strip_h)?;
         }
 
-        let layout = VirtualizedTabStrip::compute_layout(
+        let layout = VirtualizedTabStrip::compute_layout_with_reserve(
             self.width_px,
+            RIGHT_CONTROLS_WIDTH_PX,
             model.scroll_offset_px,
             &model.tabs,
             &model.groups,
@@ -741,8 +898,17 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
         let events = {
             let mut state = self.state.borrow_mut();
             state.last_layout = Some(layout.clone());
+            state.last_model = Some(model.clone());
             state.active_tab = active_tab;
             state.showing_native_home = model.showing_native_home;
+            state.show_bookmarks_bar = model.show_bookmarks_bar;
+            // SAFETY: Querying window maximize state on the owning thread.
+            state.is_maximized = unsafe { IsZoomed(self.hwnd) } != 0;
+            state.reload_action = if model.is_loading {
+                UiCommand::Stop
+            } else {
+                UiCommand::Reload(ReloadMode::Normal)
+            };
             state
                 .native_home_search
                 .clone_from(&model.native_home.search_query);
@@ -752,6 +918,7 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
                 model.show_bookmarks_bar,
                 active_tab.is_some() && !model.showing_native_home,
             );
+            state.paint_strip_to_dib(model, &layout);
             state.sync_accessibility()
         };
         raise(events);
@@ -759,7 +926,6 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
         self.last_show_bookmarks_bar = model.show_bookmarks_bar;
         self.last_showing_native_home = model.showing_native_home;
 
-        self.paint_strip_to_dib(model, &layout);
         self.sync_child_container(model.show_bookmarks_bar, model.showing_native_home);
 
         // SAFETY: `self.hwnd` is a valid HWND owned by this thread.
@@ -826,8 +992,10 @@ impl Drop for Win32ChromeWindow {
         {
             let mut state = self.state.borrow_mut();
             state.access.deactivate();
-            state.release_gdi();
+            state.release_cached_resources();
         }
+        self.dib_bits = ptr::null_mut();
+        self.dib_bytes = 0;
 
         if !self.content_hwnd.is_null() {
             // SAFETY: `content_hwnd` is a valid child HWND created on this thread.
@@ -877,7 +1045,8 @@ pub const fn command_for_hit(hit: TabStripHit) -> UiCommand {
 /// Translates a Win32 virtual-key + modifier chord into a browser [`UiCommand`].
 ///
 /// Covers `Ctrl+T`, `Ctrl+W`, `Ctrl+Shift+T`, `Ctrl+L`, `Ctrl+F`, `Ctrl+P`, `Ctrl+S`,
-/// `Ctrl+R`, `Ctrl+Shift+R`, `Ctrl+Plus`/`Ctrl+Minus`/`Ctrl+0`, `F5`, `F12`, and `Shift+Esc`.
+/// `Ctrl+R`, `Ctrl+Shift+R`, `Ctrl+D`, `Ctrl+Plus`/`Ctrl+Minus`/`Ctrl+0`, `F5`, `F12`, and
+/// `Shift+Esc`.
 pub const fn translate_accelerator(
     vk: u16,
     ctrl: bool,
@@ -886,7 +1055,11 @@ pub const fn translate_accelerator(
     active_tab: Option<TabId>,
 ) -> Option<UiCommand> {
     if alt {
-        return None;
+        return match vk {
+            0x25 => Some(UiCommand::GoBack),
+            0x27 => Some(UiCommand::GoForward),
+            _ => None,
+        };
     }
 
     if ctrl && !shift {
@@ -896,6 +1069,12 @@ pub const fn translate_accelerator(
                 Some(id) => Some(UiCommand::CloseTab(id)),
                 None => None,
             },
+            0x44 => Some(UiCommand::ToggleBookmark),
+            0x4D => match active_tab {
+                Some(id) => Some(UiCommand::ToggleMute(id)),
+                None => None,
+            },
+            VK_TAB => Some(UiCommand::NextTab),
             0x4C => Some(UiCommand::FocusAddressBar),
             0x46 => Some(UiCommand::OpenFindInPage),
             0x50 => Some(UiCommand::PrintToPdf),
@@ -911,6 +1090,13 @@ pub const fn translate_accelerator(
     if ctrl && shift {
         return match vk {
             0x54 => Some(UiCommand::ReopenClosedTab),
+            0x4e => Some(UiCommand::NewPrivateTab),
+            0x4f => Some(UiCommand::OpenBookmarks),
+            0x4b => match active_tab {
+                Some(id) => Some(UiCommand::ToggleKeepActive(id)),
+                None => None,
+            },
+            0x42 => Some(UiCommand::ToggleShields),
             0x52 => Some(UiCommand::Reload(ReloadMode::BypassingCache)),
             _ => None,
         };
@@ -935,6 +1121,67 @@ pub const fn translate_accelerator(
     None
 }
 
+unsafe fn apply_dwm_frameless_attributes(hwnd: HWND) {
+    type DwmSetWindowAttributeFn = unsafe extern "system" fn(
+        hwnd: HWND,
+        dw_attribute: u32,
+        pv_attribute: *const c_void,
+        cb_attribute: u32,
+    ) -> i32;
+
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_ROUND: u32 = 2;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+
+    let dll_name = to_wide_null("dwmapi.dll");
+    // SAFETY: Loading standard system `dwmapi.dll` if present on Windows 11.
+    let module = unsafe { LoadLibraryW(dll_name.as_ptr()) };
+    if module.is_null() {
+        return;
+    }
+    // SAFETY: Resolving `DwmSetWindowAttribute` symbol from `dwmapi.dll`.
+    let proc = unsafe { GetProcAddress(module, c"DwmSetWindowAttribute".as_ptr().cast()) };
+    if let Some(func) = proc {
+        // SAFETY: Signature matches Win32 `DwmSetWindowAttribute`.
+        let set_attr: DwmSetWindowAttributeFn = unsafe { std::mem::transmute(func) };
+        let round: u32 = DWMWCP_ROUND;
+        let border: COLORREF = color_from_u32(colors::BORDER_SUBTLE);
+        // SAFETY: `hwnd` is a valid top-level window on this thread.
+        unsafe {
+            let _ = set_attr(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&raw const round).cast(),
+                4,
+            );
+            let _ = set_attr(hwnd, DWMWA_BORDER_COLOR, (&raw const border).cast(), 4);
+        }
+    }
+}
+
+fn create_segoe_font(height: i32) -> HFONT {
+    let face = to_wide_null("Segoe UI");
+    // SAFETY: `CreateFontW` creates a standard ClearType GDI font owned by caller.
+    unsafe {
+        CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            i32::try_from(FW_NORMAL).unwrap_or(400),
+            0,
+            0,
+            0,
+            u32::from(DEFAULT_CHARSET),
+            u32::from(OUT_DEFAULT_PRECIS),
+            u32::from(CLIP_DEFAULT_PRECIS),
+            u32::from(CLEARTYPE_QUALITY),
+            u32::from(DEFAULT_PITCH | FF_SWISS),
+            face.as_ptr(),
+        )
+    }
+}
+
 fn ensure_window_class() -> Result<(), UiError> {
     let mut registered = true;
     REGISTER_CLASS.call_once(|| {
@@ -949,12 +1196,12 @@ fn ensure_window_class() -> Result<(), UiError> {
                 cbClsExtra: 0,
                 cbWndExtra: 0,
                 hInstance: hinstance,
-                hIcon: ptr::null_mut(),
+                hIcon: branding::window_icon(hinstance, false),
                 hCursor: cursor,
                 hbrBackground: ptr::null_mut(),
                 lpszMenuName: ptr::null(),
                 lpszClassName: CLASS_NAME_UTF16.as_ptr(),
-                hIconSm: ptr::null_mut(),
+                hIconSm: branding::window_icon(hinstance, true),
             };
             if RegisterClassExW(&raw const wc) == 0 {
                 registered = false;
@@ -1083,6 +1330,649 @@ fn handle_accessibility_message(
     None
 }
 
+fn hit_test_chrome(state: &SharedWindowState, x: u32, y: u32) -> Option<ChromeHover> {
+    let geom = ChromeGeometry::compute(state.strip_width_px, state.show_bookmarks_bar);
+    if y < TAB_ROW_HEIGHT_PX {
+        if geom.close_btn.contains(x, y) {
+            return Some(ChromeHover::CloseButton);
+        }
+        if geom.max_btn.contains(x, y) {
+            return Some(ChromeHover::MaxButton);
+        }
+        if geom.min_btn.contains(x, y) {
+            return Some(ChromeHover::MinButton);
+        }
+        if geom.tab_list_btn.contains(x, y) {
+            return Some(ChromeHover::TabListButton);
+        }
+        if let Some(hit) = state
+            .last_layout
+            .as_ref()
+            .and_then(|layout| VirtualizedTabStrip::new().hit_test(layout, x, y))
+        {
+            return Some(match hit {
+                TabStripHit::CloseButton(id) => ChromeHover::CloseTab(id),
+                TabStripHit::Tab(id) | TabStripHit::PinToggle(id) | TabStripHit::MuteToggle(id) => {
+                    ChromeHover::Tab(id)
+                }
+                TabStripHit::NewTabButton | TabStripHit::GroupPill(_) => ChromeHover::NewTabButton,
+            });
+        }
+        return None;
+    }
+
+    if y < CHROME_STRIP_HEIGHT_PX {
+        if geom.back_btn.contains(x, y) {
+            return Some(ChromeHover::BackButton);
+        }
+        if geom.forward_btn.contains(x, y) {
+            return Some(ChromeHover::ForwardButton);
+        }
+        if geom.reload_btn.contains(x, y) {
+            return Some(ChromeHover::ReloadButton);
+        }
+        if geom.bookmark_star_btn.contains(x, y) {
+            return Some(ChromeHover::BookmarkStarButton);
+        }
+        if geom.omnibox_shield_btn.contains(x, y) {
+            return Some(ChromeHover::OmniboxShieldButton);
+        }
+        if geom.extensions_btn.contains(x, y) {
+            return Some(ChromeHover::ExtensionsButton);
+        }
+        if geom.downloads_btn.contains(x, y) {
+            return Some(ChromeHover::DownloadsButton);
+        }
+        if geom.menu_btn.contains(x, y) {
+            return Some(ChromeHover::MenuButton);
+        }
+        return None;
+    }
+
+    if state.show_bookmarks_bar && y < geom.total_height_px {
+        if geom.bookmarks_apps_btn.contains(x, y) {
+            return Some(ChromeHover::BookmarksAppsButton);
+        }
+        for chip in &state.bookmark_chips {
+            if chip.rect.contains(x, y) {
+                return Some(ChromeHover::BookmarkChip(chip.tile_index));
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+#[allow(clippy::cast_possible_wrap)]
+const fn ht_lresult(code: u32) -> LRESULT {
+    (code as i32) as LRESULT
+}
+
+#[inline]
+#[allow(clippy::cast_possible_wrap)]
+fn unpack_signed_coord(word: isize) -> i32 {
+    let raw = u16::try_from(word & 0xFFFF).unwrap_or(0);
+    i32::from(raw as i16)
+}
+
+fn hit_test_nc(hwnd: HWND, state: &SharedWindowState, screen_x: i32, screen_y: i32) -> LRESULT {
+    // SAFETY: `IsZoomed` and `GetWindowRect` inspect live `hwnd`.
+    let is_zoomed = unsafe { IsZoomed(hwnd) } != 0;
+    let mut wr: RECT = unsafe { zeroed() };
+    if unsafe { GetWindowRect(hwnd, &raw mut wr) } == 0 {
+        return ht_lresult(HTCLIENT);
+    }
+
+    if !is_zoomed {
+        const BORDER_X: i32 = 6;
+        const BORDER_BOTTOM: i32 = 6;
+        const BORDER_TOP: i32 = 4;
+
+        let left = screen_x < wr.left + BORDER_X;
+        let right = screen_x >= wr.right - BORDER_X;
+        let top = screen_y < wr.top + BORDER_TOP;
+        let bottom = screen_y >= wr.bottom - BORDER_BOTTOM;
+
+        return match (left, right, top, bottom) {
+            (true, _, true, _) => ht_lresult(HTTOPLEFT),
+            (_, true, true, _) => ht_lresult(HTTOPRIGHT),
+            (true, _, _, true) => ht_lresult(HTBOTTOMLEFT),
+            (_, true, _, true) => ht_lresult(HTBOTTOMRIGHT),
+            (true, _, _, _) => ht_lresult(HTLEFT),
+            (_, true, _, _) => ht_lresult(HTRIGHT),
+            (_, _, true, _) => ht_lresult(HTTOP),
+            (_, _, _, true) => ht_lresult(HTBOTTOM),
+            _ => nc_client_or_caption(hwnd, state, screen_x, screen_y),
+        };
+    }
+
+    nc_client_or_caption(hwnd, state, screen_x, screen_y)
+}
+
+fn nc_client_or_caption(
+    hwnd: HWND,
+    state: &SharedWindowState,
+    screen_x: i32,
+    screen_y: i32,
+) -> LRESULT {
+    let mut pt = POINT {
+        x: screen_x,
+        y: screen_y,
+    };
+    // SAFETY: `hwnd` is live on this thread.
+    if unsafe { ScreenToClient(hwnd, &raw mut pt) } == 0 {
+        return ht_lresult(HTCLIENT);
+    }
+    if pt.y < 0 || pt.x < 0 {
+        return ht_lresult(HTCLIENT);
+    }
+    let cx = pt.x.unsigned_abs();
+    let cy = pt.y.unsigned_abs();
+    if cy < TAB_ROW_HEIGHT_PX {
+        let geom = ChromeGeometry::compute(state.strip_width_px, state.show_bookmarks_bar);
+        let over_control = geom.min_btn.contains(cx, cy)
+            || geom.max_btn.contains(cx, cy)
+            || geom.close_btn.contains(cx, cy)
+            || geom.tab_list_btn.contains(cx, cy)
+            || state
+                .last_layout
+                .as_ref()
+                .and_then(|layout| VirtualizedTabStrip::new().hit_test(layout, cx, cy))
+                .is_some();
+        if over_control {
+            ht_lresult(HTCLIENT)
+        } else {
+            ht_lresult(HTCAPTION)
+        }
+    } else {
+        ht_lresult(HTCLIENT)
+    }
+}
+
+enum DeferredPopup {
+    None,
+    TabList(u32, u32),
+    MainMenu(u32, u32),
+    FocusEdit(HWND),
+}
+
+fn handle_row1_click(
+    hwnd: HWND,
+    state: &mut SharedWindowState,
+    geom: &ChromeGeometry,
+    x: u32,
+    y: u32,
+) -> DeferredPopup {
+    if geom.close_btn.contains(x, y) {
+        // SAFETY: `hwnd` is valid on this thread.
+        unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+        DeferredPopup::None
+    } else if geom.min_btn.contains(x, y) {
+        // SAFETY: `hwnd` is valid on this thread.
+        unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+        DeferredPopup::None
+    } else if geom.max_btn.contains(x, y) {
+        // SAFETY: `hwnd` is valid on this thread.
+        unsafe {
+            let zoomed = IsZoomed(hwnd) != 0;
+            ShowWindow(hwnd, if zoomed { SW_RESTORE } else { SW_MAXIMIZE });
+        }
+        DeferredPopup::None
+    } else if geom.tab_list_btn.contains(x, y) {
+        DeferredPopup::TabList(geom.tab_list_btn.x2, geom.tab_list_btn.y2)
+    } else {
+        if let Some(hit) = state
+            .last_layout
+            .as_ref()
+            .and_then(|layout| VirtualizedTabStrip::new().hit_test(layout, x, y))
+        {
+            state.commands.push_back(command_for_hit(hit));
+        }
+        DeferredPopup::None
+    }
+}
+
+fn handle_row2_click(
+    state: &mut SharedWindowState,
+    geom: &ChromeGeometry,
+    x: u32,
+    y: u32,
+) -> DeferredPopup {
+    if geom.back_btn.contains(x, y) {
+        if state.last_model.as_ref().is_none_or(|m| m.can_go_back) {
+            state.commands.push_back(UiCommand::GoBack);
+        }
+    } else if geom.forward_btn.contains(x, y) {
+        if state.last_model.as_ref().is_none_or(|m| m.can_go_forward) {
+            state.commands.push_back(UiCommand::GoForward);
+        }
+    } else if geom.reload_btn.contains(x, y) {
+        let cmd = state.reload_action.clone();
+        state.commands.push_back(cmd);
+    } else if geom.bookmark_star_btn.contains(x, y) {
+        state.commands.push_back(UiCommand::ToggleBookmark);
+    } else if geom.omnibox_shield_btn.contains(x, y) {
+        state.commands.push_back(UiCommand::ToggleShields);
+    } else if geom.omnibox_rect.contains(x, y) {
+        if state.omnibox_hwnd.is_null() {
+            state.commands.push_back(UiCommand::FocusAddressBar);
+        } else {
+            return DeferredPopup::FocusEdit(state.omnibox_hwnd);
+        }
+    } else if geom.extensions_btn.contains(x, y) || geom.downloads_btn.contains(x, y) {
+        state.commands.push_back(UiCommand::OpenTaskManager);
+    } else if geom.menu_btn.contains(x, y) {
+        return DeferredPopup::MainMenu(geom.menu_btn.x2, geom.menu_btn.y2);
+    }
+    DeferredPopup::None
+}
+
+fn handle_row3_click(state: &mut SharedWindowState, geom: &ChromeGeometry, x: u32, y: u32) {
+    if geom.bookmarks_apps_btn.contains(x, y) {
+        state.commands.push_back(UiCommand::OpenBookmarks);
+    } else if let Some(chip) = state.bookmark_chips.iter().find(|c| c.rect.contains(x, y))
+        && let Some(url) = state
+            .last_model
+            .as_ref()
+            .and_then(|m| m.native_home.pinned_tiles.get(chip.tile_index))
+            .map(|t| t.url.clone())
+    {
+        state.commands.push_back(UiCommand::Navigate(url));
+    }
+}
+
+fn queue_click(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, x: u32, y: u32) {
+    let popup = {
+        let mut state = state_cell.borrow_mut();
+        let geom = ChromeGeometry::compute(state.strip_width_px, state.show_bookmarks_bar);
+
+        if y < TAB_ROW_HEIGHT_PX {
+            handle_row1_click(hwnd, &mut state, &geom, x, y)
+        } else if y < CHROME_STRIP_HEIGHT_PX {
+            handle_row2_click(&mut state, &geom, x, y)
+        } else if state.show_bookmarks_bar && y < geom.total_height_px {
+            handle_row3_click(&mut state, &geom, x, y);
+            DeferredPopup::None
+        } else {
+            DeferredPopup::None
+        }
+    };
+
+    match popup {
+        DeferredPopup::None => {}
+        DeferredPopup::FocusEdit(edit) => {
+            // SAFETY: `edit` is the child address HWND owned by this window.
+            unsafe { SetFocus(edit) };
+        }
+        DeferredPopup::TabList(anchor_x, anchor_y) => {
+            show_tab_list_menu(hwnd, state_cell, anchor_x, anchor_y);
+        }
+        DeferredPopup::MainMenu(anchor_x, anchor_y) => {
+            show_main_menu(hwnd, state_cell, anchor_x, anchor_y);
+        }
+    }
+}
+
+fn show_tab_list_menu(
+    hwnd: HWND,
+    state_cell: &RefCell<SharedWindowState>,
+    anchor_x: u32,
+    anchor_y: u32,
+) {
+    let tabs: Vec<(TabId, String, bool)> = {
+        let state = state_cell.borrow();
+        let Some(model) = state.last_model.as_ref() else {
+            return;
+        };
+        model
+            .tabs
+            .iter()
+            .map(|t| (t.id, t.title.clone(), t.is_active))
+            .collect()
+    };
+    if tabs.is_empty() {
+        return;
+    }
+
+    let mut pt = POINT {
+        x: to_i32(anchor_x).unwrap_or(0),
+        y: to_i32(anchor_y).unwrap_or(0),
+    };
+    // SAFETY: Building and displaying a transient Win32 popup menu on the UI thread.
+    let chosen = unsafe {
+        ClientToScreen(hwnd, &raw mut pt);
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        for (idx, (_, title, active)) in tabs.iter().enumerate() {
+            let label = to_wide_null(if title.is_empty() { "New tab" } else { title });
+            let flags = MF_STRING | if *active { MF_CHECKED } else { 0 };
+            AppendMenuW(menu, flags, idx + 1, label.as_ptr());
+        }
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            ptr::null(),
+        );
+        DestroyMenu(menu);
+        cmd
+    };
+
+    if chosen > 0
+        && let Ok(idx) = usize::try_from(chosen - 1)
+        && let Some((id, _, _)) = tabs.get(idx)
+    {
+        state_cell
+            .borrow_mut()
+            .commands
+            .push_back(UiCommand::SelectTab(*id));
+    }
+}
+
+const MENU_NEW_TAB: usize = 1;
+const MENU_PRIVATE_TAB: usize = 2;
+const MENU_TOGGLE_BOOKMARKS_BAR: usize = 3;
+const MENU_OPEN_BOOKMARKS: usize = 4;
+const MENU_TOGGLE_SHIELDS: usize = 5;
+const MENU_FIND: usize = 6;
+const MENU_ZOOM_IN: usize = 7;
+const MENU_ZOOM_OUT: usize = 8;
+const MENU_ZOOM_RESET: usize = 9;
+const MENU_TASK_MANAGER: usize = 10;
+const MENU_DEVTOOLS: usize = 11;
+const MENU_EXIT: usize = 12;
+
+unsafe fn populate_main_menu(
+    menu: windows_sys::Win32::UI::WindowsAndMessaging::HMENU,
+    show_bm: bool,
+    shields_on: bool,
+) {
+    let items: &[(usize, &str, u32)] = &[
+        (MENU_NEW_TAB, "New Tab\tCtrl+T", MF_STRING),
+        (MENU_PRIVATE_TAB, "New Private Tab\tCtrl+Shift+N", MF_STRING),
+        (0, "", MF_SEPARATOR),
+        (
+            MENU_TOGGLE_BOOKMARKS_BAR,
+            "Show Bookmarks Bar",
+            MF_STRING | if show_bm { MF_CHECKED } else { 0 },
+        ),
+        (MENU_OPEN_BOOKMARKS, "Bookmarks\tCtrl+Shift+O", MF_STRING),
+        (
+            MENU_TOGGLE_SHIELDS,
+            "Petal Shields\tCtrl+Shift+B",
+            MF_STRING | if shields_on { MF_CHECKED } else { 0 },
+        ),
+        (0, "", MF_SEPARATOR),
+        (MENU_FIND, "Find in Page\tCtrl+F", MF_STRING),
+        (MENU_ZOOM_IN, "Zoom In\tCtrl++", MF_STRING),
+        (MENU_ZOOM_OUT, "Zoom Out\tCtrl+-", MF_STRING),
+        (MENU_ZOOM_RESET, "Reset Zoom\tCtrl+0", MF_STRING),
+        (0, "", MF_SEPARATOR),
+        (MENU_TASK_MANAGER, "Task Manager\tShift+Esc", MF_STRING),
+        (MENU_DEVTOOLS, "Developer Tools\tF12", MF_STRING),
+        (0, "", MF_SEPARATOR),
+        (MENU_EXIT, "Exit", MF_STRING),
+    ];
+    for &(id, label, flags) in items {
+        if flags == MF_SEPARATOR {
+            // SAFETY: Caller passes live `HMENU`.
+            unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null()) };
+        } else {
+            let wide = to_wide_null(label);
+            // SAFETY: `wide` stays valid across `AppendMenuW`.
+            unsafe { AppendMenuW(menu, flags, id, wide.as_ptr()) };
+        }
+    }
+}
+
+fn show_main_menu(
+    hwnd: HWND,
+    state_cell: &RefCell<SharedWindowState>,
+    anchor_x: u32,
+    anchor_y: u32,
+) {
+    let (show_bm, shields_on) = {
+        let s = state_cell.borrow();
+        (
+            s.show_bookmarks_bar,
+            s.last_model.as_ref().is_some_and(|m| m.shields_active),
+        )
+    };
+
+    let mut pt = POINT {
+        x: to_i32(anchor_x).unwrap_or(0),
+        y: to_i32(anchor_y).unwrap_or(0),
+    };
+
+    // SAFETY: Creating and tracking a transient Win32 popup menu on the UI thread.
+    let chosen = unsafe {
+        ClientToScreen(hwnd, &raw mut pt);
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        populate_main_menu(menu, show_bm, shields_on);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            ptr::null(),
+        );
+        DestroyMenu(menu);
+        cmd
+    };
+
+    let cmd = match usize::try_from(chosen).ok() {
+        Some(MENU_NEW_TAB) => Some(UiCommand::NewTab),
+        Some(MENU_PRIVATE_TAB) => Some(UiCommand::NewPrivateTab),
+        Some(MENU_TOGGLE_BOOKMARKS_BAR) => Some(UiCommand::ToggleBookmarksBar),
+        Some(MENU_OPEN_BOOKMARKS) => Some(UiCommand::OpenBookmarks),
+        Some(MENU_TOGGLE_SHIELDS) => Some(UiCommand::ToggleShields),
+        Some(MENU_FIND) => Some(UiCommand::OpenFindInPage),
+        Some(MENU_ZOOM_IN) => Some(UiCommand::ZoomDelta(0.1)),
+        Some(MENU_ZOOM_OUT) => Some(UiCommand::ZoomDelta(-0.1)),
+        Some(MENU_ZOOM_RESET) => Some(UiCommand::ZoomReset),
+        Some(MENU_TASK_MANAGER) => Some(UiCommand::OpenTaskManager),
+        Some(MENU_DEVTOOLS) => Some(UiCommand::ToggleDevTools),
+        Some(MENU_EXIT) => Some(UiCommand::CloseWindow),
+        _ => None,
+    };
+
+    if let Some(ui_cmd) = cmd {
+        state_cell.borrow_mut().commands.push_back(ui_cmd);
+    }
+}
+
+unsafe fn handle_wm_nccalcsize(hwnd: HWND, lparam: LPARAM) -> LRESULT {
+    // SAFETY: `lparam` points to `NCCALCSIZE_PARAMS` when `wparam != 0`.
+    let params = unsafe { &mut *(lparam as *mut NCCALCSIZE_PARAMS) };
+    // SAFETY: Querying maximized state and DPI on the owning thread.
+    if unsafe { IsZoomed(hwnd) } != 0 {
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        let eff_dpi = if dpi == 0 { DEFAULT_DPI } else { dpi };
+        let pad = unsafe { GetSystemMetricsForDpi(SM_CXPADDEDBORDER, eff_dpi) };
+        let fx = unsafe { GetSystemMetricsForDpi(SM_CXFRAME, eff_dpi) } + pad;
+        let fy = unsafe { GetSystemMetricsForDpi(SM_CYFRAME, eff_dpi) } + pad;
+        params.rgrc[0].left += fx;
+        params.rgrc[0].top += fy;
+        params.rgrc[0].right -= fx;
+        params.rgrc[0].bottom -= fy;
+    }
+    0
+}
+
+unsafe fn handle_wm_mousemove(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, lparam: LPARAM) {
+    let x = u32::try_from(lparam & 0xFFFF).unwrap_or(0);
+    let y = u32::try_from((lparam >> 16) & 0xFFFF).unwrap_or(0);
+    let (needs_repaint, need_track) = {
+        let mut state = state_cell.borrow_mut();
+        let next_hover = hit_test_chrome(&state, x, y);
+        let changed = next_hover != state.hovered;
+        if changed {
+            state.hovered = next_hover;
+            state.repaint_from_cached();
+        }
+        let track = !state.tracking_mouse;
+        if track {
+            state.tracking_mouse = true;
+        }
+        (changed, track)
+    };
+    if need_track {
+        let mut tme = TRACKMOUSEEVENT {
+            cbSize: u32::try_from(size_of::<TRACKMOUSEEVENT>()).unwrap_or(24),
+            dwFlags: TME_LEAVE,
+            hwndTrack: hwnd,
+            dwHoverTime: 0,
+        };
+        // SAFETY: `tme` describes `hwnd` on this thread.
+        unsafe { TrackMouseEvent(&raw mut tme) };
+    }
+    if needs_repaint {
+        // SAFETY: `hwnd` is live on this thread.
+        unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+    }
+}
+
+unsafe fn handle_wm_paint(hwnd: HWND, state_ptr: *const RefCell<SharedWindowState>) {
+    // SAFETY: `PAINTSTRUCT` is a plain C struct; zero-initialization is valid before `BeginPaint`.
+    let mut ps: PAINTSTRUCT = unsafe { zeroed() };
+    // SAFETY: Standard Win32 `BeginPaint` / `BitBlt` / `EndPaint` double-buffer blit.
+    unsafe {
+        let hdc = BeginPaint(hwnd, &raw mut ps);
+        if !hdc.is_null() && !state_ptr.is_null() {
+            let state = (*state_ptr).borrow();
+            if !state.strip_dc.is_null() {
+                let w = to_i32(state.strip_width_px).unwrap_or(0);
+                let h = to_i32(state.strip_height_px).unwrap_or(0);
+                BitBlt(hdc, 0, 0, w, h, state.strip_dc, 0, 0, SRCCOPY);
+                if GetFocus() == hwnd {
+                    let geom =
+                        ChromeGeometry::compute(state.strip_width_px, state.show_bookmarks_bar);
+                    let omni = geom.omnibox_rect;
+                    let (left, top, right, bottom) = match state.focus.target() {
+                        FocusTarget::Tabs => (1, 1, w - 1, 35),
+                        FocusTarget::Address => (
+                            to_i32(omni.x1).unwrap_or(0),
+                            to_i32(omni.y1).unwrap_or(0),
+                            to_i32(omni.x2).unwrap_or(w - 1),
+                            to_i32(omni.y2).unwrap_or(69),
+                        ),
+                        FocusTarget::Bookmarks => (1, 73, w - 1, 97),
+                        FocusTarget::Web => (0, 0, 0, 0),
+                    };
+                    if left < right && top < bottom {
+                        DrawFocusRect(
+                            hdc,
+                            &RECT {
+                                left,
+                                top,
+                                right,
+                                bottom,
+                            },
+                        );
+                    }
+                }
+            }
+            if state.showing_native_home {
+                paint_native_home_cpu(hdc, &state);
+            }
+        }
+        EndPaint(hwnd, &raw const ps);
+    }
+}
+
+unsafe fn handle_wm_keydown(
+    hwnd: HWND,
+    state_cell: &RefCell<SharedWindowState>,
+    wparam: WPARAM,
+) -> bool {
+    let vk = u16::try_from(wparam & 0xFFFF).unwrap_or(0);
+    // SAFETY: Reading keyboard modifier state on the UI thread.
+    let (ctrl, shift, alt) = unsafe {
+        (
+            GetKeyState(i32::from(VK_CONTROL)) < 0,
+            GetKeyState(i32::from(VK_SHIFT)) < 0,
+            GetKeyState(i32::from(VK_MENU)) < 0,
+        )
+    };
+    let mut state = state_cell.borrow_mut();
+    if let Some(key) = focus_key(vk, ctrl, shift, alt) {
+        let movement = state.focus.navigate(key);
+        drop(state);
+        if let Some(movement) = movement {
+            apply_focus(hwnd, state_cell, movement);
+            return true;
+        }
+        return false;
+    }
+    if let Some(cmd) = translate_accelerator(vk, ctrl, shift, alt, state.active_tab) {
+        state.commands.push_back(cmd);
+        return true;
+    }
+    false
+}
+
+unsafe fn handle_wm_command(
+    hwnd: HWND,
+    state_cell: &RefCell<SharedWindowState>,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) {
+    let notify_code = u32::try_from((wparam >> 16) & 0xFFFF).unwrap_or(0);
+    let ctrl_hwnd = lparam as HWND;
+    let changed = {
+        let mut state = state_cell.borrow_mut();
+        if !ctrl_hwnd.is_null() && ctrl_hwnd == state.omnibox_hwnd {
+            let next = match notify_code {
+                EN_SETFOCUS_CODE => Some(true),
+                EN_KILLFOCUS_CODE => Some(false),
+                _ => None,
+            };
+            if let Some(focused) = next
+                && focused != state.omnibox_focused
+            {
+                state.omnibox_focused = focused;
+                state.repaint_from_cached();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if changed {
+        // SAFETY: `hwnd` is live on this thread.
+        unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+    }
+}
+
+unsafe fn handle_wm_mouseleave(hwnd: HWND, state_cell: &RefCell<SharedWindowState>) {
+    let needs_repaint = {
+        let mut state = state_cell.borrow_mut();
+        state.tracking_mouse = false;
+        if state.hovered.take().is_some() {
+            state.repaint_from_cached();
+            true
+        } else {
+            false
+        }
+    };
+    if needs_repaint {
+        // SAFETY: `hwnd` is live on this thread.
+        unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+    }
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1102,44 +1992,49 @@ unsafe extern "system" fn wnd_proc(
     }
 
     match msg {
-        WM_PAINT => {
-            // SAFETY: `PAINTSTRUCT` is a plain C struct; zero-initialization is valid before `BeginPaint`.
-            let mut ps: PAINTSTRUCT = unsafe { zeroed() };
-            // SAFETY: Standard Win32 `BeginPaint` / `BitBlt` / `EndPaint` double-buffer blit.
-            unsafe {
-                let hdc = BeginPaint(hwnd, &raw mut ps);
-                if !hdc.is_null() && !state_ptr.is_null() {
-                    let state = (*state_ptr).borrow();
-                    if !state.strip_dc.is_null() {
-                        let w = to_i32(state.strip_width_px).unwrap_or(0);
-                        let h = to_i32(state.strip_height_px).unwrap_or(0);
-                        BitBlt(hdc, 0, 0, w, h, state.strip_dc, 0, 0, SRCCOPY);
-                        if GetFocus() == hwnd {
-                            let (left, top, right, bottom) = match state.focus.target() {
-                                FocusTarget::Tabs => (1, 1, w - 1, 35),
-                                FocusTarget::Address => (94, 42, w - 16, 66),
-                                FocusTarget::Bookmarks => (1, 73, w - 1, 97),
-                                FocusTarget::Web => (0, 0, 0, 0),
-                            };
-                            if left < right && top < bottom {
-                                DrawFocusRect(
-                                    hdc,
-                                    &RECT {
-                                        left,
-                                        top,
-                                        right,
-                                        bottom,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    if state.showing_native_home {
-                        paint_native_home_cpu(hdc, &state);
-                    }
+        WM_NCCALCSIZE if wparam != 0 => unsafe { handle_wm_nccalcsize(hwnd, lparam) },
+        WM_NCHITTEST if !state_ptr.is_null() => {
+            let sx = unpack_signed_coord(lparam);
+            let sy = unpack_signed_coord(lparam >> 16);
+            // SAFETY: `state_ptr` is valid on the UI thread.
+            let state = unsafe { (*state_ptr).borrow() };
+            hit_test_nc(hwnd, &state, sx, sy)
+        }
+        WM_CTLCOLOREDIT if !state_ptr.is_null() => {
+            let edit_hwnd = lparam as HWND;
+            let hdc = wparam as HDC;
+            // SAFETY: `state_ptr` is valid on the UI thread.
+            let mut state = unsafe { (*state_ptr).borrow_mut() };
+            if !edit_hwnd.is_null() && edit_hwnd == state.omnibox_hwnd {
+                state.ensure_fonts_and_brushes();
+                // SAFETY: Setting ultra-dark omnibox text/background colors on `hdc`.
+                unsafe {
+                    SetTextColor(hdc, color_from_u32(colors::TEXT_PRIMARY));
+                    SetBkColor(hdc, color_from_u32(colors::OMNIBOX_FILL));
                 }
-                EndPaint(hwnd, &raw const ps);
+                return state.omnibox_brush as LRESULT;
             }
+            // SAFETY: Default handling for unrecognized edit controls.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_COMMAND if !state_ptr.is_null() => {
+            // SAFETY: `state_ptr` is valid on the UI thread.
+            unsafe { handle_wm_command(hwnd, &*state_ptr, wparam, lparam) };
+            0
+        }
+        WM_MOUSEMOVE if !state_ptr.is_null() => {
+            // SAFETY: `state_ptr` is valid on the UI thread.
+            unsafe { handle_wm_mousemove(hwnd, &*state_ptr, lparam) };
+            0
+        }
+        WM_MOUSELEAVE if !state_ptr.is_null() => {
+            // SAFETY: `state_ptr` is valid on the UI thread.
+            unsafe { handle_wm_mouseleave(hwnd, &*state_ptr) };
+            0
+        }
+        WM_PAINT => {
+            // SAFETY: `state_ptr` is valid when non-null.
+            unsafe { handle_wm_paint(hwnd, state_ptr) };
             0
         }
         WM_LBUTTONUP => {
@@ -1147,47 +2042,30 @@ unsafe extern "system" fn wnd_proc(
                 let x = u32::try_from(lparam & 0xFFFF).unwrap_or(0);
                 let y = u32::try_from((lparam >> 16) & 0xFFFF).unwrap_or(0);
                 // SAFETY: `state_ptr` is valid on the UI thread.
-                let mut state = unsafe { (*state_ptr).borrow_mut() };
-                if let Some(hit) = state
-                    .last_layout
-                    .as_ref()
-                    .and_then(|layout| VirtualizedTabStrip::new().hit_test(layout, x, y))
-                {
-                    state.commands.push_back(command_for_hit(hit));
-                }
+                queue_click(hwnd, unsafe { &*state_ptr }, x, y);
             }
             0
         }
         WM_KEYDOWN => {
             if !state_ptr.is_null() {
-                let vk = u16::try_from(wparam & 0xFFFF).unwrap_or(0);
-                // SAFETY: Reading keyboard modifier state on the UI thread.
-                let (ctrl, shift, alt) = unsafe {
-                    (
-                        GetKeyState(i32::from(VK_CONTROL)) < 0,
-                        GetKeyState(i32::from(VK_SHIFT)) < 0,
-                        GetKeyState(i32::from(VK_MENU)) < 0,
-                    )
-                };
                 // SAFETY: `state_ptr` is valid on the UI thread.
-                let state_cell = unsafe { &*state_ptr };
-                let mut state = state_cell.borrow_mut();
-                if let Some(key) = focus_key(vk, ctrl, shift, alt) {
-                    let movement = state.focus.navigate(key);
-                    drop(state);
-                    if let Some(movement) = movement {
-                        apply_focus(hwnd, state_cell, movement);
-                        return 0;
-                    }
-                } else if let Some(cmd) =
-                    translate_accelerator(vk, ctrl, shift, alt, state.active_tab)
-                {
-                    state.commands.push_back(cmd);
+                if unsafe { handle_wm_keydown(hwnd, &*state_ptr, wparam) } {
                     return 0;
                 }
             }
             // SAFETY: Forward unhandled keys to `DefWindowProcW`.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_CLOSE | WM_SIZE | WM_DESTROY if !state_ptr.is_null() => {
+            let command = if msg == WM_SIZE {
+                UiCommand::Resize
+            } else {
+                UiCommand::CloseWindow
+            };
+            unsafe { (*state_ptr).borrow_mut() }
+                .commands
+                .push_back(command);
+            0
         }
         WM_DESTROY => 0,
         _ => {
@@ -1197,40 +2075,541 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-fn paint_toolbar_and_bookmarks(dc: HDC, w_i32: i32, h_i32: i32, model: &ChromeViewModel) {
-    let back_fg = if model.can_go_back {
-        rgb(0xE5, 0xE7, 0xEB)
-    } else {
-        rgb(0x6B, 0x72, 0x80)
-    };
-    let fwd_fg = if model.can_go_forward {
-        rgb(0xE5, 0xE7, 0xEB)
-    } else {
-        rgb(0x6B, 0x72, 0x80)
-    };
-    draw_text_line(dc, "<", 10, 40, 32, 68, back_fg);
-    draw_text_line(dc, ">", 36, 40, 58, 68, fwd_fg);
-    let reload_glyph = if model.is_loading { "X" } else { "R" };
-    draw_text_line(dc, reload_glyph, 62, 40, 84, 68, rgb(0xE5, 0xE7, 0xEB));
-
-    let omnibox_right = (w_i32 - 16).max(100);
-    fill_solid_rect(dc, 94, 42, omnibox_right, 66, rgb(0x18, 0x1A, 0x20));
-    draw_text_line(
-        dc,
-        &model.address_bar_text,
-        102,
-        42,
-        omnibox_right - 8,
-        66,
-        rgb(0xE5, 0xE7, 0xEB),
+#[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
+fn paint_chrome_pixels(
+    canvas: &mut PixelCanvas<'_>,
+    geom: &ChromeGeometry,
+    model: &ChromeViewModel,
+    layout: &TabStripLayout,
+    chips: &[BookmarkChipSlot],
+    hovered: Option<ChromeHover>,
+    omnibox_focused: bool,
+    is_maximized: bool,
+) {
+    let w = i32::try_from(geom.width_px).unwrap_or(0);
+    canvas.fill_rect(0, 0, w, 36, colors::TAB_STRIP_BG);
+    canvas.fill_rect(
+        0,
+        36,
+        w,
+        i32::try_from(geom.total_height_px).unwrap_or(72),
+        colors::TOOLBAR_BG,
     );
 
+    paint_tab_strip_row(canvas, geom, model, layout, hovered, is_maximized);
+    paint_toolbar_row(canvas, geom, model, hovered, omnibox_focused);
     if model.show_bookmarks_bar {
-        fill_solid_rect(dc, 0, 72, w_i32, 98, rgb(0x22, 0x25, 0x2E));
-        draw_text_line(dc, "Bookmarks", 12, 74, 160, 96, rgb(0x9C, 0xA3, 0xAF));
+        paint_bookmarks_row(canvas, geom, model, chips, hovered);
     }
 
-    draw_h_line(dc, 0, h_i32 - 1, w_i32, rgb(0x37, 0x41, 0x51));
+    // Bottom 1px hairline border (`#222228`) separating chrome from web viewport.
+    let bottom_y = i32::try_from(geom.total_height_px.saturating_sub(1)).unwrap_or(71);
+    canvas.h_line(0, bottom_y, w, colors::BORDER_SUBTLE);
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn paint_tab_strip_row(
+    canvas: &mut PixelCanvas<'_>,
+    geom: &ChromeGeometry,
+    model: &ChromeViewModel,
+    layout: &TabStripLayout,
+    hovered: Option<ChromeHover>,
+    is_maximized: bool,
+) {
+    paint_tab_strip_tabs(canvas, model, layout, hovered);
+    paint_window_controls(canvas, geom, hovered, is_maximized);
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn paint_tab_strip_tabs(
+    canvas: &mut PixelCanvas<'_>,
+    model: &ChromeViewModel,
+    layout: &TabStripLayout,
+    hovered: Option<ChromeHover>,
+) {
+    for pill in &layout.visible_group_pills {
+        let color = model
+            .groups
+            .iter()
+            .find(|g| g.id == pill.group_id)
+            .map_or(colors::ACCENT_INDIGO, |g| g.color_rgb);
+        canvas.fill_rounded_rect(
+            (pill.x_px + 2) as f32,
+            5.0,
+            (pill.x_px.saturating_add(pill.width_px).saturating_sub(2)) as f32,
+            31.0,
+            6.0,
+            color,
+            235,
+        );
+    }
+
+    for slot in &layout.visible_tabs {
+        paint_tab_slot(canvas, model, slot, hovered);
+    }
+
+    let plus_x1 = layout.new_tab_button_x_px as f32;
+    let plus_x2 = (layout.new_tab_button_x_px + NEW_TAB_BUTTON_WIDTH_PX) as f32;
+    if hovered == Some(ChromeHover::NewTabButton) {
+        canvas.fill_rounded_rect(
+            plus_x1,
+            4.0,
+            plus_x2,
+            32.0,
+            ICON_BUTTON_RADIUS_PX,
+            colors::WHITE,
+            colors::HOVER_OVERLAY_ALPHA,
+        );
+    }
+    icons::draw_plus(
+        canvas,
+        (plus_x1 + plus_x2) * 0.5,
+        18.0,
+        5.0,
+        if hovered == Some(ChromeHover::NewTabButton) {
+            colors::TEXT_PRIMARY
+        } else {
+            colors::TEXT_SECONDARY
+        },
+    );
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn paint_tab_slot(
+    canvas: &mut PixelCanvas<'_>,
+    model: &ChromeViewModel,
+    slot: &crate::tab_strip::VisibleTabSlot,
+    hovered: Option<ChromeHover>,
+) {
+    let x1 = (slot.x_px + 3) as f32;
+    let x2 = (slot.x_px.saturating_add(slot.width_px).saturating_sub(1)) as f32;
+    let y1 = TAB_PILL_VERTICAL_MARGIN_PX as f32;
+    let y2 = (TAB_ROW_HEIGHT_PX - TAB_PILL_VERTICAL_MARGIN_PX) as f32;
+
+    let is_hovered = hovered == Some(ChromeHover::Tab(slot.tab_id))
+        || hovered == Some(ChromeHover::CloseTab(slot.tab_id));
+
+    if slot.is_active {
+        canvas.fill_rounded_rect(
+            x1,
+            y1,
+            x2,
+            y2,
+            TAB_PILL_RADIUS_PX,
+            colors::TAB_ACTIVE_FILL,
+            255,
+        );
+    } else if is_hovered {
+        canvas.fill_rounded_rect(
+            x1,
+            y1,
+            x2,
+            y2,
+            TAB_PILL_RADIUS_PX,
+            colors::TAB_HOVER_FILL,
+            255,
+        );
+    }
+
+    if let Some(tab) = model.tabs.get(slot.tab_index) {
+        let fav_x = slot
+            .x_px
+            .saturating_add(if slot.is_pinned { 10 } else { 11 });
+        if let Some(ref rgba) = tab.favicon_rgba_16x16 {
+            canvas.blit_rgba_16x16(i32::try_from(fav_x).unwrap_or(0), 10, rgba);
+        } else {
+            icons::draw_petal_favicon(canvas, (fav_x + 8) as f32, 18.0, slot.is_active);
+        }
+
+        if !slot.is_pinned {
+            if slot.audio_state != AudioState::Silent && slot.width_px >= 64 {
+                icons::draw_audio_badge(
+                    canvas,
+                    (slot.x_px + 35) as f32,
+                    18.0,
+                    slot.audio_state == AudioState::Muted,
+                );
+            }
+
+            if slot.width_px >= 48 {
+                let close_pos_x = (slot.x_px.saturating_add(slot.width_px) - 13) as f32;
+                let close_pos_y = 18.0_f32;
+                let close_hovered = hovered == Some(ChromeHover::CloseTab(slot.tab_id));
+                if close_hovered {
+                    canvas.fill_circle(
+                        close_pos_x,
+                        close_pos_y,
+                        8.5,
+                        colors::WHITE,
+                        colors::CLOSE_TAB_HOVER_ALPHA,
+                    );
+                }
+                let icon_color = if close_hovered {
+                    colors::TEXT_PRIMARY
+                } else if slot.is_active {
+                    colors::TEXT_SECONDARY
+                } else {
+                    colors::ICON_MUTED
+                };
+                icons::draw_close(canvas, close_pos_x, close_pos_y, 3.6, 1.2, icon_color);
+            }
+        }
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn paint_window_controls(
+    canvas: &mut PixelCanvas<'_>,
+    geom: &ChromeGeometry,
+    hovered: Option<ChromeHover>,
+    is_maximized: bool,
+) {
+    paint_hover_pill(
+        canvas,
+        geom.tab_list_btn,
+        hovered == Some(ChromeHover::TabListButton),
+    );
+    icons::draw_chevron_down(
+        canvas,
+        geom.tab_list_btn.center_x() as f32,
+        geom.tab_list_btn.center_y() as f32,
+        colors::TEXT_SECONDARY,
+    );
+
+    if hovered == Some(ChromeHover::MinButton) {
+        canvas.fill_rect(
+            i32::try_from(geom.min_btn.x1).unwrap_or(0),
+            0,
+            i32::try_from(geom.min_btn.x2).unwrap_or(0),
+            36,
+            0x001F_1F24,
+        );
+    }
+    icons::draw_minimize(
+        canvas,
+        geom.min_btn.center_x() as f32,
+        geom.min_btn.center_y() as f32,
+        colors::TEXT_SECONDARY,
+    );
+
+    if hovered == Some(ChromeHover::MaxButton) {
+        canvas.fill_rect(
+            i32::try_from(geom.max_btn.x1).unwrap_or(0),
+            0,
+            i32::try_from(geom.max_btn.x2).unwrap_or(0),
+            36,
+            0x001F_1F24,
+        );
+    }
+    icons::draw_maximize(
+        canvas,
+        geom.max_btn.center_x() as f32,
+        geom.max_btn.center_y() as f32,
+        is_maximized,
+        colors::TEXT_SECONDARY,
+    );
+
+    let close_hovered = hovered == Some(ChromeHover::CloseButton);
+    if close_hovered {
+        canvas.fill_rect(
+            i32::try_from(geom.close_btn.x1).unwrap_or(0),
+            0,
+            i32::try_from(geom.close_btn.x2).unwrap_or(0),
+            36,
+            colors::WINDOW_CLOSE_HOVER_FILL,
+        );
+    }
+    icons::draw_close(
+        canvas,
+        geom.close_btn.center_x() as f32,
+        geom.close_btn.center_y() as f32,
+        4.6,
+        1.15,
+        if close_hovered {
+            colors::WHITE
+        } else {
+            colors::TEXT_SECONDARY
+        },
+    );
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn paint_toolbar_row(
+    canvas: &mut PixelCanvas<'_>,
+    geom: &ChromeGeometry,
+    model: &ChromeViewModel,
+    hovered: Option<ChromeHover>,
+    omnibox_focused: bool,
+) {
+    paint_toolbar_nav_and_star(canvas, geom, model, hovered);
+    paint_toolbar_omnibox(canvas, geom, model, hovered, omnibox_focused);
+    paint_toolbar_utility_cluster(canvas, geom, hovered);
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn paint_toolbar_nav_and_star(
+    canvas: &mut PixelCanvas<'_>,
+    geom: &ChromeGeometry,
+    model: &ChromeViewModel,
+    hovered: Option<ChromeHover>,
+) {
+    paint_hover_pill(
+        canvas,
+        geom.back_btn,
+        model.can_go_back && hovered == Some(ChromeHover::BackButton),
+    );
+    icons::draw_chevron_left(
+        canvas,
+        geom.back_btn.center_x() as f32,
+        geom.back_btn.center_y() as f32,
+        if model.can_go_back {
+            colors::TEXT_SECONDARY
+        } else {
+            colors::ICON_MUTED
+        },
+    );
+
+    paint_hover_pill(
+        canvas,
+        geom.forward_btn,
+        model.can_go_forward && hovered == Some(ChromeHover::ForwardButton),
+    );
+    icons::draw_chevron_right(
+        canvas,
+        geom.forward_btn.center_x() as f32,
+        geom.forward_btn.center_y() as f32,
+        if model.can_go_forward {
+            colors::TEXT_SECONDARY
+        } else {
+            colors::ICON_MUTED
+        },
+    );
+
+    paint_hover_pill(
+        canvas,
+        geom.reload_btn,
+        hovered == Some(ChromeHover::ReloadButton),
+    );
+    if model.is_loading {
+        icons::draw_close(
+            canvas,
+            geom.reload_btn.center_x() as f32,
+            geom.reload_btn.center_y() as f32,
+            4.5,
+            1.3,
+            colors::TEXT_SECONDARY,
+        );
+    } else {
+        icons::draw_reload(
+            canvas,
+            geom.reload_btn.center_x() as f32,
+            geom.reload_btn.center_y() as f32,
+            colors::TEXT_SECONDARY,
+        );
+    }
+
+    paint_hover_pill(
+        canvas,
+        geom.bookmark_star_btn,
+        hovered == Some(ChromeHover::BookmarkStarButton),
+    );
+    icons::draw_star(
+        canvas,
+        geom.bookmark_star_btn.center_x() as f32,
+        geom.bookmark_star_btn.center_y() as f32,
+        model.current_url_bookmarked,
+        if model.current_url_bookmarked {
+            colors::ACCENT_INDIGO
+        } else {
+            colors::TEXT_SECONDARY
+        },
+    );
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn paint_toolbar_omnibox(
+    canvas: &mut PixelCanvas<'_>,
+    geom: &ChromeGeometry,
+    model: &ChromeViewModel,
+    hovered: Option<ChromeHover>,
+    omnibox_focused: bool,
+) {
+    let omni = geom.omnibox_rect;
+    canvas.fill_rounded_rect(
+        omni.x1 as f32,
+        omni.y1 as f32,
+        omni.x2 as f32,
+        omni.y2 as f32,
+        OMNIBOX_RADIUS_PX,
+        colors::OMNIBOX_FILL,
+        255,
+    );
+    let (stroke_w, border_color) = if omnibox_focused {
+        (1.5, colors::OMNIBOX_BORDER_FOCUSED)
+    } else {
+        (1.0, colors::OMNIBOX_BORDER_UNFOCUSED)
+    };
+    canvas.stroke_rounded_rect(
+        omni.x1 as f32,
+        omni.y1 as f32,
+        omni.x2 as f32,
+        omni.y2 as f32,
+        OMNIBOX_RADIUS_PX,
+        stroke_w,
+        border_color,
+        255,
+    );
+
+    let icon_pos_x = geom.omnibox_left_icon_rect.center_x() as f32;
+    let icon_pos_y = geom.omnibox_left_icon_rect.center_y() as f32;
+    if model.address_bar_text.is_empty() || model.showing_native_home {
+        icons::draw_search(canvas, icon_pos_x, icon_pos_y, colors::TEXT_SECONDARY);
+    } else {
+        let is_https = model.address_bar_text.starts_with("https://");
+        icons::draw_lock(
+            canvas,
+            icon_pos_x,
+            icon_pos_y,
+            is_https,
+            if is_https {
+                colors::TEXT_SECONDARY
+            } else {
+                colors::ICON_MUTED
+            },
+        );
+    }
+
+    let div_x = i32::try_from(omni.x2.saturating_sub(32)).unwrap_or(0);
+    canvas.v_line(div_x, 45, 63, colors::OMNIBOX_BORDER_UNFOCUSED);
+    paint_hover_pill(
+        canvas,
+        geom.omnibox_shield_btn,
+        hovered == Some(ChromeHover::OmniboxShieldButton),
+    );
+    icons::draw_shield(
+        canvas,
+        geom.omnibox_shield_btn.center_x() as f32,
+        geom.omnibox_shield_btn.center_y() as f32,
+        model.shields_active,
+        if model.shields_active {
+            colors::ACCENT_INDIGO
+        } else {
+            colors::TEXT_SECONDARY
+        },
+    );
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn paint_toolbar_utility_cluster(
+    canvas: &mut PixelCanvas<'_>,
+    geom: &ChromeGeometry,
+    hovered: Option<ChromeHover>,
+) {
+    paint_hover_pill(
+        canvas,
+        geom.extensions_btn,
+        hovered == Some(ChromeHover::ExtensionsButton),
+    );
+    icons::draw_extensions(
+        canvas,
+        geom.extensions_btn.center_x() as f32,
+        geom.extensions_btn.center_y() as f32,
+        colors::TEXT_SECONDARY,
+    );
+
+    paint_hover_pill(
+        canvas,
+        geom.downloads_btn,
+        hovered == Some(ChromeHover::DownloadsButton),
+    );
+    icons::draw_downloads(
+        canvas,
+        geom.downloads_btn.center_x() as f32,
+        geom.downloads_btn.center_y() as f32,
+        colors::TEXT_SECONDARY,
+    );
+
+    paint_hover_pill(
+        canvas,
+        geom.menu_btn,
+        hovered == Some(ChromeHover::MenuButton),
+    );
+    icons::draw_hamburger(
+        canvas,
+        geom.menu_btn.center_x() as f32,
+        geom.menu_btn.center_y() as f32,
+        colors::TEXT_SECONDARY,
+    );
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn paint_bookmarks_row(
+    canvas: &mut PixelCanvas<'_>,
+    geom: &ChromeGeometry,
+    model: &ChromeViewModel,
+    chips: &[BookmarkChipSlot],
+    hovered: Option<ChromeHover>,
+) {
+    paint_hover_pill(
+        canvas,
+        geom.bookmarks_apps_btn,
+        hovered == Some(ChromeHover::BookmarksAppsButton),
+    );
+    icons::draw_apps_grid(
+        canvas,
+        geom.bookmarks_apps_btn.center_x() as f32,
+        geom.bookmarks_apps_btn.center_y() as f32,
+        colors::TEXT_SECONDARY,
+    );
+    canvas.v_line(
+        i32::try_from(geom.bookmarks_divider_x).unwrap_or(38),
+        77,
+        92,
+        colors::BORDER_SUBTLE,
+    );
+
+    for chip in chips {
+        let is_chip_hovered = hovered == Some(ChromeHover::BookmarkChip(chip.tile_index));
+        if is_chip_hovered {
+            canvas.fill_rounded_rect(
+                chip.rect.x1 as f32,
+                chip.rect.y1 as f32,
+                chip.rect.x2 as f32,
+                chip.rect.y2 as f32,
+                6.0,
+                colors::WHITE,
+                colors::HOVER_OVERLAY_ALPHA,
+            );
+        }
+        let accent = model
+            .native_home
+            .pinned_tiles
+            .get(chip.tile_index)
+            .map_or(colors::ACCENT_INDIGO, |t| t.accent_rgb);
+        canvas.fill_circle(
+            (chip.rect.x1 + 11) as f32,
+            chip.rect.center_y() as f32,
+            4.5,
+            accent,
+            230,
+        );
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn paint_hover_pill(canvas: &mut PixelCanvas<'_>, rect: theme::RectPx, is_hovered: bool) {
+    if !is_hovered {
+        return;
+    }
+    canvas.fill_rounded_rect(
+        rect.x1 as f32,
+        rect.y1 as f32,
+        rect.x2 as f32,
+        rect.y2 as f32,
+        ICON_BUTTON_RADIUS_PX,
+        colors::WHITE,
+        colors::HOVER_OVERLAY_ALPHA,
+    );
 }
 
 fn paint_native_home_cpu(hdc: HDC, state: &SharedWindowState) {
@@ -1241,21 +2620,31 @@ fn paint_native_home_cpu(hdc: HDC, state: &SharedWindowState) {
         return;
     }
 
-    fill_solid_rect(hdc, 0, top, w, h, rgb(0x16, 0x18, 0x1E));
+    fill_solid_rect(hdc, 0, top, w, h, color_from_u32(colors::NATIVE_HOME_BG));
     let heading = if state.native_home_show_bookmarks {
         "Petal Bookmarks (0 Blink Renderers)"
     } else {
         "Petal Home (0 Blink Renderers)"
     };
-    draw_text_line(
-        hdc,
-        heading,
-        32,
-        top + 24,
-        w - 32,
-        top + 56,
-        rgb(0xF3, 0xF4, 0xF6),
-    );
+    let branded = !state.native_home_show_bookmarks && branding::paint_home_logo(hdc, w, h, top);
+    let old_font = if state.ui_font.is_null() {
+        ptr::null_mut()
+    } else {
+        // SAFETY: Selecting cached `ui_font` into `hdc` for native Home surface text.
+        unsafe { SelectObject(hdc, state.ui_font.cast()) }
+    };
+    if !branded {
+        draw_text_line(
+            hdc,
+            heading,
+            32,
+            top + 24,
+            w - 32,
+            top + 56,
+            color_from_u32(colors::TEXT_PRIMARY),
+        );
+    }
+    let summary_top = if branded { top + 156 } else { top + 64 };
     let summary = format!(
         "Search: \"{}\" | Pinned Tiles: {}",
         state.native_home_search, state.native_home_tile_count
@@ -1264,18 +2653,22 @@ fn paint_native_home_cpu(hdc: HDC, state: &SharedWindowState) {
         hdc,
         &summary,
         32,
-        top + 64,
+        summary_top,
         w - 32,
-        top + 92,
-        rgb(0x9C, 0xA3, 0xAF),
+        summary_top + 28,
+        color_from_u32(colors::TEXT_SECONDARY),
     );
+    if !old_font.is_null() {
+        // SAFETY: Restoring previous font on `hdc`.
+        unsafe { SelectObject(hdc, old_font) };
+    }
 }
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-const fn color_from_u32(rgb_hex: u32) -> COLORREF {
+const fn color_from_u32(rgb_hex: RgbHex) -> COLORREF {
     let r = ((rgb_hex >> 16) & 0xFF) as u8;
     let g = ((rgb_hex >> 8) & 0xFF) as u8;
     let b = (rgb_hex & 0xFF) as u8;
@@ -1295,20 +2688,6 @@ fn fill_solid_rect(dc: HDC, left: i32, top: i32, right: i32, bottom: i32, color:
         if !brush.is_null() {
             FillRect(dc, &raw const rect, brush);
             DeleteObject(brush.cast());
-        }
-    }
-}
-
-fn draw_h_line(dc: HDC, x1: i32, y: i32, x2: i32, color: COLORREF) {
-    // SAFETY: Creating, selecting, and deleting a 1px GDI pen on `dc`.
-    unsafe {
-        let pen = CreatePen(PS_SOLID, 1, color);
-        if !pen.is_null() {
-            let old = SelectObject(dc, pen.cast());
-            MoveToEx(dc, x1, y, ptr::null_mut());
-            LineTo(dc, x2, y);
-            SelectObject(dc, old);
-            DeleteObject(pen.cast());
         }
     }
 }
@@ -1359,7 +2738,9 @@ fn to_i32(v: u32) -> Result<i32, UiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{CHROME_WITH_BOOKMARKS_HEIGHT_PX, FAVICON_RGBA_BYTES, TabGroupMeta};
+    use crate::model::{
+        CHROME_WITH_BOOKMARKS_HEIGHT_PX, FAVICON_RGBA_BYTES, TabGroupMeta, TabStripItem,
+    };
     use crate::native_home::NativeHomeModel;
     use petal_core::TabLifecycleState;
 
@@ -1396,6 +2777,8 @@ mod tests {
             can_go_back: true,
             can_go_forward: false,
             is_loading: false,
+            shields_active: true,
+            current_url_bookmarked: false,
             show_bookmarks_bar,
             showing_native_home,
             native_home: NativeHomeModel::new(),
@@ -1424,6 +2807,10 @@ mod tests {
         assert_eq!(
             translate_accelerator(u16::from(b'L'), true, false, false, active),
             Some(UiCommand::FocusAddressBar)
+        );
+        assert_eq!(
+            translate_accelerator(u16::from(b'D'), true, false, false, active),
+            Some(UiCommand::ToggleBookmark)
         );
         assert_eq!(
             translate_accelerator(u16::from(b'F'), true, false, false, active),
@@ -1518,7 +2905,7 @@ mod tests {
             .expect("render 72px strip");
         assert_eq!(layout.visible_tabs.len(), 2);
 
-        // Hit-test pinned tab body, normal tab mute, normal tab close, and new-tab button.
+        // Hit-test pinned tab body, normal tab mute, normal tab close, and adjacent '+' button.
         assert_eq!(
             win.handle_click_at(20, 20),
             Some(TabStripHit::Tab(TabId::new(1)))
@@ -1533,7 +2920,7 @@ mod tests {
             Some(TabStripHit::CloseButton(TabId::new(2)))
         );
         assert_eq!(
-            win.handle_click_at(790, 16),
+            win.handle_click_at(layout.new_tab_button_x_px + 10, 16),
             Some(TabStripHit::NewTabButton)
         );
 
@@ -1689,5 +3076,150 @@ mod tests {
             Win32ChromeWindow::new("Petal Overflow New H", 1280, u32::MAX, false),
             Err(UiError::InvalidGeometry(_))
         ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn frameless_csd_obsidian_palette_nchittest_and_toolbar_clicks() {
+        use crate::native_home::BookmarkTile;
+        use crate::theme::{ChromeGeometry, colors};
+        use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+        let mut win = Win32ChromeWindow::new("Petal Frameless Test", 1000, 700, false)
+            .expect("hidden Win32ChromeWindow should create cleanly");
+
+        let mut model = sample_model(true, false);
+        model.can_go_forward = true;
+        model.native_home.pinned_tiles.push(BookmarkTile {
+            id: 1,
+            title: "Petal Docs".to_owned(),
+            url: "https://petal.invalid/docs".to_owned(),
+            accent_rgb: 0x6E_7B_F2,
+        });
+
+        let layout = win.render(&model).expect("render obsidian chrome");
+        let geom = ChromeGeometry::compute(1000, true);
+
+        // Verify '+' button is immediately adjacent to the last tab (not stranded at far right).
+        let last_tab = layout.visible_tabs.last().expect("last tab");
+        assert_eq!(
+            layout.new_tab_button_x_px,
+            last_tab.x_px + last_tab.width_px + 4
+        );
+        assert!(layout.new_tab_button_x_px < 400);
+
+        // Verify Ultra-Dark Obsidian palette pixels in the CPU DIB.
+        {
+            let state = win.state.borrow();
+            let bits = unsafe { std::slice::from_raw_parts(state.dib_bits, state.dib_bytes) };
+            let px_at = |x: usize, y: usize| -> [u8; 3] {
+                let idx = (y * 1000 + x) * 4;
+                [bits[idx + 2], bits[idx + 1], bits[idx]]
+            };
+            assert_eq!(px_at(600, 16), [0x09, 0x09, 0x0B]);
+            let active = layout.visible_tabs.iter().find(|t| t.is_active).unwrap();
+            assert_eq!(px_at((active.x_px + 60) as usize, 8), [0x24, 0x24, 0x29]);
+            assert_eq!(px_at(500, 37), [0x12, 0x12, 0x15]);
+            assert_eq!(px_at(500, 97), [0x22, 0x22, 0x28]);
+
+            let omni_mid_x = geom.omnibox_rect.center_x() as usize;
+            assert_eq!(
+                px_at(omni_mid_x, geom.omnibox_rect.y1 as usize),
+                [0x2A, 0x2A, 0x32]
+            );
+        }
+
+        // Simulate omnibox focus -> border transitions to #6E7BF2.
+        {
+            let mut state = win.state.borrow_mut();
+            state.omnibox_focused = true;
+            state.repaint_from_cached();
+            let bits = unsafe { std::slice::from_raw_parts(state.dib_bits, state.dib_bytes) };
+            let omni_mid_x = geom.omnibox_rect.center_x() as usize;
+            let idx = ((geom.omnibox_rect.y1 as usize) * 1000 + omni_mid_x) * 4;
+            let rgb_px = (u32::from(bits[idx + 2]) << 16)
+                | (u32::from(bits[idx + 1]) << 8)
+                | u32::from(bits[idx]);
+            assert_eq!(rgb_px, colors::OMNIBOX_BORDER_FOCUSED);
+        }
+
+        // Verify WM_NCHITTEST: empty Row 1 space returns HTCAPTION; tabs/controls return HTCLIENT.
+        let mut wr: RECT = unsafe { zeroed() };
+        assert_ne!(unsafe { GetWindowRect(win.hwnd, &raw mut wr) }, 0);
+        let pack_lparam = |sx: i32, sy: i32| -> LPARAM {
+            let lx =
+                isize::try_from(i32::from(i16::try_from(sx).unwrap_or(0)) & 0xFFFF).unwrap_or(0);
+            let ly = isize::try_from(i32::from(i16::try_from(sy).unwrap_or(0)) & 0xFFFF)
+                .unwrap_or(0)
+                << 16;
+            lx | ly
+        };
+        let drag_ht = unsafe {
+            SendMessageW(
+                win.hwnd,
+                WM_NCHITTEST,
+                0,
+                pack_lparam(wr.left + 600, wr.top + 16),
+            )
+        };
+        assert_eq!(drag_ht, ht_lresult(HTCAPTION));
+
+        let close_cx = i32::try_from(geom.close_btn.center_x()).unwrap_or(0);
+        let close_ht = unsafe {
+            SendMessageW(
+                win.hwnd,
+                WM_NCHITTEST,
+                0,
+                pack_lparam(wr.left + close_cx, wr.top + 16),
+            )
+        };
+        assert_eq!(close_ht, ht_lresult(HTCLIENT));
+
+        let edge_ht = unsafe {
+            SendMessageW(
+                win.hwnd,
+                WM_NCHITTEST,
+                0,
+                pack_lparam(wr.left + 1, wr.top + 200),
+            )
+        };
+        assert_eq!(edge_ht, ht_lresult(HTLEFT));
+
+        // Verify Row 2 & Row 3 click dispatch via WM_LBUTTONUP.
+        let click = |cx: u32, cy: u32| {
+            let lp = isize::try_from(cx).unwrap_or(0) | (isize::try_from(cy).unwrap_or(0) << 16);
+            unsafe { SendMessageW(win.hwnd, WM_LBUTTONUP, 0, lp) };
+        };
+        click(geom.back_btn.center_x(), geom.back_btn.center_y());
+        click(geom.forward_btn.center_x(), geom.forward_btn.center_y());
+        click(geom.reload_btn.center_x(), geom.reload_btn.center_y());
+        click(
+            geom.bookmark_star_btn.center_x(),
+            geom.bookmark_star_btn.center_y(),
+        );
+        click(
+            geom.omnibox_shield_btn.center_x(),
+            geom.omnibox_shield_btn.center_y(),
+        );
+        click(
+            geom.bookmarks_apps_btn.center_x(),
+            geom.bookmarks_apps_btn.center_y(),
+        );
+        let chips = geom.bookmark_chips(&model.native_home.pinned_tiles);
+        assert_eq!(chips.len(), 1);
+        click(chips[0].rect.center_x(), chips[0].rect.center_y());
+
+        assert_eq!(
+            win.drain_commands(),
+            vec![
+                UiCommand::GoBack,
+                UiCommand::GoForward,
+                UiCommand::Reload(ReloadMode::Normal),
+                UiCommand::ToggleBookmark,
+                UiCommand::ToggleShields,
+                UiCommand::OpenBookmarks,
+                UiCommand::Navigate("https://petal.invalid/docs".to_owned()),
+            ]
+        );
     }
 }

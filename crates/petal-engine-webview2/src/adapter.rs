@@ -1,0 +1,1123 @@
+use crate::{
+    filter::{Filters, ResourcePolicy},
+    memory,
+};
+use petal_core::{
+    CreateTabRequest, EngineAdapter, EngineError, EngineEvent, EngineEventCallback,
+    FindInPageOptions, FindInPageResult, MAX_ZOOM_FACTOR, MIN_ZOOM_FACTOR, MemoryPressureLevel,
+    MemoryPurgeReport, NavigationTarget, PrintToPdfOptions, ProfileMode, ReloadMode,
+    RendererProcessInfo, SerializedHistory, TabId, TabLifecycleState, TabSnapshot,
+};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    path::PathBuf,
+    rc::Rc,
+    sync::mpsc,
+};
+use webview2_com::{
+    AcceleratorKeyPressedEventHandler, CallDevToolsProtocolMethodCompletedHandler, CoTaskMemPWSTR,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    DocumentTitleChangedEventHandler, FaviconChangedEventHandler, FindStartCompletedHandler,
+    GetFaviconCompletedHandler, HistoryChangedEventHandler,
+    Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND,
+        COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+        COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PROCESS_KIND,
+        COREWEBVIEW2_PROCESS_KIND_RENDERER, CreateCoreWebView2EnvironmentWithOptions,
+        GetAvailableCoreWebView2BrowserVersionString, ICoreWebView2, ICoreWebView2_8,
+        ICoreWebView2_15, ICoreWebView2_28, ICoreWebView2Controller, ICoreWebView2Environment,
+        ICoreWebView2Environment8, ICoreWebView2Environment10, ICoreWebView2Environment15,
+    },
+    NavigationCompletedEventHandler, NavigationStartingEventHandler, SourceChangedEventHandler,
+    take_pwstr, wait_with_pump,
+};
+use windows::{
+    Win32::{
+        Foundation::{HWND, RECT},
+        Graphics::Imaging::{
+            CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICImagingFactory,
+            WICBitmapDitherTypeNone, WICBitmapInterpolationModeLinear, WICBitmapPaletteTypeCustom,
+            WICDecodeMetadataCacheOnDemand,
+        },
+        System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            CoUninitialize, IStream,
+        },
+        UI::WindowsAndMessaging::GetClientRect,
+    },
+    core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w},
+};
+
+type Result<T> = std::result::Result<T, EngineError>;
+fn error(e: impl std::fmt::Display) -> EngineError {
+    EngineError::BackendUnavailable(e.to_string())
+}
+fn decode_icon(stream: &IStream) -> windows::core::Result<Box<[u8; 1024]>> {
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let decoder = factory.CreateDecoderFromStream(
+            stream,
+            std::ptr::null(),
+            WICDecodeMetadataCacheOnDemand,
+        )?;
+        let scaler = factory.CreateBitmapScaler()?;
+        scaler.Initialize(
+            &decoder.GetFrame(0)?,
+            16,
+            16,
+            WICBitmapInterpolationModeLinear,
+        )?;
+        let converter = factory.CreateFormatConverter()?;
+        converter.Initialize(
+            &scaler,
+            &GUID_WICPixelFormat32bppRGBA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )?;
+        let mut pixels = Box::new([0; 1024]);
+        converter.CopyPixels(std::ptr::null(), 64, pixels.as_mut_slice())?;
+        Ok(pixels)
+    }
+}
+struct Apartment;
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() }
+    }
+}
+
+/// Page notifications delivered on the owner thread after Windows dispatch.
+#[derive(Debug)]
+pub enum PageEvent {
+    /// Displayed URL changed.
+    Source(TabId, String),
+    /// Page title changed.
+    Title(TabId, String),
+    /// Current site icon in 16 by 16 RGBA pixels.
+    Favicon(TabId, Option<Box<[u8; 1024]>>),
+    /// Navigation began.
+    Loading(TabId),
+    /// Navigation ended, with its success flag.
+    Finished(TabId, bool),
+    /// Back/forward availability changed.
+    History(TabId),
+}
+
+struct View {
+    filters: Rc<RefCell<Filters>>,
+    activity: memory::Activity,
+    scroll: Rc<Cell<u32>>,
+    low: Cell<bool>,
+    controller: ICoreWebView2Controller,
+    web: ICoreWebView2,
+}
+impl Drop for View {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.controller.Close();
+        }
+    }
+}
+struct Tab {
+    policy: Option<Rc<dyn ResourcePolicy>>,
+    state: TabSnapshot,
+    view: Option<View>,
+}
+
+/// Browser controllers and profiles owned by one UI apartment.
+pub struct WebView2EngineAdapter {
+    hwnd: HWND,
+    profile: PathBuf,
+    environments: [Option<ICoreWebView2Environment>; 2],
+    tabs: BTreeMap<TabId, Tab>,
+    next: u64,
+    events: Rc<RefCell<Vec<PageEvent>>>,
+    callback: Option<EngineEventCallback>,
+    shortcut: Rc<dyn Fn(u16) -> bool>,
+    processes: crate::shutdown::Processes,
+    stopped: bool,
+    _sta: Apartment,
+}
+
+impl WebView2EngineAdapter {
+    /// Attaches to a child HWND owned by the calling UI thread.
+    /// The owner must retain the window until the adapter is dropped.
+    pub fn new(
+        hwnd: isize,
+        profile: PathBuf,
+        shortcut: impl Fn(u16) -> bool + 'static,
+    ) -> Result<Self> {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+                .ok()
+                .map_err(error)?;
+        }
+        let sta = Apartment;
+        let mut version = PWSTR::null();
+        unsafe{GetAvailableCoreWebView2BrowserVersionString(PCWSTR::null(),&raw mut version)}
+            .map_err(|e|error(format!("Install or repair Microsoft Edge WebView2 Evergreen Runtime from microsoft.com/edge/webview2 and restart Petal. ({e})")))?;
+        drop(CoTaskMemPWSTR::from(version));
+        Ok(Self::in_apartment(hwnd, profile, Rc::new(shortcut), sta))
+    }
+    fn in_apartment(
+        hwnd: isize,
+        profile: PathBuf,
+        shortcut: Rc<dyn Fn(u16) -> bool>,
+        sta: Apartment,
+    ) -> Self {
+        Self {
+            hwnd: HWND(hwnd as *mut _),
+            profile,
+            environments: [None, None],
+            tabs: BTreeMap::new(),
+            next: 1,
+            events: Rc::default(),
+            callback: None,
+            shortcut,
+            processes: crate::shutdown::Processes::default(),
+            stopped: false,
+            _sta: sta,
+        }
+    }
+    fn environment(&mut self, private: bool) -> Result<ICoreWebView2Environment> {
+        let slot = &mut self.environments[usize::from(private)];
+        if let Some(env) = slot {
+            return Ok(env.clone());
+        }
+        let path = HSTRING::from(
+            self.profile
+                .join(if private { "Private" } else { "Default" })
+                .as_os_str(),
+        );
+        let (tx, rx) = mpsc::channel();
+        let done =
+            CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |status, env| {
+                let _ = tx.send(status.and_then(|()| env.ok_or_else(windows::core::Error::empty)));
+                Ok(())
+            }));
+        unsafe {
+            CreateCoreWebView2EnvironmentWithOptions(
+                PCWSTR::null(),
+                &path,
+                &memory::options().map_err(error)?,
+                &done,
+            )
+        }
+        .map_err(error)?;
+        let env = wait_with_pump(rx).map_err(error)?.map_err(error)?;
+        *slot = Some(env.clone());
+        Ok(env)
+    }
+    fn create_view(&mut self, id: TabId, private: bool) -> Result<View> {
+        let env = self.environment(private)?;
+        let (tx, rx) = mpsc::channel();
+        let done = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+            move |status, controller| {
+                let _ = tx
+                    .send(status.and_then(|()| controller.ok_or_else(windows::core::Error::empty)));
+                Ok(())
+            },
+        ));
+        unsafe {
+            if private {
+                let ext: ICoreWebView2Environment10 = env.cast().map_err(error)?;
+                let options = ext.CreateCoreWebView2ControllerOptions().map_err(error)?;
+                options.SetIsInPrivateModeEnabled(true).map_err(error)?;
+                ext.CreateCoreWebView2ControllerWithOptions(self.hwnd, &options, &done)
+            } else {
+                env.CreateCoreWebView2Controller(self.hwnd, &done)
+            }
+        }
+        .map_err(error)?;
+        let controller = wait_with_pump(rx).map_err(error)?.map_err(error)?;
+        let web = unsafe { controller.CoreWebView2() }.map_err(error)?;
+        let mut pid = 0;
+        unsafe { web.BrowserProcessId(&raw mut pid) }.map_err(error)?;
+        self.processes.track(pid);
+        memory::configure(&web).map_err(error)?;
+        let activity = memory::Activity::observe(&web);
+        let filters = Rc::new(RefCell::new(Filters::default()));
+        filters
+            .borrow_mut()
+            .set(self.tab(id)?.policy.clone(), &web, &env, "")
+            .map_err(error)?;
+        let view = View {
+            controller,
+            web,
+            filters,
+            activity,
+            scroll: Rc::default(),
+            low: Cell::new(false),
+        };
+        let active = self.tab(id)?.state.lifecycle == TabLifecycleState::Active;
+        unsafe { view.controller.SetIsVisible(active) }.map_err(error)?;
+        self.bind_events(id, &view, env).map_err(error)?;
+        self.size_view(&view)?;
+        Ok(view)
+    }
+    fn bind_events(
+        &self,
+        id: TabId,
+        v: &View,
+        env: ICoreWebView2Environment,
+    ) -> windows::core::Result<()> {
+        let mut token = 0;
+        // Controller.Close releases all registered handlers. Closures retain only the inbox.
+        unsafe {
+            let inbox = self.events.clone();
+            v.web.add_SourceChanged(
+                &SourceChangedEventHandler::create(Box::new(move |sender, _| {
+                    let event = {
+                        let mut value = PWSTR::null();
+                        if let Some(web) = sender {
+                            web.Source(&raw mut value)?;
+                        }
+                        PageEvent::Source(id, take_pwstr(value))
+                    };
+                    inbox.borrow_mut().push(event);
+                    Ok(())
+                })),
+                &raw mut token,
+            )?;
+            let inbox = self.events.clone();
+            v.web.add_DocumentTitleChanged(
+                &DocumentTitleChangedEventHandler::create(Box::new(move |sender, _| {
+                    let event = {
+                        let mut value = PWSTR::null();
+                        if let Some(web) = sender {
+                            web.DocumentTitle(&raw mut value)?;
+                        }
+                        PageEvent::Title(id, take_pwstr(value))
+                    };
+                    inbox.borrow_mut().push(event);
+                    Ok(())
+                })),
+                &raw mut token,
+            )?;
+            let inbox = self.events.clone();
+            let routes = v.filters.clone();
+            v.web.add_NavigationStarting(
+                &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
+                    if let (Some(web), Some(args)) =
+                        (sender.filter(|_| routes.borrow().has_policy()), args)
+                    {
+                        let mut uri = PWSTR::null();
+                        args.Uri(&raw mut uri)?;
+                        routes
+                            .borrow_mut()
+                            .navigation(&web, &env, &take_pwstr(uri))?;
+                    }
+                    let event = PageEvent::Loading(id);
+                    inbox.borrow_mut().push(event);
+                    Ok(())
+                })),
+                &raw mut token,
+            )?;
+            let inbox = self.events.clone();
+            v.web.add_NavigationCompleted(
+                &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+                    let event = {
+                        let mut ok = BOOL::default();
+                        if let Some(args) = args {
+                            args.IsSuccess(&raw mut ok)?;
+                        }
+                        PageEvent::Finished(id, ok.as_bool())
+                    };
+                    inbox.borrow_mut().push(event);
+                    Ok(())
+                })),
+                &raw mut token,
+            )?;
+            let inbox = self.events.clone();
+            v.web.add_HistoryChanged(
+                &HistoryChangedEventHandler::create(Box::new(move |_, _| {
+                    let event = PageEvent::History(id);
+                    inbox.borrow_mut().push(event);
+                    Ok(())
+                })),
+                &raw mut token,
+            )?;
+            self.bind_favicon(id, v)?;
+            self.bind_shortcuts(v, &mut token)?;
+        }
+        Ok(())
+    }
+    fn bind_favicon(&self, id: TabId, v: &View) -> windows::core::Result<()> {
+        let mut token = 0;
+        unsafe {
+            let inbox = self.events.clone();
+            if let Ok(ext) = v.web.cast::<ICoreWebView2_15>() {
+                let generation = Rc::new(Cell::new(0_u64));
+                ext.add_FaviconChanged(
+                    &FaviconChangedEventHandler::create(Box::new(move |sender, _| {
+                        let sequence = generation.get().wrapping_add(1);
+                        generation.set(sequence);
+                        let inbox = inbox.clone();
+                        let current = generation.clone();
+                        if let Some(web) = sender {
+                            web.cast::<ICoreWebView2_15>()?.GetFavicon(
+                                COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
+                                &GetFaviconCompletedHandler::create(Box::new(
+                                    move |status, stream| {
+                                        if current.get() == sequence {
+                                            let pixels = stream
+                                                .filter(|_| status.is_ok())
+                                                .and_then(|s| decode_icon(&s).ok());
+                                            inbox.borrow_mut().push(PageEvent::Favicon(id, pixels));
+                                        }
+                                        Ok(())
+                                    },
+                                )),
+                            )?;
+                        }
+                        Ok(())
+                    })),
+                    &raw mut token,
+                )?;
+            }
+        }
+        Ok(())
+    }
+    fn bind_shortcuts(&self, v: &View, token: &mut i64) -> windows::core::Result<()> {
+        unsafe {
+            let shortcut = self.shortcut.clone();
+            v.controller.add_AcceleratorKeyPressed(
+                &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                    if let Some(args) = args {
+                        let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+                        let mut key = 0;
+                        args.KeyEventKind(&raw mut kind)?;
+                        args.VirtualKey(&raw mut key)?;
+                        if matches!(
+                            kind,
+                            COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                                | COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+                        ) && u16::try_from(key).is_ok_and(|key| shortcut(key))
+                        {
+                            args.SetHandled(true)?;
+                        }
+                    }
+                    Ok(())
+                })),
+                token,
+            )?;
+        }
+        Ok(())
+    }
+    fn size_view(&self, v: &View) -> Result<()> {
+        let mut bounds = RECT::default();
+        unsafe {
+            GetClientRect(self.hwnd, &raw mut bounds).and_then(|()| v.controller.SetBounds(bounds))
+        }
+        .map_err(error)
+    }
+    /// Updates controller bounds after the child window has been laid out.
+    pub fn resize(&self) -> Result<()> {
+        for view in self.tabs.values().filter_map(|t| t.view.as_ref()) {
+            self.size_view(view)?;
+        }
+        Ok(())
+    }
+    /// Drains queued notifications and commits URL/history state before notifying consumers.
+    pub fn drain_events(&mut self) -> Vec<PageEvent> {
+        let mut events = std::mem::take(&mut *self.events.borrow_mut());
+        events.retain(|event| {
+            let id = match event {
+                PageEvent::Source(id, _)
+                | PageEvent::Favicon(id, _)
+                | PageEvent::Title(id, _)
+                | PageEvent::Loading(id)
+                | PageEvent::History(id)
+                | PageEvent::Finished(id, _) => id,
+            };
+            self.tabs.get(id).is_some_and(|tab| tab.view.is_some())
+        });
+        for event in &events {
+            match event {
+                PageEvent::Source(id, url) => {
+                    if let Some(t) = self.tabs.get_mut(id) {
+                        t.state.target = NavigationTarget::Url(url.clone());
+                        if let Some(cb) = self.callback.as_mut() {
+                            cb(EngineEvent::NavigationCommitted {
+                                tab: *id,
+                                target: t.state.target.clone(),
+                            });
+                        }
+                    }
+                }
+                PageEvent::History(id) => {
+                    if let Some(t) = self.tabs.get_mut(id) {
+                        let Some(v) = &t.view else { continue };
+                        let (mut back, mut forward) = (BOOL::default(), BOOL::default());
+                        unsafe {
+                            let _ = v.web.CanGoBack(&raw mut back);
+                            let _ = v.web.CanGoForward(&raw mut forward);
+                        }
+                        t.state.can_go_back = back.as_bool();
+                        t.state.can_go_forward = forward.as_bool();
+                    }
+                }
+                _ => {}
+            }
+        }
+        events
+    }
+    fn tab(&self, id: TabId) -> Result<&Tab> {
+        self.tabs.get(&id).ok_or(EngineError::TabNotFound(id))
+    }
+    fn view(&self, id: TabId) -> Result<&View> {
+        self.tab(id)?
+            .view
+            .as_ref()
+            .ok_or_else(|| error("This command requires a web page"))
+    }
+    /// Last scroll position sampled as a normal tab left the foreground.
+    pub fn scroll_offset(&self, id: TabId) -> Result<u32> {
+        Ok(self.view(id)?.scroll.get())
+    }
+    /// Restore an offset after a recreated view completes navigation.
+    pub fn restore_scroll(&self, id: TabId, y: u32) -> Result<()> {
+        unsafe {
+            self.view(id)?.web.ExecuteScript(
+                &HSTRING::from(format!("window.scrollTo(0,{y})")),
+                &webview2_com::ExecuteScriptCompletedHandler::create(Box::new(|s, _| s)),
+            )
+        }
+        .map_err(error)
+    }
+    /// Update the resource filter for one tab. Disabled tabs have no request handler.
+    pub fn set_resource_policy(
+        &mut self,
+        id: TabId,
+        policy: Option<Rc<dyn ResourcePolicy>>,
+    ) -> Result<()> {
+        let tab = self.tabs.get_mut(&id).ok_or(EngineError::TabNotFound(id))?;
+        if let (Some(v), NavigationTarget::Url(url)) = (&tab.view, &tab.state.target) {
+            let env = self.environments[usize::from(tab.state.profile == ProfileMode::Incognito)]
+                .as_ref()
+                .ok_or_else(|| error("Missing profile environment"))?;
+            v.filters
+                .borrow_mut()
+                .set(policy.clone(), &v.web, env, url)
+                .map_err(error)?;
+        }
+        tab.policy = policy;
+        Ok(())
+    }
+    /// Reports current controller activity before automatic suspension or discard.
+    pub fn reclaim_protected(&self, id: TabId) -> bool {
+        self.view(id).map_or(true, |v| v.activity.protected(&v.web))
+    }
+    /// Sends only changed memory targets to the runtime.
+    pub fn memory_target(&self, id: TabId, low: bool) -> Result<()> {
+        if let Some(v) = self.tab(id)?.view.as_ref().filter(|v| v.low.get() != low) {
+            memory::target(&v.web, low).map_err(error)?;
+            v.low.set(low);
+        }
+        Ok(())
+    }
+    /// Cancels the active navigation.
+    pub fn stop(&self, id: TabId) -> Result<()> {
+        unsafe { self.view(id)?.web.Stop() }.map_err(error)
+    }
+}
+impl EngineAdapter for WebView2EngineAdapter {
+    fn create_tab(&mut self, r: CreateTabRequest) -> Result<TabId> {
+        if self.stopped {
+            return Err(EngineError::EngineShutDown);
+        }
+        let id = TabId::new(self.next);
+        self.next += 1;
+        let state = TabSnapshot {
+            id,
+            profile: r.profile,
+            target: NavigationTarget::NativeHome,
+            lifecycle: TabLifecycleState::Active,
+            pinned: r.pinned,
+            audio_muted: false,
+            zoom_factor: 1.0,
+            devtools_open: false,
+            renderer_pid: None,
+            can_go_back: false,
+            can_go_forward: false,
+            simulated_uss_bytes: 0,
+            simulated_pss_bytes: 0,
+        };
+        self.tabs.insert(
+            id,
+            Tab {
+                state,
+                view: None,
+                policy: None,
+            },
+        );
+        if let Err(e) = self.navigate(id, r.initial_target) {
+            self.tabs.remove(&id);
+            return Err(e);
+        }
+        if let Some(cb) = &mut self.callback {
+            cb(EngineEvent::TabCreated {
+                tab: id,
+                profile: r.profile,
+            });
+        }
+        Ok(id)
+    }
+    fn destroy_tab(&mut self, id: TabId) -> Result<()> {
+        let removed = self.tabs.remove(&id).ok_or(EngineError::TabNotFound(id))?;
+        let private = removed.state.profile == ProfileMode::Incognito;
+        drop(removed);
+        if private
+            && !self
+                .tabs
+                .values()
+                .any(|t| t.state.profile == ProfileMode::Incognito)
+        {
+            if let Some(env) = &self.environments[1] {
+                self.processes.observe(env);
+            }
+            self.environments[1] = None;
+        }
+        if let Some(cb) = &mut self.callback {
+            cb(EngineEvent::TabDestroyed { tab: id });
+        }
+        Ok(())
+    }
+    fn navigate(&mut self, id: TabId, target: NavigationTarget) -> Result<()> {
+        let t = self.tab(id)?;
+        if let NavigationTarget::Url(url) = &target {
+            if !url.split_once("://").is_some_and(|(s, _)| {
+                s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("http")
+            }) {
+                return Err(EngineError::InvalidTarget(url.clone()));
+            }
+            let private = t.state.profile == ProfileMode::Incognito;
+            if t.view.is_none() {
+                let v = self.create_view(id, private)?;
+                self.tabs
+                    .get_mut(&id)
+                    .ok_or(EngineError::TabNotFound(id))?
+                    .view = Some(v);
+            }
+            let view = self.view(id)?;
+            unsafe { view.web.Navigate(&HSTRING::from(url)) }.map_err(error)?;
+        } else {
+            self.tabs
+                .get_mut(&id)
+                .ok_or(EngineError::TabNotFound(id))?
+                .view = None;
+        }
+        self.tabs
+            .get_mut(&id)
+            .ok_or(EngineError::TabNotFound(id))?
+            .state
+            .target = target;
+        Ok(())
+    }
+    fn go_back(&mut self, id: TabId) -> Result<bool> {
+        let Some(view) = &self.tab(id)?.view else {
+            return Ok(false);
+        };
+        let mut ok = BOOL::default();
+        unsafe {
+            view.web.CanGoBack(&raw mut ok).map_err(error)?;
+            if ok.as_bool() {
+                view.web.GoBack().map_err(error)?;
+            }
+        }
+        Ok(ok.as_bool())
+    }
+    fn go_forward(&mut self, id: TabId) -> Result<bool> {
+        let Some(view) = &self.tab(id)?.view else {
+            return Ok(false);
+        };
+        let mut ok = BOOL::default();
+        unsafe {
+            view.web.CanGoForward(&raw mut ok).map_err(error)?;
+            if ok.as_bool() {
+                view.web.GoForward().map_err(error)?;
+            }
+        }
+        Ok(ok.as_bool())
+    }
+    fn serialize_history(&self, _: TabId) -> Result<SerializedHistory> {
+        Err(error("WebView2 history export is unavailable"))
+    }
+    fn restore_history(&mut self, _: TabId, _: SerializedHistory) -> Result<()> {
+        Err(error("WebView2 history import is unavailable"))
+    }
+    fn set_lifecycle_state(&mut self, id: TabId, state: TabLifecycleState) -> Result<()> {
+        let previous = self.tab(id)?.state.lifecycle;
+        if previous == state {
+            return Ok(());
+        }
+        if matches!(
+            state,
+            TabLifecycleState::Frozen | TabLifecycleState::Discarded
+        ) && self.reclaim_protected(id)
+        {
+            return Ok(());
+        }
+        if state == TabLifecycleState::Active && previous == TabLifecycleState::Discarded {
+            let saved = self.tab(id)?.state.clone();
+            self.navigate(id, saved.target)?;
+            if saved.audio_muted {
+                self.set_audio_muted(id, true)?;
+            }
+            if (saved.zoom_factor - 1.0).abs() > f64::EPSILON {
+                self.set_zoom_level(id, saved.zoom_factor)?;
+            }
+        }
+        let tab = self.tabs.get_mut(&id).ok_or(EngineError::TabNotFound(id))?;
+        if let Some(v) = &tab.view {
+            match state {
+                TabLifecycleState::Active => {
+                    memory::resume(&v.web).map_err(error)?;
+                    memory::target(&v.web, false).map_err(error)?;
+                    v.low.set(false);
+                    unsafe { v.controller.SetIsVisible(true) }.map_err(error)?;
+                }
+                TabLifecycleState::BackgroundThrottled => unsafe {
+                    if tab.state.profile == ProfileMode::Normal {
+                        let pos = v.scroll.clone();
+                        v.web
+                            .ExecuteScript(
+                                w!("Math.max(0, Math.round(window.scrollY))"),
+                                &webview2_com::ExecuteScriptCompletedHandler::create(Box::new(
+                                    move |status, value| {
+                                        if status.is_ok() {
+                                            pos.set(value.parse().unwrap_or_default());
+                                        }
+                                        Ok(())
+                                    },
+                                )),
+                            )
+                            .map_err(error)?;
+                    }
+                    v.controller.SetIsVisible(false).map_err(error)?;
+                },
+                TabLifecycleState::Frozen => {
+                    if !memory::suspend(&v.web) {
+                        return Ok(());
+                    }
+                    // Completion pumps messages. Media or downloads may have started meanwhile.
+                    if v.activity.protected(&v.web) {
+                        memory::resume(&v.web).map_err(error)?;
+                        return Ok(());
+                    }
+                }
+                TabLifecycleState::Discarded => {
+                    tab.view = None;
+                }
+            }
+        }
+        tab.state.lifecycle = state;
+        Ok(())
+    }
+    fn reload(&mut self, id: TabId, mode: ReloadMode) -> Result<()> {
+        let web = &self.view(id)?.web;
+        unsafe {
+            match mode {
+                ReloadMode::Normal => web.Reload(),
+                ReloadMode::BypassingCache => web.CallDevToolsProtocolMethod(
+                    w!("Page.reload"),
+                    w!("{\"ignoreCache\":true}"),
+                    &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|status, _| {
+                        status
+                    })),
+                ),
+                ReloadMode::CleanProcess => return Err(error("Renderer recycling is unavailable")),
+            }
+        }
+        .map_err(error)
+    }
+    fn set_audio_muted(&mut self, id: TabId, muted: bool) -> Result<()> {
+        unsafe {
+            self.view(id)?
+                .web
+                .cast::<ICoreWebView2_8>()
+                .map_err(error)?
+                .SetIsMuted(muted)
+        }
+        .map_err(error)?;
+        self.tabs
+            .get_mut(&id)
+            .ok_or(EngineError::TabNotFound(id))?
+            .state
+            .audio_muted = muted;
+        Ok(())
+    }
+    fn is_audio_muted(&self, id: TabId) -> Result<bool> {
+        Ok(self.tab(id)?.state.audio_muted)
+    }
+    fn set_zoom_level(&mut self, id: TabId, zoom: f64) -> Result<()> {
+        let zoom = zoom.clamp(MIN_ZOOM_FACTOR, MAX_ZOOM_FACTOR);
+        unsafe { self.view(id)?.controller.SetZoomFactor(zoom) }.map_err(error)?;
+        self.tabs
+            .get_mut(&id)
+            .ok_or(EngineError::TabNotFound(id))?
+            .state
+            .zoom_factor = zoom;
+        Ok(())
+    }
+    fn zoom_level(&self, id: TabId) -> Result<f64> {
+        Ok(self.tab(id)?.state.zoom_factor)
+    }
+    fn focus_web_content(&mut self, id: TabId, _: Option<bool>) -> Result<()> {
+        unsafe {
+            self.view(id)?
+                .controller
+                .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
+        }
+        .map_err(error)
+    }
+    fn toggle_devtools(&mut self, id: TabId) -> Result<bool> {
+        unsafe { self.view(id)?.web.OpenDevToolsWindow() }.map_err(error)?;
+        self.tabs
+            .get_mut(&id)
+            .ok_or(EngineError::TabNotFound(id))?
+            .state
+            .devtools_open = true;
+        Ok(true)
+    }
+    fn find_in_page(
+        &mut self,
+        id: TabId,
+        query: &str,
+        opts: FindInPageOptions,
+    ) -> Result<FindInPageResult> {
+        let private = self.tab(id)?.state.profile == ProfileMode::Incognito;
+        let env = self
+            .environment(private)?
+            .cast::<ICoreWebView2Environment15>()
+            .map_err(error)?;
+        unsafe {
+            let find = self
+                .view(id)?
+                .web
+                .cast::<ICoreWebView2_28>()
+                .map_err(error)?
+                .Find()
+                .map_err(error)?;
+            if opts.find_next {
+                if opts.forward {
+                    find.FindNext()
+                } else {
+                    find.FindPrevious()
+                }
+                .map_err(error)?;
+            } else {
+                let options = env.CreateFindOptions().map_err(error)?;
+                options.SetSuppressDefaultFindDialog(false).map_err(error)?;
+                options.SetFindTerm(&HSTRING::from(query)).map_err(error)?;
+                options.SetIsCaseSensitive(opts.match_case).map_err(error)?;
+                let (tx, rx) = mpsc::channel();
+                find.Start(
+                    &options,
+                    &FindStartCompletedHandler::create(Box::new(move |status| {
+                        let _ = tx.send(status);
+                        Ok(())
+                    })),
+                )
+                .map_err(error)?;
+                wait_with_pump(rx).map_err(error)?.map_err(error)?;
+            }
+            let (mut count, mut index) = (0, -1);
+            find.MatchCount(&raw mut count).map_err(error)?;
+            find.ActiveMatchIndex(&raw mut index).map_err(error)?;
+            Ok(FindInPageResult {
+                total_matches: u32::try_from(count).unwrap_or_default(),
+                active_match_ordinal: u32::try_from(index.saturating_add(1)).unwrap_or_default(),
+            })
+        }
+    }
+    fn stop_find_in_page(&mut self, id: TabId) -> Result<()> {
+        unsafe {
+            self.view(id)?
+                .web
+                .cast::<ICoreWebView2_28>()
+                .map_err(error)?
+                .Find()
+                .and_then(|f| f.Stop())
+        }
+        .map_err(error)
+    }
+    fn print_to_pdf(&mut self, _: TabId, _: PrintToPdfOptions) -> Result<Vec<u8>> {
+        Err(error("PDF export unavailable"))
+    }
+    fn purge_memory(&mut self, _: MemoryPressureLevel) -> Result<MemoryPurgeReport> {
+        Err(error("Memory purge unavailable"))
+    }
+    fn active_renderer_count(&self) -> u32 {
+        u32::try_from(self.renderer_processes().len()).unwrap_or(u32::MAX)
+    }
+    fn renderer_processes(&self) -> Vec<RendererProcessInfo> {
+        let mut result = Vec::new();
+        for (i, env) in self.environments.iter().enumerate() {
+            let Some(env) = env else { continue };
+            unsafe {
+                let Ok(list) = env
+                    .cast::<ICoreWebView2Environment8>()
+                    .and_then(|e| e.GetProcessInfos())
+                else {
+                    continue;
+                };
+                let mut count = 0;
+                if list.Count(&raw mut count).is_err() {
+                    continue;
+                }
+                for index in 0..count {
+                    let Ok(info) = list.GetValueAtIndex(index) else {
+                        continue;
+                    };
+                    let mut kind = COREWEBVIEW2_PROCESS_KIND::default();
+                    let mut pid = 0;
+                    if info.Kind(&raw mut kind).is_ok()
+                        && kind == COREWEBVIEW2_PROCESS_KIND_RENDERER
+                        && info.ProcessId(&raw mut pid).is_ok()
+                    {
+                        result.push(RendererProcessInfo {
+                            pid: pid.unsigned_abs(),
+                            profile: if i == 0 {
+                                ProfileMode::Normal
+                            } else {
+                                ProfileMode::Incognito
+                            },
+                            attached_tabs: Vec::new(),
+                            uss_bytes: 0,
+                            pss_bytes: 0,
+                        });
+                    }
+                }
+            }
+        }
+        result
+    }
+    fn tab_snapshot(&self, id: TabId) -> Option<TabSnapshot> {
+        self.tabs.get(&id).map(|t| t.state.clone())
+    }
+    fn terminate_extension_service_worker(&mut self, _: &str) -> Result<bool> {
+        Ok(false)
+    }
+    fn set_event_callback(&mut self, callback: Option<EngineEventCallback>) {
+        self.callback = callback;
+    }
+    fn shutdown(&mut self) -> Result<()> {
+        for env in self.environments.iter().flatten() {
+            self.processes.observe(env);
+        }
+        self.tabs.clear();
+        self.environments = [None, None];
+        self.stopped = true;
+        self.processes.finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn test_window() -> HWND {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WINDOW_EX_STYLE, WS_POPUP};
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("Petal lifecycle test"),
+                WS_POPUP,
+                0,
+                0,
+                320,
+                200,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap()
+    }
+    #[test]
+    #[ignore = "requires installed Evergreen and an interactive Windows session"]
+    fn evergreen_controller_lifecycle() {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL as Level,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW as LOW,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL as NORMAL, ICoreWebView2_3,
+            ICoreWebView2_19, ICoreWebView2Settings4,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+        let folder = tempfile::tempdir().unwrap();
+        let parent = test_window();
+        let mut engine =
+            WebView2EngineAdapter::new(parent.0 as isize, folder.path().into(), |_| false).unwrap();
+        let id = engine
+            .create_tab(CreateTabRequest::normal(NavigationTarget::NativeHome))
+            .unwrap();
+        let view = engine.create_view(id, false).unwrap();
+        unsafe {
+            let settings = view.web.Settings().unwrap();
+            let mut flag = BOOL::default();
+            settings.IsStatusBarEnabled(&raw mut flag).unwrap();
+            assert!(!flag.as_bool());
+            settings
+                .cast::<ICoreWebView2Settings4>()
+                .unwrap()
+                .IsGeneralAutofillEnabled(&raw mut flag)
+                .unwrap();
+            assert!(!flag.as_bool());
+        }
+        let tab = engine.tabs.get_mut(&id).unwrap();
+        tab.view = Some(view);
+        // A bound loopback port keeps the restore request local; closing the controller cancels it.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        tab.state.target =
+            NavigationTarget::Url(format!("http://{}/", listener.local_addr().unwrap()));
+        engine
+            .set_lifecycle_state(id, TabLifecycleState::BackgroundThrottled)
+            .unwrap();
+        engine.memory_target(id, true).unwrap();
+        let level = |engine: &WebView2EngineAdapter| {
+            let mut level = Level::default();
+            unsafe {
+                engine
+                    .view(id)
+                    .unwrap()
+                    .web
+                    .cast::<ICoreWebView2_19>()
+                    .unwrap()
+                    .MemoryUsageTargetLevel(&raw mut level)
+            }
+            .unwrap();
+            level
+        };
+        assert_eq!(level(&engine), LOW);
+        engine
+            .set_lifecycle_state(id, TabLifecycleState::Frozen)
+            .unwrap();
+        let suspended = |engine: &WebView2EngineAdapter| {
+            let mut flag = BOOL::default();
+            unsafe {
+                engine
+                    .view(id)
+                    .unwrap()
+                    .web
+                    .cast::<ICoreWebView2_3>()
+                    .unwrap()
+                    .IsSuspended(&raw mut flag)
+            }
+            .unwrap();
+            flag.as_bool()
+        };
+        assert!(suspended(&engine));
+        engine
+            .set_lifecycle_state(id, TabLifecycleState::Active)
+            .unwrap();
+        assert!(!suspended(&engine));
+        assert_eq!(level(&engine), NORMAL);
+        engine
+            .set_lifecycle_state(id, TabLifecycleState::BackgroundThrottled)
+            .unwrap();
+        engine
+            .set_lifecycle_state(id, TabLifecycleState::Discarded)
+            .unwrap();
+        assert!(engine.tab(id).unwrap().view.is_none());
+        engine
+            .set_lifecycle_state(id, TabLifecycleState::Active)
+            .unwrap();
+        assert!(engine.tab(id).unwrap().view.is_some());
+        engine.shutdown().unwrap();
+        unsafe { DestroyWindow(parent) }.unwrap();
+    }
+    #[test]
+    #[ignore = "requires installed Evergreen and an interactive Windows session"]
+    fn evergreen_peer_connection_protects_background_tab() {
+        use std::time::{Duration, Instant};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let parent = test_window();
+        let mut engine =
+            WebView2EngineAdapter::new(parent.0 as isize, folder.path().into(), |_| false).unwrap();
+        let id = engine
+            .create_tab(CreateTabRequest::normal(NavigationTarget::NativeHome))
+            .unwrap();
+        let view = engine.create_view(id, false).unwrap();
+        assert!(!view.activity.protected(&view.web));
+        unsafe {
+            view.web.NavigateToString(w!("<script>window.peer = new RTCPeerConnection(); window.channel = peer.createDataChannel('petal');</script>")).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !view.activity.protected(&view.web) && Instant::now() < deadline {
+            let mut msg = MSG::default();
+            unsafe {
+                while PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&raw const msg);
+                    DispatchMessageW(&raw const msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            view.activity.protected(&view.web),
+            "unobserved WebRTC activity"
+        );
+        engine.tabs.get_mut(&id).unwrap().view = Some(view);
+        engine
+            .set_lifecycle_state(id, TabLifecycleState::BackgroundThrottled)
+            .unwrap();
+        for state in [TabLifecycleState::Frozen, TabLifecycleState::Discarded] {
+            engine.set_lifecycle_state(id, state).unwrap();
+            assert_eq!(
+                engine.tab_snapshot(id).unwrap().lifecycle,
+                TabLifecycleState::BackgroundThrottled
+            );
+        }
+        engine.shutdown().unwrap();
+        unsafe { DestroyWindow(parent) }.unwrap();
+    }
+
+    #[test]
+    fn native_tab_lifecycle_is_offline_and_shutdown_is_terminal() {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+                .ok()
+                .expect("STA");
+        };
+        let mut engine =
+            WebView2EngineAdapter::in_apartment(0, PathBuf::new(), Rc::new(|_| false), Apartment);
+        let normal = engine
+            .create_tab(CreateTabRequest::normal(NavigationTarget::NativeHome))
+            .expect("home");
+        let private = engine
+            .create_tab(CreateTabRequest::incognito(NavigationTarget::NativeHome))
+            .expect("private home");
+        engine
+            .set_lifecycle_state(normal, TabLifecycleState::BackgroundThrottled)
+            .expect("switch");
+        assert_eq!(
+            engine.tab_snapshot(normal).unwrap().lifecycle,
+            TabLifecycleState::BackgroundThrottled
+        );
+        assert_eq!(
+            engine.tab_snapshot(private).unwrap().profile,
+            ProfileMode::Incognito
+        );
+        assert!(engine.environments.iter().all(Option::is_none));
+        assert!(matches!(
+            engine.navigate(normal, NavigationTarget::Url("file:///test".into())),
+            Err(EngineError::InvalidTarget(_))
+        ));
+        engine.destroy_tab(normal).expect("close");
+        assert!(engine.tab_snapshot(normal).is_none());
+        engine.shutdown().expect("shutdown");
+        assert!(matches!(
+            engine.create_tab(CreateTabRequest::normal(NavigationTarget::NativeHome)),
+            Err(EngineError::EngineShutDown)
+        ));
+    }
+}

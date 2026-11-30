@@ -1,0 +1,17 @@
+[package]
+name = "petal-engine-webview2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+petal-core = { path = "../petal-core" }
+memmap2 = { version = "0.9", default-features = false }
+webview2-com = "0.39.1"
+windows = { version = "0.62", features = ["Win32_System_Com","Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Imaging"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

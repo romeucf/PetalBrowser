@@ -4,12 +4,15 @@
 //! zero redundant GPU/`WebView` contexts, and zero-renderer native Home/Bookmarks surfaces.
 
 pub mod accessibility;
+pub mod canvas;
 pub mod focus;
+pub mod icons;
 pub mod model;
 pub mod native_home;
 pub mod platform;
 pub mod tab_strip;
 pub mod task_manager;
+pub mod theme;
 
 use std::collections::VecDeque;
 

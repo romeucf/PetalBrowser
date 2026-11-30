@@ -122,6 +122,16 @@ pub fn apply_and_verify_pragmas(
     )
     .map_err(|err| StorageError::Io(format!("failed applying mandatory SQLite PRAGMAs: {err}")))?;
 
+    if expect_wal_on_disk {
+        // Checkpoint between transactions at roughly 512 KiB of frames. After reuse,
+        // trim oversized files left by a large transaction to a 1 MiB high-water mark.
+        conn.execute_batch(
+            "PRAGMA wal_autocheckpoint = 128;
+             PRAGMA journal_size_limit = 1048576;",
+        )
+        .map_err(|err| StorageError::Io(format!("failed configuring SQLite WAL reuse: {err}")))?;
+    }
+
     let report = query_pragma_audit(conn)?;
     report.validate(expect_wal_on_disk)?;
     Ok(report)

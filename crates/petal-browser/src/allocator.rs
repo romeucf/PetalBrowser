@@ -8,7 +8,11 @@
 //!   `cargo check --workspace` and `cargo test -p petal-browser` run with zero C++ prerequisites.
 //! - Chromium `//content` processes preserve `PartitionAlloc` untouched.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+#[cfg(all(feature = "alloc-mimalloc", not(feature = "alloc-jemalloc")))]
+use mimalloc::MiMalloc as InnerAllocator;
+#[cfg(any(not(feature = "alloc-mimalloc"), feature = "alloc-jemalloc"))]
+use std::alloc::System as InnerAllocator;
+use std::alloc::{GlobalAlloc, Layout};
 
 /// Mandatory `MALLOC_CONF` tuning string when the optional Linux `jemalloc` feature is enabled.
 pub const JEMALLOC_LINUX_CONF: &str = "dirty_decay_ms:1000,muzzy_decay_ms:1000,narenas:2";
@@ -54,26 +58,33 @@ impl AllocatorKind {
 /// Thin `#[global_allocator]` wrapper providing a single allocator swap point in `petal-browser`.
 pub struct PetalAllocator;
 
-// SAFETY: Delegates directly to `std::alloc::System` (or native `mimalloc`/`jemalloc` once
-// wired behind feature flags), preserving all `GlobalAlloc` alignment and size contracts.
+// SAFETY: Every operation delegates to the same allocator with the original pointer and layout.
 unsafe impl GlobalAlloc for PetalAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: Caller upholds `GlobalAlloc::alloc` preconditions.
-        unsafe { System.alloc(layout) }
+        unsafe { InnerAllocator.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // SAFETY: Caller upholds `GlobalAlloc::dealloc` preconditions.
-        unsafe { System.dealloc(ptr, layout) }
+        unsafe { InnerAllocator.dealloc(ptr, layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed` preconditions.
-        unsafe { System.alloc_zeroed(layout) }
+        unsafe { InnerAllocator.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         // SAFETY: Caller upholds `GlobalAlloc::realloc` preconditions.
-        unsafe { System.realloc(ptr, layout, new_size) }
+        unsafe { InnerAllocator.realloc(ptr, layout, new_size) }
+    }
+}
+
+/// Collect deferred frees on the calling control-plane thread.
+pub fn collect_idle() {
+    #[cfg(all(feature = "alloc-mimalloc", not(feature = "alloc-jemalloc")))]
+    unsafe {
+        libmimalloc_sys::mi_collect(false);
     }
 }

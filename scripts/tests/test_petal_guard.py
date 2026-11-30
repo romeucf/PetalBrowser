@@ -84,6 +84,12 @@ class TestPetalGuardHook(unittest.TestCase):
         self.assertEqual(res_blink["decision"], "deny")
         self.assertIn("Blink or V8", res_blink["reason"])
 
+    def test_windows_engine_com_boundary(self) -> None:
+        for crate, expected in (("petal-engine-webview2", "allow"), ("petal-ui", "deny")):
+            args = {"Path": f"crates/{crate}/Cargo.toml", "Replacement": 'webview2-com = "0.39"'}
+            result = self.guard.evaluate_pre_tool({"toolCall": {"name": "edit_file", "args": args}}, REPO_ROOT)
+            self.assertEqual(result["decision"], expected)
+
     def test_pre_tool_protects_acceptance_and_budget_files_until_unlocked(self) -> None:
         payload = {
             "toolCall": {

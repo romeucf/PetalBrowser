@@ -13,12 +13,14 @@
 #include "components/input/native_web_keyboard_event.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/keyboard_event_processing_result.h"
+#include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "petal/crates/petal-ffi/src/bridge.rs.h"
 #include "petal/petal_ffi_bridge.h"
 #include "petal/petal_memory_reclaim.h"
 #include "ui/events/keycodes/keyboard_codes.h"
+#include "url/gurl.h"
 
 namespace petal {
 
@@ -45,17 +47,29 @@ petal::ffi::FfiEngineEvent MakeDelegateEvent(petal::ffi::FfiEventKind kind,
 
 }  // namespace
 
-class PetalWebContentsDelegate::FindObserver final
+class PetalWebContentsDelegate::ContentsObserver final
     : public content::WebContentsObserver {
  public:
-  FindObserver(content::WebContents* web_contents,
-               uint64_t bridge_token,
-               uint64_t tab_id,
-               uint64_t generation)
+  ContentsObserver(content::WebContents* web_contents,
+                   uint64_t bridge_token,
+                   uint64_t tab_id,
+                   uint64_t generation)
       : content::WebContentsObserver(web_contents),
         bridge_token_(bridge_token),
         tab_id_(tab_id),
         generation_(generation) {}
+
+  void DidFinishNavigation(content::NavigationHandle* navigation) override {
+    DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+    if (!navigation->IsInPrimaryMainFrame() || !navigation->HasCommitted() ||
+        !bridge_token_ || !ffi::is_bridge_token_active(bridge_token_)) {
+      return;
+    }
+    auto event = MakeDelegateEvent(ffi::FfiEventKind::NavigationCommitted,
+                                   bridge_token_, tab_id_, generation_);
+    event.text_primary = rust::String::lossy(navigation->GetURL().spec());
+    ffi::on_engine_event(std::move(event));
+  }
 
   void DidReceiveFindReply(int request_id,
                            int number_of_matches,
@@ -89,23 +103,38 @@ class PetalWebContentsDelegate::FindObserver final
 
 PetalWebContentsDelegate::PetalWebContentsDelegate(uint64_t tab_id,
                                                    uint64_t bridge_token,
-                                                   uint64_t generation)
-    : tab_id_(tab_id), bridge_token_(bridge_token), generation_(generation) {}
+                                                   uint64_t generation,
+                                                   std::function<void()> request_close)
+    : tab_id_(tab_id),
+      bridge_token_(bridge_token),
+      generation_(generation),
+      request_close_(std::move(request_close)) {}
 
 PetalWebContentsDelegate::~PetalWebContentsDelegate() {
   closed_ = true;
-  find_observer_.reset();
+  observer_.reset();
   if (bridge_token_)
     UnbindLiveWebContents(bridge_token_, tab_id_, generation_, this);
 }
 
-void PetalWebContentsDelegate::EnsureFindObserver(
+std::unique_ptr<content::WebContents>
+PetalWebContentsDelegate::CreateContents(content::BrowserContext& context) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  auto contents = content::WebContents::Create(
+      content::WebContents::CreateParams(&context));
+  contents->SetDelegate(this);
+  BindLiveWebContents(bridge_token_, tab_id_, generation_, this, contents.get());
+  EnsureObserver(contents.get());
+  return contents;
+}
+
+void PetalWebContentsDelegate::EnsureObserver(
     content::WebContents* source) {
   if (source == nullptr || source->IsBeingDestroyed()) {
     return;
   }
-  if (!find_observer_ || find_observer_->web_contents() != source) {
-    find_observer_ = std::make_unique<FindObserver>(
+  if (!observer_ || observer_->web_contents() != source) {
+    observer_ = std::make_unique<ContentsObserver>(
         source, bridge_token_, tab_id_, generation_);
   }
 }
@@ -118,7 +147,7 @@ bool PetalWebContentsDelegate::TakeFocus(content::WebContents* source,
       !bridge_token_ || !ffi::is_bridge_token_active(bridge_token_))
     return false;
   BindLiveWebContents(bridge_token_, tab_id_, generation_, this, source);
-  EnsureFindObserver(source);
+  EnsureObserver(source);
   auto event = MakeDelegateEvent(ffi::FfiEventKind::ChromeFocusRequested,
                                  bridge_token_, tab_id_, generation_);
   event.flag = reverse;
@@ -152,27 +181,6 @@ PetalWebContentsDelegate::PreHandleKeyboardEvent(
   return Result::HANDLED;
 }
 
-void PetalWebContentsDelegate::NavigationStateChanged(
-    content::WebContents* source,
-    content::InvalidateTypes changed_flags) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  (void)changed_flags;
-  if (!content::BrowserThread::CurrentlyOn(content::BrowserThread::UI) ||
-      closed_ || (source != nullptr && source->IsBeingDestroyed()) ||
-      bridge_token_ == 0 || !petal::ffi::is_bridge_token_active(bridge_token_)) {
-    return;
-  }
-  BindLiveWebContents(bridge_token_, tab_id_, generation_, this, source);
-  EnsureFindObserver(source);
-  auto ev = MakeDelegateEvent(petal::ffi::FfiEventKind::NavigationCommitted,
-                              bridge_token_, tab_id_, generation_);
-  if (source != nullptr) {
-    const std::string spec = source->GetVisibleURL().spec();
-    ev.text_primary = rust::String::lossy(spec);
-  }
-  petal::ffi::on_engine_event(std::move(ev));
-}
-
 void PetalWebContentsDelegate::LoadingStateChanged(
     content::WebContents* source,
     bool should_show_loading_ui) {
@@ -183,7 +191,7 @@ void PetalWebContentsDelegate::LoadingStateChanged(
     return;
   }
   BindLiveWebContents(bridge_token_, tab_id_, generation_, this, source);
-  EnsureFindObserver(source);
+  EnsureObserver(source);
   auto ev = MakeDelegateEvent(petal::ffi::FfiEventKind::LoadingStateChanged,
                               bridge_token_, tab_id_, generation_);
   ev.flag = should_show_loading_ui;
@@ -200,11 +208,15 @@ void PetalWebContentsDelegate::CloseContents(content::WebContents* source) {
     return;
   }
   closed_ = true;
-  find_observer_.reset();
+  observer_.reset();
   // Always unbind live WebContents / ScopedAccessibilityMode even when the Rust
   // bridge token was already unregistered during shutdown.
   if (bridge_token_ != 0) {
     UnbindLiveWebContents(bridge_token_, tab_id_, generation_, this);
+  }
+  if (request_close_) {
+    request_close_();
+    return;
   }
   if (bridge_token_ == 0 || !petal::ffi::is_bridge_token_active(bridge_token_)) {
     return;

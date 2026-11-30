@@ -9,12 +9,18 @@ description = "Unified SQLite WAL database actor, verified PRAGMAs, FTS5 omnibox
 
 [features]
 default = []
-# Retained compatibility alias (bundled modern SQLite is enabled by default).
-sqlite-bundled = []
+# Force the bundled SQLite amalgamation on Windows as well.
+sqlite-bundled = ["rusqlite/bundled"]
 
 [dependencies]
 petal-core = { path = "../petal-core" }
-rusqlite = { version = "0.32", features = ["bundled", "modern_sqlite", "limits"] }
+rusqlite = { version = "0.32", default-features = false, features = ["modern_sqlite"] }
+
+[target.'cfg(not(all(windows, target_env = "msvc")))'.dependencies]
+rusqlite = { version = "0.32", default-features = false, features = ["bundled"] }
+
+[build-dependencies]
+cc = "1"
 
 [lints]
 workspace = true

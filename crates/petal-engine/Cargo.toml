@@ -7,6 +7,9 @@ authors.workspace = true
 repository.workspace = true
 description = "Stripped Chromium //content EngineAdapter orchestration, startup flags, and patch policy."
 
+[features]
+content-engine = ["petal-ffi/chromium-content"]
+
 [dependencies]
 petal-core = { path = "../petal-core" }
 petal-ffi = { path = "../petal-ffi" }

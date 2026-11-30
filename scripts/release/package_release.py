@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage, build, or verify Petal's signed bootstrap installer inventory."""
+"""Stage, build, or verify Petal's signed Petal installer inventory."""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ from release_common import (
 PACKAGING = ROOT / "packaging"
 NOTICE = "RELEASE-NOTICE.txt"
 WIX = PACKAGING / "windows/petal-browser.wxs"
+WINDOWS_ICON = ROOT / "assets/windows/petal.ico"
 MAC_APP = "Petal Browser Bootstrap.app/Contents"
 
 
@@ -51,6 +52,10 @@ LAYOUTS = {
     "macos-arm64": Layout(f"{MAC_APP}/MacOS/petal-browser", f"{MAC_APP}/Resources/LICENSE",
                           f"{MAC_APP}/Resources/{NOTICE}", f"{MAC_APP}/Info.plist", ".pkg"),
 }
+
+
+def variant(target: str) -> str:
+    return "browser" if target == "windows-x64" else "bootstrap"
 
 
 def active_target() -> str | None:
@@ -93,6 +98,8 @@ def audit_wix(source: str) -> None:
         "Wix": set(),
         "Package": {"Name", "Manufacturer", "Version", "UpgradeCode", "Scope"},
         "MajorUpgrade": {"DowngradeErrorMessage"},
+        "Icon": {"Id", "SourceFile"},
+        "Property": {"Id", "Value"},
         "MediaTemplate": {"EmbedCab"},
         "StandardDirectory": {"Id"},
         "Directory": {"Id", "Name"},
@@ -107,6 +114,8 @@ def audit_wix(source: str) -> None:
         if not element.tag.startswith(namespace) or name not in allowed or set(element.attrib) != allowed[name]:
             raise ValueError(f"unexpected WiX installer entry: {name}")
     packages = root.findall(f"{namespace}Package")
+    icons = root.findall(f".//{namespace}Icon")
+    properties = root.findall(f".//{namespace}Property")
     folders = root.findall(f".//{namespace}StandardDirectory")
     directories = root.findall(f".//{namespace}Directory")
     components = root.findall(f".//{namespace}Component")
@@ -117,10 +126,15 @@ def audit_wix(source: str) -> None:
         or len(packages) != 1
         or packages[0].attrib["Version"] != "$(var.PetalVersion)"
         or packages[0].attrib["Scope"] != "perMachine"
+        or len(icons) != 1
+        or icons[0].attrib != {"Id": "petal.ico", "SourceFile": "$(var.BrandIcon)"}
+        or len(properties) != 1
+        or properties[0].attrib != {"Id": "ARPPRODUCTICON", "Value": "petal.ico"}
         or len(folders) != 1
         or folders[0].attrib["Id"] != "ProgramFiles64Folder"
         or len(directories) != 1
-        or directories[0].attrib["Name"] != "Petal Browser Bootstrap"
+        or directories[0].attrib["Name"] != "Petal Browser"
+        or packages[0].attrib["Name"] != "Petal Browser"
         or len(components) != len(files)
         or len(references) != len(components)
         or {ref.attrib["Id"] for ref in references} != {component.attrib["Id"] for component in components}
@@ -217,7 +231,8 @@ def native_package(bundle: Path, target: str, version: str, wix: str) -> Path:
     if target == "windows-x64":
         tool = ["dotnet", wix] if Path(wix).suffix.lower() == ".dll" else [wix]
         run_command([*tool, "build", "-arch", "x64", "-d", f"PetalVersion={version}",
-                     "-d", f"PayloadDir={payload}", "-o", package, WIX])
+                     "-d", f"PayloadDir={payload}", "-d", f"BrandIcon={regular_file(WINDOWS_ICON)}",
+                     "-o", package, WIX])
     elif target == "linux-x64":
         run_command(["dpkg-deb", "--root-owner-group", "--build", payload, package])
     else:
@@ -248,7 +263,7 @@ def verify_bundle(bundle: Path, target: str, version: str, signer: Path, key: st
     layout = LAYOUTS[target]
     if (
         inventory["schema_version"] != 1
-        or inventory["variant"] != "bootstrap"
+        or inventory["variant"] != variant(target)
         or inventory["version"] != version
         or inventory["target"] != target
         or validate_hex(inventory["public_key"], 32) != key
@@ -271,14 +286,26 @@ def verify_bundle(bundle: Path, target: str, version: str, signer: Path, key: st
     return inventory
 
 
+def sign_windows(path: Path, signtool: str, thumbprint: str) -> None:
+    run_command([signtool, "sign", "/sha1", thumbprint, "/fd", "SHA256",
+                 "/tr", "http://timestamp.digicert.com", "/td", "SHA256", path])
+    run_command([signtool, "verify", "/pa", "/all", "/tw", path])
+
+
 def build_bundle(bundle: Path, binary: Path, target: str, version: str, signer: Path, seed: bytes,
-                 key: str, native: bool, wix: str) -> dict:
+                 key: str, native: bool, wix: str, authenticode: tuple[str, str] | None = None) -> dict:
     stage_files(bundle / "payload", binary, target, version)
+    relative = LAYOUTS[target].binary
+    if native and target == "windows-x64":
+        if authenticode is None:
+            raise ValueError("Windows production packaging requires a signing certificate and SignTool")
+        sign_windows(bundle / "payload" / relative, *authenticode)
     records = payload_records(bundle / "payload", target, version)
     installer = native_package(bundle, target, version, wix) if native else None
-    relative = LAYOUTS[target].binary
+    if installer is not None and authenticode is not None:
+        sign_windows(installer, *authenticode)
     inventory = {
-        "schema_version": 1, "variant": "bootstrap", "version": version, "target": target,
+        "schema_version": 1, "variant": variant(target), "version": version, "target": target,
         "signing": "test" if key == TEST_PUBLIC_KEY else "release", "public_key": key,
         "binary": {"path": relative, **records[relative]}, "payload": records,
         "installer": {"path": installer.name, **file_record(installer)} if installer else None,
@@ -317,6 +344,16 @@ def self_test(signer: Path) -> None:
             with (installed / "payload" / LAYOUTS[target].binary).open("ab") as handle:
                 handle.write(b"tampered")
             expect_rejection(installed, target, signer, "payload SHA-256")
+        rejected = root / "unsigned-production"
+        rejected.mkdir()
+        try:
+            build_bundle(rejected, root / "windows-x64.bin", "windows-x64", "1.0.0", signer,
+                         TEST_SEED, TEST_PUBLIC_KEY, native=True, wix="wix")
+        except ValueError as error:
+            if "requires a signing certificate" not in str(error):
+                raise
+        else:
+            raise ValueError("production Windows packaging accepted missing Authenticode credentials")
         try:
             audit_wix(WIX.read_text(encoding="utf-8").replace("</Package>", "<ServiceInstall /></Package>"))
         except ValueError as error:
@@ -349,6 +386,8 @@ def main() -> int:
     parser.add_argument("--binary", type=Path, help="Release executable for the selected target.")
     parser.add_argument("--output", type=Path, help="New staging or release output directory.")
     parser.add_argument("--wix", default="wix", help="WiX executable or tool DLL for native MSI builds.")
+    parser.add_argument("--signtool", default="signtool", help="Windows SDK SignTool executable.")
+    parser.add_argument("--certificate-thumbprint", help="SHA-1 thumbprint of the production certificate in the current user store.")
     add_signing_arguments(parser)
     args = parser.parse_args()
     try:
@@ -377,7 +416,10 @@ def main() -> int:
             )
             with staged_output(destination) as bundle:
                 inventory = build_bundle(bundle, binary, args.target, version, signer, seed, key,
-                                         native=not preview, wix=args.wix)
+                                         native=not preview, wix=args.wix,
+                                         authenticode=(args.signtool, validate_hex(args.certificate_thumbprint, 20))
+                                         if not preview and args.target == "windows-x64" and args.certificate_thumbprint
+                                         else None)
         print(f"PASS: {args.target} {version} {inventory['variant']} inventory "
               f"and {inventory['signing']} signature verified")
         print(f"Release executable: {inventory['binary']['size_bytes']:,} bytes")

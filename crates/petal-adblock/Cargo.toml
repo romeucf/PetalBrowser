@@ -21,6 +21,7 @@ default = []
 adblock-engine = []
 
 [dependencies]
+addr = { version = "0.15", default-features = false, features = ["psl"] }
 adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "fast", "zeroize"] }
 getrandom = "0.2"

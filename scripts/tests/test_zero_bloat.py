@@ -35,6 +35,21 @@ class TestZeroBloatAudit(unittest.TestCase):
         violations = self.mod.run_audit(REPO_ROOT)
         self.assertEqual(violations, [])
 
+    def test_webview2_com_is_scoped_to_engine_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for crate in ("petal-ui", "petal-engine-webview2"):
+                directory = root / "crates" / crate
+                directory.mkdir(parents=True)
+                (directory / "Cargo.toml").write_text(
+                    '[target."cfg(windows)".dependencies]\n'
+                    + 'engine = { package = "webview2-com", version = "0.39" }\n',
+                    encoding="utf-8",
+                )
+            violations = self.mod.run_audit(root)
+            self.assertEqual(len(violations), 1)
+            self.assertIn("petal-ui", violations[0])
+
     def test_detects_wgpu_and_section_5c_crates(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

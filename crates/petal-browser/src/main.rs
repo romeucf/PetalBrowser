@@ -1,5 +1,8 @@
 //! `petal-browser` executable entrypoint with single `#[global_allocator]` registration.
 
+#[cfg(windows)]
+mod desktop;
+
 use std::process::ExitCode;
 
 use petal_browser::allocator::PetalAllocator;
@@ -11,6 +14,14 @@ static GLOBAL_ALLOCATOR: PetalAllocator = PetalAllocator;
 
 fn main() -> ExitCode {
     match parse_args(std::env::args().skip(1)) {
+        #[cfg(windows)]
+        Ok(CliAction::Browse) => match desktop::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                petal_ui::platform::win32::show_error(&e.to_string());
+                ExitCode::FAILURE
+            }
+        },
         Ok(CliAction::PrintVersion) => {
             println!("{}", format_version_banner());
             ExitCode::SUCCESS

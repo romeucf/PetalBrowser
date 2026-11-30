@@ -1,5 +1,6 @@
-Petal Browser v1 bootstrap candidate
+Petal Browser 1.0
 
-This package contains the command-line bootstrap executable and its license.
-Run petal-browser --version to show the package version or --bootstrap to
-exercise the zero-renderer startup session.
+The interactive release supports 64-bit Windows 11 and requires the Microsoft
+Edge WebView2 Evergreen Runtime. Petal's Home is rendered by native Win32 chrome.
+Run petal-browser.exe from its installed location.
+Run petal-browser --version to inspect the installed version.

@@ -54,6 +54,7 @@ FORBIDDEN_CARGO_CRATES = (
     "tauri",
     "wry",
     "webview2",
+    "webview2-com", "webview2-com-sys", "egui", "iced", "tao", "electron", "vulkan",
     "cef",
     "cef-sys",
     "qtwebengine",
@@ -172,7 +173,11 @@ def _extract_written_text(args: dict[str, Any]) -> str:
 
 
 def _check_cargo_content(text: str, rel_path: str) -> str | None:
+    if rel_path == "crates/petal-ui/cargo.toml" and re.search(r"(?im)(?:^\s*|package\s*=\s*['\"])(?:petal-engine(?:-webview2)?|petal-ffi)\b", text):
+        return "Native UI must not depend on an engine or its FFI bindings."
     for crate, pattern in FORBIDDEN_CARGO_PATTERNS:
+        if crate in {"webview2-com", "webview2-com-sys"} and rel_path == "crates/petal-engine-webview2/cargo.toml":
+            continue
         if pattern.search(text):
             return (
                 f"Blocked forbidden crate '{crate}' in '{rel_path}' "
@@ -255,7 +260,9 @@ def evaluate_pre_tool(payload: dict[str, Any], repo_root: Path = REPO_ROOT) -> d
         cmd = _extract_arg(args, "CommandLine", "commandLine", "command")
         if re.search(r"(?i)\bcargo\s+add\b", cmd):
             for crate, _ in FORBIDDEN_CARGO_PATTERNS:
-                if re.search(rf"(?i)\b{re.escape(crate)}\b", cmd):
+                if crate in {"webview2-com", "webview2-com-sys"} and re.search(r"(?:-p|--package)\s+petal-engine-webview2(?:\s|$)", cmd):
+                    continue
+                if re.search(rf"(?i)(?<![\w-]){re.escape(crate)}(?![\w-])", cmd):
                     return {
                         "decision": "deny",
                         "reason": (

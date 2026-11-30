@@ -14,6 +14,49 @@ use petal_storage::{
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[path = "../../petal-core/tests/support/soak.rs"]
+mod soak;
+
+#[test]
+fn accelerated_endurance_with_real_wal() {
+    let temp = TempDbGuard::new("soak");
+    let mut wal_path = temp.db_path.as_os_str().to_os_string();
+    wal_path.push("-wal");
+    let store = StorageHandle::open_file(&temp.db_path).expect("open soak database");
+    let mut wal_samples = Vec::new();
+    let event_samples = soak::run(
+        |cycle, url| {
+            store
+                .enqueue_write(StorageWriteOp::RecordVisit(HistoryRecord {
+                    url: url.to_owned(),
+                    title: "Soak visit".to_owned(),
+                    visited_at_secs: i64::try_from(cycle).expect("cycle timestamp"),
+                }))
+                .expect("queue visit");
+            if cycle % 4 == 0 {
+                store.flush(true).expect("commit and index visits");
+            }
+        },
+        |cycle| {
+            let bytes = std::fs::metadata(&wal_path).expect("live WAL file").len();
+            println!("cycle {cycle}: WAL={bytes} bytes");
+            wal_samples.push(bytes);
+            assert_eq!(store.pending_fts_count().expect("FTS backlog"), 0);
+            let history = store.recent_history(1).expect("latest visit");
+            assert_eq!(
+                history[0].visited_at_secs,
+                i64::try_from(cycle).expect("cycle timestamp")
+            );
+        },
+    );
+    assert!(
+        wal_samples.iter().all(|&bytes| bytes <= 1024 * 1024),
+        "steady WAL samples exceeded 1 MiB: {wal_samples:?}"
+    );
+    soak::assert_bounded_events(event_samples);
+    store.shutdown().expect("close SQLite actor");
+}
+
 struct TempDbGuard {
     dir: PathBuf,
     db_path: PathBuf,

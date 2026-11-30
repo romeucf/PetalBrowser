@@ -119,6 +119,10 @@ pub struct ChromeViewModel {
     pub can_go_forward: bool,
     /// Whether the active tab is currently loading.
     pub is_loading: bool,
+    /// Whether Petal Shields resource filtering is active for the active tab.
+    pub shields_active: bool,
+    /// Whether the active tab's URL is currently saved in bookmarks.
+    pub current_url_bookmarked: bool,
     /// Whether the 26 px bookmarks bar is visible beneath the 72 px chrome strip.
     pub show_bookmarks_bar: bool,
     /// Whether the native zero-renderer Home surface is currently shown.
@@ -142,6 +146,18 @@ impl ChromeViewModel {
 /// User-initiated UI commands emitted by a [`crate::NativeWindowChrome`] surface.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiCommand {
+    /// Evaluate background tabs on the owning UI thread.
+    ReclaimIdle,
+    /// Toggle resource filtering for the active tab.
+    ToggleShields,
+    /// Open an isolated private tab.
+    NewPrivateTab,
+    /// Cancel current navigation.
+    Stop,
+    /// Close the interactive window after releasing engine resources.
+    CloseWindow,
+    /// Synchronize the child surface with the client area.
+    Resize,
     /// Open a new tab on the native Home surface.
     NewTab,
     /// Close the specified tab.
@@ -150,6 +166,8 @@ pub enum UiCommand {
     ReopenClosedTab,
     /// Activate/focus the specified tab.
     SelectTab(TabId),
+    /// Cycle to the next tab in strip order.
+    NextTab,
     /// Toggle pinned state for the specified tab.
     TogglePin(TabId),
     /// Toggle audio mute state for the specified tab.
@@ -196,6 +214,8 @@ pub enum UiCommand {
     ToggleKeepActive(TabId),
     /// Toggle visibility of the 26 px bookmarks bar.
     ToggleBookmarksBar,
+    /// Toggle bookmark status for the active tab's URL.
+    ToggleBookmark,
     /// Open the lightweight native task manager view.
     OpenTaskManager,
     /// Open the native zero-renderer Bookmarks surface.

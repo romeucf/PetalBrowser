@@ -708,6 +708,14 @@ impl<'a> JsonCursor<'a> {
                 }
                 "entries" => entries = self.parse_history_entries()?,
                 "form_data" => form_data = self.parse_form_data()?,
+                "favicon_rgba" => {
+                    let icon = self.parse_string()?;
+                    if icon.len() != 2048 || !icon.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                        return Err(StorageError::FormatError(
+                            "invalid discarded tab favicon".to_owned(),
+                        ));
+                    }
+                }
                 other => {
                     return Err(StorageError::FormatError(format!(
                         "unknown discarded snapshot field '{other}'"

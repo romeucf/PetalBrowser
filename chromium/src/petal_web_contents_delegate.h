@@ -9,11 +9,13 @@
 #define PETAL_CONTENT_PETAL_WEB_CONTENTS_DELEGATE_H_
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 
 #include "content/public/browser/web_contents_delegate.h"
 
 namespace content {
+class BrowserContext;
 class WebContents;
 }
 
@@ -23,19 +25,21 @@ class PetalWebContentsDelegate final : public content::WebContentsDelegate {
  public:
   explicit PetalWebContentsDelegate(uint64_t tab_id,
                                     uint64_t bridge_token = 0,
-                                    uint64_t generation = 0);
+                                    uint64_t generation = 0,
+                                    std::function<void()> request_close = {});
   ~PetalWebContentsDelegate() override;
 
   PetalWebContentsDelegate(const PetalWebContentsDelegate&) = delete;
   PetalWebContentsDelegate& operator=(const PetalWebContentsDelegate&) = delete;
+
+  std::unique_ptr<content::WebContents> CreateContents(
+      content::BrowserContext& context);
 
   bool TakeFocus(content::WebContents* source, bool reverse) override;
   content::KeyboardEventProcessingResult PreHandleKeyboardEvent(
       content::WebContents* source,
       const input::NativeWebKeyboardEvent& event) override;
 
-  void NavigationStateChanged(content::WebContents* source,
-                              content::InvalidateTypes changed_flags) override;
   void LoadingStateChanged(content::WebContents* source,
                            bool should_show_loading_ui) override;
   void CloseContents(content::WebContents* source) override;
@@ -47,17 +51,19 @@ class PetalWebContentsDelegate final : public content::WebContentsDelegate {
   uint64_t tab_id() const { return tab_id_; }
   uint64_t bridge_token() const { return bridge_token_; }
   uint64_t generation() const { return generation_; }
+  bool close_requested() const { return closed_; }
 
  private:
-  class FindObserver;
+  class ContentsObserver;
 
-  void EnsureFindObserver(content::WebContents* source);
+  void EnsureObserver(content::WebContents* source);
 
   uint64_t tab_id_;
   uint64_t bridge_token_;
   uint64_t generation_;
+  std::function<void()> request_close_;
   bool closed_ = false;
-  std::unique_ptr<FindObserver> find_observer_;
+  std::unique_ptr<ContentsObserver> observer_;
 };
 
 }  // namespace petal

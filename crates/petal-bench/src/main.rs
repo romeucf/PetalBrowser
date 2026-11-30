@@ -227,6 +227,8 @@ fn probe_json(pid: u32) -> Result<String, String> {
                 "pss_bytes": process.pss_bytes,
                 "uss_bytes": process.uss_bytes,
                 "private_working_set_bytes": process.private_working_set_bytes,
+                "private_commit_bytes": process.private_commit_bytes,
+                "gpu_shared_bytes": process.gpu_uma.gpu_shared_uma_bytes,
                 "working_set_bytes": process.working_set_bytes
             })
         })

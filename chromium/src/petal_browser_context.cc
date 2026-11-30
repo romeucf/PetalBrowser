@@ -11,6 +11,7 @@ PetalBrowserContext::PetalBrowserContext(bool off_the_record,
     : off_the_record_(off_the_record), storage_path_(std::move(storage_path)) {}
 
 PetalBrowserContext::~PetalBrowserContext() {
+  NotifyWillBeDestroyed();
   ShutdownStoragePartitions();
 }
 

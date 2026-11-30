@@ -457,7 +457,20 @@ fn assign_ranks(suggestions: &mut [OmniboxSuggestion]) {
 
 fn is_bare_domain(input: &str) -> bool {
     let host_and_port = input.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = host_and_port.split(':').next().unwrap_or_default();
+    if host_and_port.parse::<std::net::SocketAddr>().is_ok()
+        || host_and_port.parse::<std::net::Ipv4Addr>().is_ok()
+        || host_and_port
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .is_some_and(|s| s.parse::<std::net::Ipv6Addr>().is_ok())
+    {
+        return true;
+    }
+    let host = match host_and_port.rsplit_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok() => host,
+        Some(_) => return false,
+        None => host_and_port,
+    };
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
@@ -651,6 +664,32 @@ mod tests {
             rust_all.suggestions[2].kind,
             OmniboxSuggestionKind::LocalHistory
         );
+    }
+
+    #[test]
+    fn desktop_address_inputs_resolve_without_network() {
+        let engine = OmniboxEngine::new(InMemoryOmniboxFtsIndex::new());
+        for (input, expected) in [
+            (
+                "  HTTP://localhost:8080/path ",
+                "HTTP://localhost:8080/path",
+            ),
+            ("example.org/docs", "https://example.org/docs"),
+            ("127.0.0.1:8000", "https://127.0.0.1:8000"),
+            ("[::1]/path", "https://[::1]/path"),
+            (
+                "rust & windows",
+                "https://duckduckgo.com/?q=rust%20%26%20windows",
+            ),
+        ] {
+            assert_eq!(
+                engine
+                    .query(input, 0)
+                    .expect("offline resolution")
+                    .primary_target,
+                NavigationTarget::Url(expected.into())
+            );
+        }
     }
 
     #[test]

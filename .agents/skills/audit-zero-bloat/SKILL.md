@@ -12,6 +12,7 @@ Enforces Petal's Section 5C bloat exclusion list and zero-GPU chrome invariants 
 
 ## Violations Detected
 - Forbidden GPU/WebView/browser-wrapper Cargo crates (`wgpu`, `vulkano`, `ash`, `glow`, `glutin`, `eframe`, `egui_wgpu`, `iced_wgpu`, `tauri`, `wry`, `webview2`, `cef`, `cef-sys`, `qtwebengine`, `webkit2gtk`).
+- WebView2 COM bindings are permitted only in `crates/petal-engine-webview2`; only the executable may depend on that adapter.
 - Forbidden Section 5C crates (LLMs/AI sidebars, crypto/Web3, telemetry/analytics SDKs).
 - GPU Slint features (`renderer-femtovg`, `renderer-skia`, `renderer-wgpu`) in `petal-chrome`.
 - Forbidden `#include "chrome/..."`, `//chrome/...` GN dependencies, CEF, or `QtWebEngine` includes.

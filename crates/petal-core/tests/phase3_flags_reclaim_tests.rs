@@ -1083,9 +1083,9 @@ fn chromium_cpp_hooks_verify_zero_mb_tiles_partition_alloc_and_zero_forks() {
         )
     );
     let chrome_dep_prefix = concat!("\"", "//chrome");
-    let expected_assert_no_deps = concat!("assert_no_deps = [ ", "\"", "//chrome/*\" ]");
+    let expected_assert_no_deps = format!("assert_no_deps = [ {chrome_dep_prefix}/*\" ]");
     assert!(
-        build_gn.contains(expected_assert_no_deps),
+        build_gn.contains(&expected_assert_no_deps),
         "chromium/src/BUILD.gn must enforce assert_no_deps on //chrome/*"
     );
     for line in build_gn.lines() {

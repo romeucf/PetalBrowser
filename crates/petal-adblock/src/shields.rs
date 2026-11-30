@@ -9,7 +9,7 @@ use std::collections::HashSet;
 
 /// Extracts the raw host (plus optional port) slice from a URL or bare domain
 /// without allocating.
-fn extract_host_slice(input: &str) -> &str {
+pub(crate) fn extract_host_slice(input: &str) -> &str {
     let trimmed = input.trim();
     let without_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
     let authority = without_scheme

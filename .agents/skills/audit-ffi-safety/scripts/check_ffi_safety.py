@@ -29,6 +29,9 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "petal-adblock": {"petal-core"},
     "petal-chrome": {"petal-core"},
     "petal-engine": {"petal-core", "petal-ffi"},
+    "petal-engine-webview2": {"petal-core"},
+    "petal-ui": {"petal-core", "petal-metrics"},
+    "petal-browser": {"petal-core", "petal-chrome", "petal-engine", "petal-engine-webview2", "petal-ui", "petal-storage", "petal-adblock"},
     "petal-app": {
         "petal-core",
         "petal-engine",

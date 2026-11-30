@@ -66,7 +66,9 @@ ALLOWED_BUILD_GN_DEPS = frozenset(
         "//services/network/public/cpp",
         "//third_party/blink/public/common",
         "//ui/accessibility:ax_base",
+        "//ui/base",
         "//ui/events:events_base",
+        "//url",
     }
 )
 
@@ -339,12 +341,19 @@ def package_prebuilt_bundle(
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(header, dest)
 
-    lib_src = gn_out_dir / layout.static_or_import_lib
+    # The Windows GN toolchain emits <output>.dll.lib. Keep the SDK's
+    # established import library name when staging it for consumers.
+    import_lib = (
+        f"{layout.shared_binary}.lib"
+        if target == "windows-x64"
+        else layout.static_or_import_lib
+    )
+    lib_src = gn_out_dir / import_lib
     bin_src = gn_out_dir / layout.shared_binary
     if not lib_src.is_file() or not bin_src.is_file():
         raise FileNotFoundError(
             f"Expected build outputs missing in {gn_out_dir}: "
-            f"{layout.static_or_import_lib}, {layout.shared_binary}"
+            f"{import_lib}, {layout.shared_binary}"
         )
     shutil.copy2(lib_src, staging / "lib" / layout.static_or_import_lib)
     shutil.copy2(bin_src, staging / "bin" / layout.shared_binary)
@@ -468,7 +477,7 @@ def main(argv: list[str] | None = None) -> int:
     (gn_out_dir / "args.gn").write_text(generate_gn_args(args.target), encoding="utf-8")
 
     _run_step(["gn", "gen", "out/Release"], cwd=chromium_src)
-    _run_step(["autoninja", "-C", "out/Release", "petal_content_lib"], cwd=chromium_src)
+    _run_step(["autoninja", "-C", "out/Release", "petal:petal_content_lib"], cwd=chromium_src)
     if shutil.which("sccache"):
         subprocess.run(["sccache", "--show-stats"], check=False)
 

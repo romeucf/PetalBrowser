@@ -40,7 +40,9 @@ impl Snapshot {
         let right = f64::from(self.width);
         let bottom = f64::from(self.height);
         let bookmarks = self.ring.contains(FocusTarget::Bookmarks);
-        let chrome_bottom = if bookmarks { 98.0 } else { 72.0 };
+        let geom = crate::theme::ChromeGeometry::compute(self.width, bookmarks);
+        let chrome_bottom = f64::from(geom.total_height_px);
+        let omni = geom.omnibox_rect;
         let mut nodes = Vec::with_capacity(5);
         let mut children = Vec::with_capacity(4);
         for (target, role, label, bounds) in [
@@ -54,7 +56,12 @@ impl Snapshot {
                 FocusTarget::Address,
                 Role::TextInput,
                 "Address bar",
-                Rect::new(94.0, 42.0, (right - 16.0).max(100.0), 66.0),
+                Rect::new(
+                    f64::from(omni.x1),
+                    f64::from(omni.y1),
+                    f64::from(omni.x2),
+                    f64::from(omni.y2),
+                ),
             ),
             (
                 FocusTarget::Bookmarks,

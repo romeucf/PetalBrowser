@@ -644,7 +644,7 @@ fn windows_11_win32_smoke_validation() {
         Some(TabStripHit::CloseButton(TabId::new(2)))
     );
     assert_eq!(
-        win.handle_click_at(1910, 16),
+        win.handle_click_at(layout.new_tab_button_x_px + 10, 16),
         Some(TabStripHit::NewTabButton)
     );
 

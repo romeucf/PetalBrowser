@@ -37,6 +37,10 @@ class PetalHostBridge;
 }  // namespace petal::ffi
 
 #if defined(PETAL_CHROMIUM_CONTENT)
+namespace petal {
+class PetalBrowserContext;
+}
+
 #include "petal/crates/petal-ffi/src/bridge.rs.h"
 #else
 #include "petal-ffi/src/bridge.rs.h"
@@ -154,6 +158,10 @@ class PetalHostBridge final {
     uint32_t scroll_y_px = 0;
   };
 
+#if defined(PETAL_CHROMIUM_CONTENT)
+  struct LiveTab;
+#endif
+
   struct TabRecord {
     uint64_t id = 0;
     uint64_t generation = 0;
@@ -170,6 +178,9 @@ class PetalHostBridge final {
     std::string document_text;
     std::string active_find_query;
     uint32_t active_find_ordinal = 0;
+#if defined(PETAL_CHROMIUM_CONTENT)
+    std::unique_ptr<LiveTab> live;
+#endif
   };
 
   struct RendererSlot {
@@ -200,6 +211,9 @@ class PetalHostBridge final {
                                   bool force_fresh_pid);
   void DetachTabFromRenderer(TabRecord& tab);
   void EnsureRendererMatchesState(TabRecord& tab, bool force_fresh_pid);
+#if defined(PETAL_CHROMIUM_CONTENT)
+  FfiStatusResult NavigateChromiumTab(TabRecord& tab, const std::string& url);
+#endif
 
   uint64_t bridge_token_;
   std::thread::id ui_thread_id_;
@@ -215,6 +229,11 @@ class PetalHostBridge final {
   uint64_t next_generation_ = 1;
   uint32_t next_pid_ = 20000;
 
+#if defined(PETAL_CHROMIUM_CONTENT)
+  // The contexts outlive every WebContents in tabs_.
+  std::unique_ptr<PetalBrowserContext> normal_context_;
+  std::unique_ptr<PetalBrowserContext> incognito_context_;
+#endif
   std::map<uint64_t, TabRecord> tabs_;
   std::map<uint32_t, RendererSlot> renderers_;
   std::unordered_map<std::string, double> host_zoom_map_;

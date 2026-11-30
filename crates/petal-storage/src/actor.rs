@@ -81,6 +81,7 @@ pub struct FlushStats {
 
 enum StorageReadOp {
     AuditPragmas,
+    TrimIdle,
     ListBookmarks,
     RecentHistory { limit: usize },
     SearchOmnibox { query: String, limit: usize },
@@ -387,6 +388,11 @@ impl StorageHandle {
         self.tx
             .as_ref()
             .ok_or_else(|| StorageError::Io("storage actor already shut down".to_owned()))
+    }
+
+    /// Flush pending writes and release idle cache pages on the `SQLite` owner thread.
+    pub fn trim_idle(&self) -> Result<(), StorageError> {
+        self.read(StorageReadOp::TrimIdle).map(|_| ())
     }
 
     fn read(&self, op: StorageReadOp) -> Result<StorageReadResult, StorageError> {
@@ -738,6 +744,12 @@ fn apply_write_op(tx: &rusqlite::Transaction<'_>, op: StorageWriteOp) -> Result<
 
 fn handle_read(conn: &Connection, op: StorageReadOp) -> Result<StorageReadResult, StorageError> {
     match op {
+        StorageReadOp::TrimIdle => {
+            conn.flush_prepared_statement_cache();
+            conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA shrink_memory;")
+                .map_err(|e| StorageError::Io(e.to_string()))?;
+            Ok(StorageReadResult::Count(0))
+        }
         StorageReadOp::AuditPragmas => Ok(StorageReadResult::Pragmas(query_pragma_audit(conn)?)),
         StorageReadOp::ListBookmarks => {
             let list = query_all_bookmarks(conn)?;

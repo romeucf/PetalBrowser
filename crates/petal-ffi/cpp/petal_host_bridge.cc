@@ -17,12 +17,20 @@
 #include <utility>
 
 #if defined(PETAL_CHROMIUM_CONTENT)
+#include "base/files/file_path.h"
 #include "base/functional/bind.h"
 #include "base/memory/memory_pressure_level.h"
 #include "base/memory/memory_pressure_listener.h"
 #include "content/public/browser/browser_thread.h"
+#include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/reload_type.h"
+#include "content/public/browser/web_contents.h"
+#include "petal/petal_browser_context.h"
 #include "petal/petal_ffi_bridge.h"
 #include "petal/petal_memory_reclaim.h"
+#include "petal/petal_web_contents_delegate.h"
+#include "ui/base/page_transition_types.h"
+#include "url/gurl.h"
 #endif
 
 namespace petal::ffi {
@@ -91,6 +99,18 @@ FfiStatusResult MakeErrStatus(FfiStatusCode code, const std::string& msg) {
 }
 
 }  // namespace
+
+#if defined(PETAL_CHROMIUM_CONTENT)
+struct PetalHostBridge::LiveTab {
+  LiveTab(uint64_t tab_id, uint64_t token, uint64_t generation,
+          content::BrowserContext& context, std::function<void()> request_close)
+      : delegate(tab_id, token, generation, std::move(request_close)),
+        contents(delegate.CreateContents(context)) {}
+
+  PetalWebContentsDelegate delegate;
+  std::unique_ptr<content::WebContents> contents;
+};
+#endif
 
 std::unique_ptr<PetalHostBridge> create_petal_host_bridge(
     const FfiRuntimeOptions& options) {
@@ -528,9 +548,18 @@ FfiTabResult PetalHostBridge::create_tab(const FfiCreateTabParams& params) {
   tab.history.push_back(std::move(initial));
   tab.history_index = 0;
 
-  EnsureRendererMatchesState(tab, false);
   const FfiNavigationKind nav_kind = params.nav_kind;
   const FfiProfileMode profile = params.profile;
+#if defined(PETAL_CHROMIUM_CONTENT)
+  if (!IsNativeSurface(nav_kind)) {
+    auto status = NavigateChromiumTab(tab, url);
+    if (status.status != FfiStatusCode::Ok) {
+      return FfiTabResult{status.status, 0, 0, std::move(status.error_message)};
+    }
+  }
+#else
+  EnsureRendererMatchesState(tab, false);
+#endif
   tabs_.emplace(tab_id, std::move(tab));
 
   // Emit value-copied events AFTER map insertion completes.
@@ -538,6 +567,11 @@ FfiTabResult PetalHostBridge::create_tab(const FfiCreateTabParams& params) {
   created.profile = profile;
   EmitEvent(std::move(created));
 
+#if defined(PETAL_CHROMIUM_CONTENT)
+  if (!IsNativeSurface(nav_kind)) {
+    return FfiTabResult{FfiStatusCode::Ok, tab_id, generation, rust::String()};
+  }
+#endif
   FfiEngineEvent committed =
       MakeBaseEvent(FfiEventKind::NavigationCommitted, tab_id, generation);
   committed.nav_kind = nav_kind;
@@ -603,6 +637,14 @@ FfiStatusResult PetalHostBridge::navigate(uint64_t tab_id,
 
   TabRecord& tab = it->second;
   const uint64_t generation = tab.generation;
+#if defined(PETAL_CHROMIUM_CONTENT)
+  if (!IsNativeSurface(nav_kind)) {
+    return NavigateChromiumTab(tab, url_str);
+  }
+  tab.live.reset();
+  tab.history.clear();
+  tab.history_index = 0;
+#endif
   const FfiTabLifecycleState prev_lifecycle = tab.lifecycle;
   bool lifecycle_changed = false;
   if (tab.lifecycle == FfiTabLifecycleState::Discarded) {
@@ -647,6 +689,60 @@ FfiStatusResult PetalHostBridge::navigate(uint64_t tab_id,
   return MakeOkStatus();
 }
 
+#if defined(PETAL_CHROMIUM_CONTENT)
+FfiStatusResult PetalHostBridge::NavigateChromiumTab(TabRecord& tab,
+                                                    const std::string& url) {
+  const GURL target(url);
+  if (!target.is_valid() || !target.SchemeIsHTTPOrHTTPS()) {
+    return MakeErrStatus(FfiStatusCode::InvalidTarget,
+                         "the address must be a valid HTTP or HTTPS URL");
+  }
+  if (!tab.live) {
+    const bool incognito = tab.profile == FfiProfileMode::Incognito;
+    auto& context = incognito ? incognito_context_ : normal_context_;
+    if (!context) {
+      base::FilePath profile_path;
+      if (!incognito) {
+        const auto cache_dir = base::FilePath::FromUTF8Unsafe(http_cache_dir_);
+        if (!cache_dir.IsAbsolute()) {
+          return MakeErrStatus(FfiStatusCode::InvalidArgument,
+                               "live Chromium needs an absolute cache path");
+        }
+        // Keep profile data out of the cache directory so cache eviction
+        // cannot delete cookies or site storage.
+        profile_path = cache_dir.AddExtension(FILE_PATH_LITERAL("profile"));
+        if (profile_path.empty()) {
+          return MakeErrStatus(FfiStatusCode::InvalidArgument,
+                               "cache path must name a dedicated directory");
+        }
+      }
+      context = std::make_unique<PetalBrowserContext>(incognito, profile_path);
+    }
+    const auto request_close = [this, tab_id = tab.id,
+                                generation = tab.generation] {
+      // A page can close itself from inside a delegate callback. Defer the
+      // destruction until Chromium has returned from that callback.
+      PostTaskToUiThread([this, tab_id, generation] {
+        auto it = tabs_.find(tab_id);
+        if (it != tabs_.end() && it->second.generation == generation &&
+            it->second.live && it->second.live->delegate.close_requested()) {
+          (void)destroy_tab(tab_id);
+        }
+      });
+    };
+    tab.live = std::make_unique<LiveTab>(tab.id, bridge_token_, tab.generation,
+                                         *context, request_close);
+  }
+  content::NavigationController::LoadURLParams params(target);
+  params.transition_type = ui::PAGE_TRANSITION_TYPED;
+  if (!tab.live->contents->GetController().LoadURLWithParamsForResult(params)) {
+    return MakeErrStatus(FfiStatusCode::BackendUnavailable,
+                         "Chromium did not start the navigation");
+  }
+  return MakeOkStatus();
+}
+#endif
+
 FfiBoolResult PetalHostBridge::go_back(uint64_t tab_id) {
   if (!CheckUiThread()) {
     ui_thread_violations_.fetch_add(1, std::memory_order_relaxed);
@@ -665,6 +761,16 @@ FfiBoolResult PetalHostBridge::go_back(uint64_t tab_id) {
   }
 
   TabRecord& tab = it->second;
+#if defined(PETAL_CHROMIUM_CONTENT)
+  if (tab.live) {
+    auto& controller = tab.live->contents->GetController();
+    const bool moved = controller.CanGoBack();
+    if (moved) {
+      controller.GoBack();
+    }
+    return FfiBoolResult{FfiStatusCode::Ok, moved, rust::String()};
+  }
+#endif
   if (tab.history_index == 0) {
     return FfiBoolResult{FfiStatusCode::Ok, false, rust::String()};
   }
@@ -707,6 +813,16 @@ FfiBoolResult PetalHostBridge::go_forward(uint64_t tab_id) {
   }
 
   TabRecord& tab = it->second;
+#if defined(PETAL_CHROMIUM_CONTENT)
+  if (tab.live) {
+    auto& controller = tab.live->contents->GetController();
+    const bool moved = controller.CanGoForward();
+    if (moved) {
+      controller.GoForward();
+    }
+    return FfiBoolResult{FfiStatusCode::Ok, moved, rust::String()};
+  }
+#endif
   if (tab.history_index + 1 >= tab.history.size()) {
     return FfiBoolResult{FfiStatusCode::Ok, false, rust::String()};
   }
@@ -881,6 +997,19 @@ FfiStatusResult PetalHostBridge::reload(uint64_t tab_id, FfiReloadMode mode) {
   }
 
   TabRecord& tab = it->second;
+#if defined(PETAL_CHROMIUM_CONTENT)
+  if (tab.live) {
+    if (mode == FfiReloadMode::CleanProcess) {
+      return MakeErrStatus(FfiStatusCode::BackendUnavailable,
+                           "clean-process reload is not wired for Chromium");
+    }
+    const auto reload_type = mode == FfiReloadMode::BypassingCache
+                                 ? content::ReloadType::BYPASSING_CACHE
+                                 : content::ReloadType::NORMAL;
+    tab.live->contents->GetController().Reload(reload_type, true);
+    return MakeOkStatus();
+  }
+#endif
   const uint64_t generation = tab.generation;
   const FfiTabLifecycleState prev = tab.lifecycle;
   bool revived = false;
@@ -1378,6 +1507,16 @@ FfiTabSnapshot PetalHostBridge::tab_snapshot(uint64_t tab_id) const {
   snap.can_go_forward = tab.history_index + 1 < tab.history.size();
   snap.uss_bytes = uss;
   snap.pss_bytes = pss;
+#if defined(PETAL_CHROMIUM_CONTENT)
+  if (tab.live) {
+    auto& contents = *tab.live->contents;
+    auto& controller = contents.GetController();
+    snap.nav_kind = FfiNavigationKind::WebUrl;
+    snap.url = ToRustString(contents.GetVisibleURL().spec());
+    snap.can_go_back = controller.CanGoBack();
+    snap.can_go_forward = controller.CanGoForward();
+  }
+#endif
   return snap;
 }
 
@@ -1478,6 +1617,8 @@ FfiStatusResult PetalHostBridge::shutdown() {
   extension_workers_.clear();
   CloseUiTaskChannel();
 #if defined(PETAL_CHROMIUM_CONTENT)
+  incognito_context_.reset();
+  normal_context_.reset();
   if (bridge_token_ != 0) {
     ::petal::UnbindAllWebContentsForBridge(bridge_token_);
   }

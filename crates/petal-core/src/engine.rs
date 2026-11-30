@@ -523,3 +523,11 @@ pub trait EngineAdapter {
     /// Shuts down the engine cleanly, destroying all tabs and leaving 0 background processes.
     fn shutdown(&mut self) -> Result<(), EngineError>;
 }
+/// Keep diagnostic slices chronological and amortize the cost of moving older records.
+pub(crate) fn record_diagnostic_event<T>(log: &mut Vec<T>, event: T) {
+    const MAX_RECORDS: usize = 512;
+    if log.len() == MAX_RECORDS {
+        log.drain(..MAX_RECORDS / 2);
+    }
+    log.push(event);
+}

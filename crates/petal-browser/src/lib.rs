@@ -14,6 +14,7 @@ use petal_core::{
     MockEngine, NavigationTarget, PSS_TARGETS, StorageBackend, TabId, ThreadAffineArena,
     ThreadAffinityGuard,
 };
+#[cfg(feature = "content-engine")]
 use petal_engine::ContentEngineAdapter;
 use petal_storage::StubStorageBackend;
 
@@ -93,8 +94,11 @@ impl<E: EngineAdapter> BrowserRuntime<E> {
     }
 }
 
-/// Runs the default zero-renderer bootstrap session using [`ContentEngineAdapter`].
+/// Runs the default zero-renderer bootstrap session for headless verification.
 pub fn run_default_bootstrap() -> Result<String, Box<dyn std::error::Error>> {
+    #[cfg(not(feature = "content-engine"))]
+    let engine = MockEngine::new();
+    #[cfg(feature = "content-engine")]
     let engine = ContentEngineAdapter::new_bootstrap("petal-http-cache")?;
     let mut runtime = BrowserRuntime::new(engine);
     let home_tab = runtime.start_idle_session()?;
@@ -137,7 +141,14 @@ mod tests {
         assert_eq!(parse_args(["-V"]), Ok(CliAction::PrintVersion));
         let banner = format_version_banner();
         assert!(banner.starts_with("petal-browser "));
-        assert!(banner.contains("stripped-chromium-content"));
+        assert!(banner.contains(if cfg!(windows) {
+            "engine=webview2"
+        } else {
+            "engine=headless"
+        }));
+        for flag in ["--mock", "--headless", "--bootstrap"] {
+            assert_eq!(parse_args([flag]), Ok(CliAction::RunBootstrap));
+        }
         assert!(banner.contains(JEMALLOC_LINUX_CONF));
     }
 
@@ -147,7 +158,10 @@ mod tests {
             JEMALLOC_LINUX_CONF,
             "dirty_decay_ms:1000,muzzy_decay_ms:1000,narenas:2"
         );
+        #[cfg(not(any(feature = "alloc-jemalloc", feature = "alloc-mimalloc")))]
         assert_eq!(AllocatorKind::active(), AllocatorKind::BootstrapSystem);
+        #[cfg(all(feature = "alloc-mimalloc", not(feature = "alloc-jemalloc")))]
+        assert_eq!(AllocatorKind::active(), AllocatorKind::Mimalloc);
     }
 
     #[test]

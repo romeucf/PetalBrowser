@@ -257,7 +257,7 @@ impl<C: Clock, S: NormalDiscardStore> TabLifecycleManager<C, S> {
             .count()
     }
 
-    /// Returns all committed [`LifecycleEvent`] records in chronological order.
+    /// Returns recently committed [`LifecycleEvent`] records in chronological order.
     pub fn recorded_events(&self) -> &[LifecycleEvent] {
         self.affinity.assert_same_thread();
         &self.events
@@ -1028,14 +1028,17 @@ impl<C: Clock, S: NormalDiscardStore> TabLifecycleManager<C, S> {
     }
 
     fn record_event(&mut self, plan: TransitionPlan, at: LifecycleInstant) {
-        self.events.push(LifecycleEvent {
-            tab_id: plan.tab_id,
-            profile: plan.profile,
-            from: plan.from,
-            to: plan.to,
-            reason: plan.reason,
-            tier: plan.tier,
-            at,
-        });
+        crate::engine::record_diagnostic_event(
+            &mut self.events,
+            LifecycleEvent {
+                tab_id: plan.tab_id,
+                profile: plan.profile,
+                from: plan.from,
+                to: plan.to,
+                reason: plan.reason,
+                tier: plan.tier,
+                at,
+            },
+        );
     }
 }

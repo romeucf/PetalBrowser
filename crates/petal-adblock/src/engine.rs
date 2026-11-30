@@ -261,7 +261,38 @@ impl AdblockEngine {
             return AdblockDecision::allow();
         };
 
-        let result = self.engine.check_network_request(&request);
+        self.evaluate(&request)
+    }
+
+    /// Match a subresource whose source and destination have already been canonicalized
+    /// by the browser. The caller scopes the hook to shield-enabled first-party documents.
+    pub fn check_canonical_subresource(
+        &self,
+        url: &str,
+        document: &str,
+        kind: &str,
+        method: &str,
+    ) -> AdblockDecision {
+        fn site(host: &str) -> &str {
+            use addr::{parser::DomainName, psl::List};
+            List.parse_domain_name(host)
+                .map_or(host, |name| name.root().unwrap_or_else(|| name.suffix()))
+        }
+        let host = crate::shields::extract_host_slice(url);
+        let source = crate::shields::extract_host_slice(document);
+        self.total_checks.fetch_add(1, Ordering::Relaxed);
+        self.evaluate(&Request::preparsed(
+            url,
+            host,
+            source,
+            kind,
+            site(host) != site(source),
+            method,
+        ))
+    }
+
+    fn evaluate(&self, request: &Request) -> AdblockDecision {
+        let result = self.engine.check_network_request(request);
         let action = if result.should_block() {
             self.blocked_count.fetch_add(1, Ordering::Relaxed);
             FilterAction::Block

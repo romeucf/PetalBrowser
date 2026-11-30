@@ -30,6 +30,7 @@ FORBIDDEN_CRATES = frozenset(
         "tauri",
         "wry",
         "webview2",
+        "egui", "iced", "tao", "electron", "vulkan",
         "cef",
         "cef-sys",
         "qtwebengine",
@@ -135,6 +136,10 @@ def _check_cargo_manifests(repo_root: Path) -> list[str]:
                 if isinstance(raw_features, list):
                     features = [str(f) for f in raw_features]
 
+            if pkg_name.lower() in {"webview2-com", "webview2-com-sys"} and rel != "crates/petal-engine-webview2/Cargo.toml":
+                violations.append(f"WebView2 COM dependency outside Windows engine in {rel}")
+            if pkg_name == "petal-engine-webview2" and rel != "crates/petal-browser/Cargo.toml":
+                violations.append(f"Windows engine dependency outside browser composition root in {rel}")
             if dep_name.lower() in FORBIDDEN_CRATES or pkg_name.lower() in FORBIDDEN_CRATES:
                 violations.append(
                     f"Forbidden crate '{pkg_name}' declared in {rel} "

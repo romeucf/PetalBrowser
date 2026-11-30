@@ -61,14 +61,6 @@ jobs:
             target: windows-x64
             rust_target: x86_64-pc-windows-msvc
             executable: petal-browser.exe
-          - runner: ubuntu-24.04
-            target: linux-x64
-            rust_target: x86_64-unknown-linux-gnu
-            executable: petal-browser
-          - runner: macos-15
-            target: macos-arm64
-            rust_target: aarch64-apple-darwin
-            executable: petal-browser
     steps:
       - uses: actions/checkout@v4
         with:
@@ -105,11 +97,14 @@ jobs:
           EXECUTABLE: ${{ matrix.executable }}
           PETAL_RELEASE_SIGNING_SEED: ${{ secrets.PETAL_RELEASE_SIGNING_SEED }}
           PETAL_RELEASE_PUBLIC_KEY: ${{ vars.PETAL_RELEASE_PUBLIC_KEY }}
+          PETAL_CODE_SIGNING_THUMBPRINT: ${{ vars.PETAL_CODE_SIGNING_THUMBPRINT }}
         run: |
+          signtool="$(find "C:/Program Files (x86)/Windows Kits/10/bin" -path "*/x64/signtool.exe" | sort | tail -n 1)"
           package_args=(
             --target "$PACKAGE_TARGET" --version "${GITHUB_REF_NAME#v}"
             --binary "target/$RUST_TARGET/release/$EXECUTABLE"
             --public-key "$PETAL_RELEASE_PUBLIC_KEY"
+            --signtool "$signtool" --certificate-thumbprint "$PETAL_CODE_SIGNING_THUMBPRINT"
             --wix "$RUNNER_TEMP/petal-wix/wix.exe" --output target/release-dist
           )
           python scripts/release/package_release.py "${package_args[@]}"
@@ -119,8 +114,6 @@ jobs:
           if-no-files-found: error
           path: |
             target/release-dist/*.msi
-            target/release-dist/*.deb
-            target/release-dist/*.pkg
             target/release-dist/*.release.json
             target/release-dist/*.sig
             target/release-dist/*.sha256
@@ -152,17 +145,10 @@ jobs:
           PETAL_RELEASE_PUBLIC_KEY: ${{ vars.PETAL_RELEASE_PUBLIC_KEY }}
         run: |
           version="${GITHUB_REF_NAME#v}"
-          assets=()
-          for target in windows-x64 linux-x64 macos-arm64; do
-            python scripts/release/package_release.py --verify release-assets --target "$target" --version "$version" --public-key "$PETAL_RELEASE_PUBLIC_KEY"
-            case "$target" in
-              windows-x64) extension=msi ;;
-              linux-x64) extension=deb ;;
-              macos-arm64) extension=pkg ;;
-            esac
-            base="release-assets/petal-browser-$version-$target"
-            assets+=("$base.$extension" "$base.release.json" "$base.sig" "$base.sha256")
-          done
-          release_options=(--draft --verify-tag --title "Petal Browser Bootstrap $GITHUB_REF_NAME"
+          target=windows-x64
+          python scripts/release/package_release.py --verify release-assets --target "$target" --version "$version" --public-key "$PETAL_RELEASE_PUBLIC_KEY"
+          base="release-assets/petal-browser-$version-$target"
+          assets=("$base.msi" "$base.release.json" "$base.sig" "$base.sha256")
+          release_options=(--draft --verify-tag --title "Petal Browser $GITHUB_REF_NAME"
             --notes-file packaging/RELEASE-NOTICE.txt)
           gh release create "$GITHUB_REF_NAME" "${release_options[@]}" "${assets[@]}"

@@ -8,8 +8,8 @@ This document is the permanent, non-negotiable engineering constitution for the 
 
 ## 1. Engine Architecture
 
-- **Web Engine**: Stripped Chromium `//content` API ONLY — Blink + V8 pointer compression + Skia Graphite.
-- **Forbidden Wrappers**: Zero `//chrome`, zero CEF, zero QtWebEngine, zero Electron/WebView2 shells.
+- **Web Engine**: Windows uses Evergreen WebView2 behind `petal-engine-webview2`. The optional Chromium backend uses the stripped `//content` API — Blink + V8 pointer compression + Skia Graphite.
+- **Forbidden Wrappers**: Zero `//chrome`, zero CEF, zero QtWebEngine, zero Electron. WebView2 COM dependencies belong exclusively to the Windows engine crate. Native chrome in `petal-ui` owns the child HWND and remains CPU-only.
 - **Bootstrap Abstraction**: All engine interactions MUST go through the Rust `EngineAdapter` trait defined in `petal-core`. During early bootstrap, `petal-engine` provides a zero-renderer stub adapter so control-plane, storage, filtering, and UI work proceed without requiring Chromium C++ headers or a local Chromium checkout.
 - **Chromium Patch Discipline**:
   - **>95%** of all Chromium integration MUST reside in public `ContentBrowserClient` and `WebContentsDelegate` subclasses, explicit startup flags, and isolated GN build files.
@@ -122,12 +122,14 @@ The Rust workspace enforces a **strictly unidirectional dependency DAG** so `/sw
 Layer 0: petal-core          (zero UI, zero Chromium headers, zero SQLite/FFI deps)
             ▲
 Layer 1: ├── petal-ffi       (sole #[cxx::bridge(namespace = "petal::ffi")] boundary)
+         ├── petal-engine-webview2 (Windows STA controllers; depends on petal-core)
          ├── petal-engine    (depends on petal-core + petal-ffi; EngineAdapter, //content flags)
          ├── petal-storage   (depends on petal-core only; SQLite WAL, FTS5, 500ms batcher, export/import)
          ├── petal-adblock   (depends on petal-core only; adblock-rust 0.13.x FlatBuffers mmap contract)
          └── petal-chrome    (depends on petal-core only; OS-native CPU strip, native Home/Bookmarks)
             ▲
-Layer 2: petal-app           (binary composition root; #[global_allocator], startup lifecycle)
+Layer 2: petal-browser       (interactive composition root: petal-ui + selected engine)
+         petal-app           (binary composition root; #[global_allocator], startup lifecycle)
 ```
 
 ### Disjoint Ownership Rules
@@ -147,6 +149,6 @@ Layer 2: petal-app           (binary composition root; #[global_allocator], star
   3. `cargo clippy --workspace --all-targets -- -D warnings`
   4. `cargo fmt --all -- --check`
 - **Rust Standards**:
-  - Edition 2024, `#![forbid(unsafe_code)]` in `petal-core`, `petal-storage`, `petal-adblock`, and `petal-engine` (unsafe code isolated strictly to `petal-ffi`, OS-native bindings in `petal-chrome`, and `#[global_allocator]` wiring in `petal-app`).
+  - Edition 2024, `#![forbid(unsafe_code)]` in `petal-core`, `petal-storage`, `petal-adblock`, and `petal-engine` (unsafe code isolated strictly to `petal-ffi`, WebView2 COM in `petal-engine-webview2`, OS-native bindings in `petal-ui` and `petal-chrome`, and `#[global_allocator]` wiring in `petal-app`).
   - No `unwrap()`/`expect()` on fallible runtime I/O or FFI boundaries outside tests; return typed `Result` errors.
   - Keep unit tests deterministic, offline (0 network requests), and fast.

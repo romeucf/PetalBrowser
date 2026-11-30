@@ -4,6 +4,7 @@ members = [
     "crates/petal-core",
     "crates/petal-ffi",
     "crates/petal-engine",
+    "crates/petal-engine-webview2",
     "crates/petal-storage",
     "crates/petal-adblock",
     "crates/petal-chrome",
@@ -34,3 +35,10 @@ module_name_repetitions = "allow"
 must_use_candidate = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

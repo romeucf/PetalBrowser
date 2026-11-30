@@ -60,7 +60,9 @@ shared_library("petal_content") {
     "//services/network/public/cpp",
     "//third_party/blink/public/common",
     "//ui/accessibility:ax_base",
+    "//ui/base",
     "//ui/events:events_base",
+    "//url",
   ]
 
   assert_no_deps = [ "//chrome/*" ]
@@ -71,7 +73,7 @@ shared_library("petal_content") {
 # Pure Rust Layer 0 domain types & ThreadAffinityGuard (zero external deps).
 # Staged into `<chromium>/src/petal/crates/petal-core/` by scripts/ci/build_content.py.
 rust_static_library("petal_core") {
-  crate_name = "petal_core"
+  unsafe_globally_unique_crate_name = "petal_core"
   crate_root = "crates/petal-core/src/lib.rs"
   sources = [
     "crates/petal-core/src/budget.rs",
@@ -89,6 +91,10 @@ rust_static_library("petal_core") {
     "crates/petal-core/src/essentials/session_restore.rs",
     "crates/petal-core/src/essentials/shortcuts.rs",
     "crates/petal-core/src/essentials/tls_https.rs",
+    "crates/petal-core/src/extensions/json.rs",
+    "crates/petal-core/src/extensions/lifecycle.rs",
+    "crates/petal-core/src/extensions/manifest.rs",
+    "crates/petal-core/src/extensions/mod.rs",
     "crates/petal-core/src/features/controls_zoom_reload.rs",
     "crates/petal-core/src/features/downloads_history.rs",
     "crates/petal-core/src/features/incognito_bookmarks.rs",
@@ -139,8 +145,9 @@ rust_static_library("petal_core") {
 # `#[cxx::bridge(namespace = "petal::ffi")]` in `crates/petal-ffi/src/bridge.rs`,
 # generating `$root_gen_dir/petal/crates/petal-ffi/src/bridge.rs.h`.
 rust_static_library("petal_ffi") {
-  crate_name = "petal_ffi"
+  unsafe_globally_unique_crate_name = "petal_ffi"
   crate_root = "crates/petal-ffi/src/lib.rs"
+  allow_unsafe = true
   sources = [
     "crates/petal-ffi/src/adapter.rs",
     "crates/petal-ffi/src/bridge.rs",

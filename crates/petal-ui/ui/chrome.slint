@@ -66,7 +66,7 @@ export component PetalChromeWindow inherits Window {
 
     width: viewport-width;
     height: viewport-height;
-    background: #181a1f;
+    background: #09090b;
 
     // Top CPU-rendered chrome strip: 72 px (or 98 px with bookmarks bar).
     Rectangle {
@@ -74,7 +74,7 @@ export component PetalChromeWindow inherits Window {
         y: 0px;
         width: parent.width;
         height: root.show-bookmarks-bar ? 98px : 72px;
-        background: #1e2128;
+        background: #121215;
 
         // Row 1 (36 px): Virtualized tab strip (pinned zone + normal slots + group pills + '+' button).
         Rectangle {
@@ -82,7 +82,7 @@ export component PetalChromeWindow inherits Window {
             y: 0px;
             width: parent.width;
             height: 36px;
-            background: #16181d;
+            background: #09090b;
 
             for pill in root.visible-group-pills: Rectangle {
                 x: pill.x-px;
@@ -108,13 +108,12 @@ export component PetalChromeWindow inherits Window {
             }
 
             for slot in root.visible-tabs: Rectangle {
-                x: slot.x-px;
-                y: 3px;
-                width: slot.width-px;
-                height: 33px;
-                border-top-left-radius: 6px;
-                border-top-right-radius: 6px;
-                background: slot.is-active ? #2b303a : (slot.is-discarded ? #1a1c22 : #22262e);
+                x: slot.x-px + 3px;
+                y: 4px;
+                width: max(0px, slot.width-px - 4px);
+                height: 28px;
+                border-radius: 8px;
+                background: slot.is-active ? #242429 : (slot.is-discarded ? #0f0f13 : #1a1a1f);
 
                 // Compact pinned indicator dot.
                 if slot.is-pinned: Rectangle {
@@ -221,24 +220,24 @@ export component PetalChromeWindow inherits Window {
             y: 36px;
             width: parent.width;
             height: 36px;
-            background: #232730;
+            background: #121215;
 
             HorizontalLayout {
                 padding-left: 8px;
                 padding-right: 8px;
-                padding-top: 4px;
-                padding-bottom: 4px;
-                spacing: 6px;
+                padding-top: 3px;
+                padding-bottom: 3px;
+                spacing: 4px;
 
                 Rectangle {
                     width: 28px;
                     height: 28px;
                     border-radius: 6px;
-                    background: root.can-go-back ? #2f3542 : #1e2128;
+                    background: transparent;
 
                     Text {
-                        text: "←";
-                        color: root.can-go-back ? #f8fafc : #64748b;
+                        text: "‹";
+                        color: root.can-go-back ? #c8c8d2 : #52525c;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
@@ -255,11 +254,11 @@ export component PetalChromeWindow inherits Window {
                     width: 28px;
                     height: 28px;
                     border-radius: 6px;
-                    background: root.can-go-forward ? #2f3542 : #1e2128;
+                    background: transparent;
 
                     Text {
-                        text: "→";
-                        color: root.can-go-forward ? #f8fafc : #64748b;
+                        text: "›";
+                        color: root.can-go-forward ? #c8c8d2 : #52525c;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
@@ -276,11 +275,11 @@ export component PetalChromeWindow inherits Window {
                     width: 28px;
                     height: 28px;
                     border-radius: 6px;
-                    background: #2f3542;
+                    background: transparent;
 
                     Text {
-                        text: root.is-loading ? "×" : "↻";
-                        color: #f8fafc;
+                        text: root.is-loading ? "✕" : "↻";
+                        color: #c8c8d2;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
@@ -295,19 +294,19 @@ export component PetalChromeWindow inherits Window {
                 // Address bar.
                 Rectangle {
                     horizontal-stretch: 1;
-                    height: 28px;
-                    border-radius: 6px;
-                    background: #14161a;
+                    height: 30px;
+                    border-radius: 9px;
+                    background: #08080a;
                     border-width: 1px;
-                    border-color: #363c48;
+                    border-color: addr-input.has-focus ? #6e7bf2 : #2a2a32;
 
-                    TextInput {
-                        x: 10px;
-                        y: 4px;
-                        width: max(0px, parent.width - 20px);
+                    addr-input := TextInput {
+                        x: 12px;
+                        y: 5px;
+                        width: max(0px, parent.width - 24px);
                         height: 20px;
                         text <=> root.address-bar-text;
-                        color: #f1f5f9;
+                        color: #f0f0f5;
                         font-size: 13px;
                         vertical-alignment: center;
                         accepted => {
@@ -320,11 +319,11 @@ export component PetalChromeWindow inherits Window {
                     width: 28px;
                     height: 28px;
                     border-radius: 6px;
-                    background: root.show-bookmarks-bar ? #3b82f6 : #2f3542;
+                    background: root.show-bookmarks-bar ? #242429 : transparent;
 
                     Text {
-                        text: "★";
-                        color: #f8fafc;
+                        text: "≡";
+                        color: #c8c8d2;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
@@ -344,25 +343,25 @@ export component PetalChromeWindow inherits Window {
             y: 72px;
             width: parent.width;
             height: 26px;
-            background: #1b1e24;
+            background: #121215;
 
             HorizontalLayout {
-                padding-left: 8px;
-                padding-right: 8px;
-                spacing: 8px;
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 6px;
 
                 for tile in root.pinned-tiles: Rectangle {
                     width: 120px;
-                    height: 22px;
-                    border-radius: 4px;
-                    background: #252932;
+                    height: 20px;
+                    border-radius: 6px;
+                    background: #1a1a1f;
 
                     Text {
                         x: 6px;
                         width: parent.width - 12px;
                         text: tile.title;
-                        color: #cbd5e1;
-                        font-size: 11px;
+                        color: #c8c8d2;
+                        font-size: 12px;
                         vertical-alignment: center;
                         overflow: elide;
                     }
@@ -376,14 +375,14 @@ export component PetalChromeWindow inherits Window {
 
                 Rectangle {
                     width: 84px;
-                    height: 22px;
-                    border-radius: 4px;
-                    background: #2b303a;
+                    height: 20px;
+                    border-radius: 6px;
+                    background: #1a1a1f;
 
                     Text {
                         text: "Bookmarks";
-                        color: #93c5fd;
-                        font-size: 11px;
+                        color: #c8c8d2;
+                        font-size: 12px;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
@@ -395,6 +394,15 @@ export component PetalChromeWindow inherits Window {
                     }
                 }
             }
+        }
+
+        // Bottom 1px hairline border separating chrome from web viewport.
+        Rectangle {
+            x: 0px;
+            y: parent.height - 1px;
+            width: parent.width;
+            height: 1px;
+            background: #222228;
         }
     }
 

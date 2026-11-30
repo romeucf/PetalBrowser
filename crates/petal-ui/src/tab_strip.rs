@@ -12,11 +12,14 @@ use crate::model::{
     PINNED_TAB_WIDTH_PX, TabGroupId, TabGroupMeta, TabStripItem,
 };
 
-/// Width in pixels reserved for the new-tab (`+`) button at the trailing edge of the strip.
-const NEW_TAB_BUTTON_WIDTH_PX: u32 = 32;
+/// Width in pixels of the new-tab (`+`) button placed immediately after the last tab.
+pub const NEW_TAB_BUTTON_WIDTH_PX: u32 = 28;
+
+/// Gap in pixels between the last tab and the new-tab (`+`) button.
+const NEW_TAB_BUTTON_GAP_PX: u32 = 4;
 
 /// Height in pixels of the interactive tab row within the 72 px chrome strip.
-const TAB_ROW_HEIGHT_PX: u32 = 36;
+pub const TAB_ROW_HEIGHT_PX: u32 = 36;
 
 /// Visible tab slot emitted by [`VirtualizedTabStrip::compute_layout`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +72,8 @@ pub struct TabStripLayout {
     pub normal_content_width_px: u32,
     /// Scroll offset clamped to `[0, max_scroll]`.
     pub clamped_scroll_offset_px: u32,
+    /// Horizontal origin in pixels of the `+` new-tab button (immediately after the last tab).
+    pub new_tab_button_x_px: u32,
     /// Visible tab slots intersecting the viewport.
     pub visible_tabs: Vec<VisibleTabSlot>,
     /// Visible group pills intersecting the viewport.
@@ -110,12 +115,25 @@ impl VirtualizedTabStrip {
         tabs: &[TabStripItem],
         groups: &[TabGroupMeta],
     ) -> TabStripLayout {
+        Self::compute_layout_with_reserve(viewport_width_px, 0, scroll_offset_px, tabs, groups)
+    }
+
+    /// Computes visible tab slots and group pills while reserving `right_reserve_px` on the
+    /// trailing edge of Row 1 for custom window controls and tab-list buttons.
+    pub fn compute_layout_with_reserve(
+        viewport_width_px: u32,
+        right_reserve_px: u32,
+        scroll_offset_px: u32,
+        tabs: &[TabStripItem],
+        groups: &[TabGroupMeta],
+    ) -> TabStripLayout {
         if viewport_width_px == 0 {
             return TabStripLayout {
                 viewport_width_px: 0,
                 pinned_zone_width_px: 0,
                 normal_content_width_px: 0,
                 clamped_scroll_offset_px: 0,
+                new_tab_button_x_px: 0,
                 visible_tabs: Vec::new(),
                 visible_group_pills: Vec::new(),
             };
@@ -126,8 +144,10 @@ impl VirtualizedTabStrip {
             .unwrap_or(u32::MAX)
             .saturating_mul(PINNED_TAB_WIDTH_PX);
 
-        // Reserve trailing space for the new-tab button when viewport permits.
-        let strip_usable_right_px = viewport_width_px.saturating_sub(NEW_TAB_BUTTON_WIDTH_PX);
+        // Reserve trailing space for right-side controls + the '+' button immediately after tabs.
+        let strip_usable_right_px = viewport_width_px
+            .saturating_sub(right_reserve_px)
+            .saturating_sub(NEW_TAB_BUTTON_WIDTH_PX.saturating_add(NEW_TAB_BUTTON_GAP_PX));
         let normal_viewport_width_px = strip_usable_right_px.saturating_sub(pinned_zone_width_px);
 
         let (normal_tab_width_px, normal_content_width_px) =
@@ -155,11 +175,31 @@ impl VirtualizedTabStrip {
             &mut visible_group_pills,
         );
 
+        let last_tab_edge = visible_tabs
+            .iter()
+            .map(|slot| slot.x_px.saturating_add(slot.width_px))
+            .max()
+            .unwrap_or(0);
+        let last_pill_edge = visible_group_pills
+            .iter()
+            .map(|pill| pill.x_px.saturating_add(pill.width_px))
+            .max()
+            .unwrap_or(0);
+        let last_edge = last_tab_edge.max(last_pill_edge);
+        let new_tab_button_x_px = if last_edge == 0 {
+            NEW_TAB_BUTTON_GAP_PX.min(strip_usable_right_px)
+        } else {
+            last_edge
+                .saturating_add(NEW_TAB_BUTTON_GAP_PX)
+                .min(strip_usable_right_px.saturating_add(NEW_TAB_BUTTON_GAP_PX))
+        };
+
         TabStripLayout {
             viewport_width_px,
             pinned_zone_width_px,
             normal_content_width_px,
             clamped_scroll_offset_px,
+            new_tab_button_x_px,
             visible_tabs,
             visible_group_pills,
         }
@@ -174,10 +214,13 @@ impl VirtualizedTabStrip {
             return None;
         }
 
-        let new_tab_start = layout
-            .viewport_width_px
-            .saturating_sub(NEW_TAB_BUTTON_WIDTH_PX);
-        if layout.viewport_width_px >= NEW_TAB_BUTTON_WIDTH_PX && x_px >= new_tab_start {
+        let new_tab_end = layout
+            .new_tab_button_x_px
+            .saturating_add(NEW_TAB_BUTTON_WIDTH_PX);
+        if layout.viewport_width_px >= NEW_TAB_BUTTON_WIDTH_PX
+            && x_px >= layout.new_tab_button_x_px
+            && x_px < new_tab_end
+        {
             return Some(TabStripHit::NewTabButton);
         }
 
@@ -497,11 +540,15 @@ mod tests {
             Some(TabStripHit::CloseButton(TabId::new(2)))
         );
 
-        // Trailing new-tab button.
+        // New-tab button sits immediately adjacent to the last tab (not stranded at far right).
+        let expected_plus_x = normal_slot.x_px + normal_slot.width_px + NEW_TAB_BUTTON_GAP_PX;
+        assert_eq!(layout.new_tab_button_x_px, expected_plus_x);
         assert_eq!(
-            strip.hit_test(&layout, 790, 16),
+            strip.hit_test(&layout, expected_plus_x + 10, 16),
             Some(TabStripHit::NewTabButton)
         );
+        // Empty space beyond '+' returns None (draggable window region).
+        assert_eq!(strip.hit_test(&layout, 790, 16), None);
         // Below tab row returns None.
         assert_eq!(strip.hit_test(&layout, 50, 50), None);
     }

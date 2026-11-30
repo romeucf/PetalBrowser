@@ -12,18 +12,25 @@ name = "petal-browser"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["alloc-mimalloc"]
+content-engine = ["dep:petal-engine", "petal-engine/content-engine"]
 # Production default global allocator: mimalloc (requires C compiler when native crate is linked).
-alloc-mimalloc = []
+alloc-mimalloc = ["dep:mimalloc","dep:libmimalloc-sys"]
 # Optional tuned Linux jemalloc: dirty_decay_ms:1000,muzzy_decay_ms:1000,narenas:2.
 alloc-jemalloc = []
 
 [dependencies]
+libmimalloc-sys = { version = "0.1", optional = true, default-features = false, features = ["extended"] }
+mimalloc = { version = "0.1", optional = true, default-features = false }
 petal-adblock = { path = "../petal-adblock" }
 petal-chrome = { path = "../petal-chrome" }
 petal-core = { path = "../petal-core" }
-petal-engine = { path = "../petal-engine" }
+petal-engine = { path = "../petal-engine", optional = true }
 petal-storage = { path = "../petal-storage" }
+
+[target.'cfg(windows)'.dependencies]
+petal-ui = { path = "../petal-ui" }
+petal-engine-webview2 = { path = "../petal-engine-webview2" }
 
 [lints]
 workspace = true

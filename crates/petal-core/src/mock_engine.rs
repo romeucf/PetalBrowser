@@ -230,7 +230,7 @@ impl MockEngine {
         self.host_zoom_map.get(&host.to_ascii_lowercase()).copied()
     }
 
-    /// Returns all recorded [`EngineEvent`] items emitted so far.
+    /// Returns recently recorded [`EngineEvent`] items in chronological order.
     pub fn recorded_events(&self) -> &[EngineEvent] {
         self.affinity.assert_same_thread();
         &self.events
@@ -252,7 +252,7 @@ impl MockEngine {
     }
 
     fn emit(&mut self, event: EngineEvent) {
-        self.events.push(event.clone());
+        crate::engine::record_diagnostic_event(&mut self.events, event.clone());
         if let Some(ref mut cb) = self.event_callback {
             cb(event);
         }
