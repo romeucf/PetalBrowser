@@ -6,6 +6,7 @@
 
 mod branding;
 mod desktop;
+mod main_menu;
 pub use desktop::{DesktopChrome, attach_parent_console};
 
 use std::cell::RefCell;
@@ -39,7 +40,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, EVENT_OBJECT_SHOW, GWLP_USERDATA, GetWindowLongPtrW, GetWindowRect,
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, IDC_ARROW, IsZoomed, LoadCursorW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MoveWindow,
+    HTTOPRIGHT, IDC_ARROW, IsZoomed, LoadCursorW, MF_CHECKED, MF_STRING, MoveWindow,
     NCCALCSIZE_PARAMS, OBJID_CLIENT, PostMessageW, RegisterClassExW, SM_CXFRAME, SM_CXPADDEDBORDER,
     SM_CYFRAME, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
@@ -128,8 +129,6 @@ enum ChromeHover {
     ForwardButton,
     ReloadButton,
     BookmarkStarButton,
-    OmniboxShieldButton,
-    ExtensionsButton,
     DownloadsButton,
     MenuButton,
     BookmarksAppsButton,
@@ -1459,12 +1458,6 @@ fn hit_test_chrome(state: &SharedWindowState, x: u32, y: u32) -> Option<ChromeHo
         if geom.bookmark_star_btn.contains(x, y) {
             return Some(ChromeHover::BookmarkStarButton);
         }
-        if geom.omnibox_shield_btn.contains(x, y) {
-            return Some(ChromeHover::OmniboxShieldButton);
-        }
-        if geom.extensions_btn.contains(x, y) {
-            return Some(ChromeHover::ExtensionsButton);
-        }
         if geom.downloads_btn.contains(x, y) {
             return Some(ChromeHover::DownloadsButton);
         }
@@ -1631,15 +1624,13 @@ fn handle_row2_click(
         state.commands.push_back(cmd);
     } else if geom.bookmark_star_btn.contains(x, y) {
         state.commands.push_back(UiCommand::ToggleBookmark);
-    } else if geom.omnibox_shield_btn.contains(x, y) {
-        state.commands.push_back(UiCommand::ToggleShields);
     } else if geom.omnibox_rect.contains(x, y) {
         if state.omnibox_hwnd.is_null() {
             state.commands.push_back(UiCommand::FocusAddressBar);
         } else {
             return ClickAction::FocusEdit(state.omnibox_hwnd);
         }
-    } else if geom.extensions_btn.contains(x, y) || geom.downloads_btn.contains(x, y) {
+    } else if geom.downloads_btn.contains(x, y) {
         state.commands.push_back(UiCommand::OpenTaskManager);
     } else if geom.menu_btn.contains(x, y) {
         return ClickAction::MainMenu(geom.menu_btn.x2, geom.menu_btn.y2);
@@ -1776,62 +1767,6 @@ fn show_tab_list_menu(
     }
 }
 
-const MENU_NEW_TAB: usize = 1;
-const MENU_PRIVATE_TAB: usize = 2;
-const MENU_TOGGLE_BOOKMARKS_BAR: usize = 3;
-const MENU_OPEN_BOOKMARKS: usize = 4;
-const MENU_TOGGLE_SHIELDS: usize = 5;
-const MENU_FIND: usize = 6;
-const MENU_ZOOM_IN: usize = 7;
-const MENU_ZOOM_OUT: usize = 8;
-const MENU_ZOOM_RESET: usize = 9;
-const MENU_TASK_MANAGER: usize = 10;
-const MENU_DEVTOOLS: usize = 11;
-const MENU_EXIT: usize = 12;
-
-unsafe fn populate_main_menu(
-    menu: windows_sys::Win32::UI::WindowsAndMessaging::HMENU,
-    show_bm: bool,
-    shields_on: bool,
-) {
-    let items: &[(usize, &str, u32)] = &[
-        (MENU_NEW_TAB, "New Tab\tCtrl+T", MF_STRING),
-        (MENU_PRIVATE_TAB, "New Private Tab\tCtrl+Shift+N", MF_STRING),
-        (0, "", MF_SEPARATOR),
-        (
-            MENU_TOGGLE_BOOKMARKS_BAR,
-            "Show Bookmarks Bar",
-            MF_STRING | if show_bm { MF_CHECKED } else { 0 },
-        ),
-        (MENU_OPEN_BOOKMARKS, "Bookmarks\tCtrl+Shift+O", MF_STRING),
-        (
-            MENU_TOGGLE_SHIELDS,
-            "Petal Shields\tCtrl+Shift+B",
-            MF_STRING | if shields_on { MF_CHECKED } else { 0 },
-        ),
-        (0, "", MF_SEPARATOR),
-        (MENU_FIND, "Find in Page\tCtrl+F", MF_STRING),
-        (MENU_ZOOM_IN, "Zoom In\tCtrl++", MF_STRING),
-        (MENU_ZOOM_OUT, "Zoom Out\tCtrl+-", MF_STRING),
-        (MENU_ZOOM_RESET, "Reset Zoom\tCtrl+0", MF_STRING),
-        (0, "", MF_SEPARATOR),
-        (MENU_TASK_MANAGER, "Task Manager\tShift+Esc", MF_STRING),
-        (MENU_DEVTOOLS, "Developer Tools\tF12", MF_STRING),
-        (0, "", MF_SEPARATOR),
-        (MENU_EXIT, "Exit", MF_STRING),
-    ];
-    for &(id, label, flags) in items {
-        if flags == MF_SEPARATOR {
-            // SAFETY: Caller passes live `HMENU`.
-            unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null()) };
-        } else {
-            let wide = to_wide_null(label);
-            // SAFETY: `wide` stays valid across `AppendMenuW`.
-            unsafe { AppendMenuW(menu, flags, id, wide.as_ptr()) };
-        }
-    }
-}
-
 fn show_main_menu(
     hwnd: HWND,
     state_cell: &RefCell<SharedWindowState>,
@@ -1851,44 +1786,9 @@ fn show_main_menu(
         y: to_i32(anchor_y).unwrap_or(0),
     };
 
-    // SAFETY: Creating and tracking a transient Win32 popup menu on the UI thread.
-    let chosen = unsafe {
-        ClientToScreen(hwnd, &raw mut pt);
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
-            return;
-        }
-        populate_main_menu(menu, show_bm, shields_on);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN,
-            pt.x,
-            pt.y,
-            0,
-            hwnd,
-            ptr::null(),
-        );
-        DestroyMenu(menu);
-        cmd
-    };
-
-    let cmd = match usize::try_from(chosen).ok() {
-        Some(MENU_NEW_TAB) => Some(UiCommand::NewTab),
-        Some(MENU_PRIVATE_TAB) => Some(UiCommand::NewPrivateTab),
-        Some(MENU_TOGGLE_BOOKMARKS_BAR) => Some(UiCommand::ToggleBookmarksBar),
-        Some(MENU_OPEN_BOOKMARKS) => Some(UiCommand::OpenBookmarks),
-        Some(MENU_TOGGLE_SHIELDS) => Some(UiCommand::ToggleShields),
-        Some(MENU_FIND) => Some(UiCommand::OpenFindInPage),
-        Some(MENU_ZOOM_IN) => Some(UiCommand::ZoomDelta(0.1)),
-        Some(MENU_ZOOM_OUT) => Some(UiCommand::ZoomDelta(-0.1)),
-        Some(MENU_ZOOM_RESET) => Some(UiCommand::ZoomReset),
-        Some(MENU_TASK_MANAGER) => Some(UiCommand::OpenTaskManager),
-        Some(MENU_DEVTOOLS) => Some(UiCommand::ToggleDevTools),
-        Some(MENU_EXIT) => Some(UiCommand::CloseWindow),
-        _ => None,
-    };
-
-    if let Some(ui_cmd) = cmd {
+    // SAFETY: The live parent window owns this client point.
+    unsafe { ClientToScreen(hwnd, &raw mut pt) };
+    if let Some(ui_cmd) = main_menu::track(hwnd, pt, show_bm, shields_on) {
         state_cell.borrow_mut().commands.push_back(ui_cmd);
     }
 }
@@ -2119,6 +2019,11 @@ unsafe extern "system" fn wnd_proc(
         // SAFETY: The parent window owns the published Rc on this UI thread.
         let state = unsafe { &*state_ptr };
         if let Some(result) = handle_accessibility_message(hwnd, state, msg, wparam, lparam) {
+            return result;
+        }
+        // SAFETY: Windows supplies the item structures for these owner-draw messages.
+        if let Some(result) = unsafe { main_menu::handle_message(hwnd, state, msg, wparam, lparam) }
+        {
             return result;
         }
     }
@@ -2490,7 +2395,7 @@ fn paint_toolbar_row(
     omnibox_focused: bool,
 ) {
     paint_toolbar_nav_and_star(canvas, geom, model, hovered);
-    paint_toolbar_omnibox(canvas, geom, model, hovered, omnibox_focused);
+    paint_toolbar_omnibox(canvas, geom, model, omnibox_focused);
     paint_toolbar_utility_cluster(canvas, geom, hovered);
 }
 
@@ -2579,7 +2484,6 @@ fn paint_toolbar_omnibox(
     canvas: &mut PixelCanvas<'_>,
     geom: &ChromeGeometry,
     model: &ChromeViewModel,
-    hovered: Option<ChromeHover>,
     omnibox_focused: bool,
 ) {
     let omni = geom.omnibox_rect;
@@ -2626,25 +2530,6 @@ fn paint_toolbar_omnibox(
             },
         );
     }
-
-    let div_x = i32::try_from(geom.omnibox_shield_btn.x1.saturating_sub(2)).unwrap_or(0);
-    canvas.v_line(div_x, 45, 63, colors::OMNIBOX_BORDER_UNFOCUSED);
-    paint_hover_pill(
-        canvas,
-        geom.omnibox_shield_btn,
-        hovered == Some(ChromeHover::OmniboxShieldButton),
-    );
-    icons::draw_shield(
-        canvas,
-        geom.omnibox_shield_btn.center_x() as f32,
-        geom.omnibox_shield_btn.center_y() as f32,
-        model.shields_active,
-        if model.shields_active {
-            colors::ACCENT_INDIGO
-        } else {
-            colors::TEXT_SECONDARY
-        },
-    );
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -2653,18 +2538,6 @@ fn paint_toolbar_utility_cluster(
     geom: &ChromeGeometry,
     hovered: Option<ChromeHover>,
 ) {
-    paint_hover_pill(
-        canvas,
-        geom.extensions_btn,
-        hovered == Some(ChromeHover::ExtensionsButton),
-    );
-    icons::draw_extensions(
-        canvas,
-        geom.extensions_btn.center_x() as f32,
-        geom.extensions_btn.center_y() as f32,
-        colors::TEXT_SECONDARY,
-    );
-
     paint_hover_pill(
         canvas,
         geom.downloads_btn,
@@ -3400,10 +3273,7 @@ mod tests {
             geom.bookmark_star_btn.center_x(),
             geom.bookmark_star_btn.center_y(),
         );
-        click(
-            geom.omnibox_shield_btn.center_x(),
-            geom.omnibox_shield_btn.center_y(),
-        );
+        click(geom.downloads_btn.center_x(), geom.downloads_btn.center_y());
         click(
             geom.bookmarks_apps_btn.center_x(),
             geom.bookmarks_apps_btn.center_y(),
@@ -3419,7 +3289,7 @@ mod tests {
                 UiCommand::GoForward,
                 UiCommand::Reload(ReloadMode::Normal),
                 UiCommand::ToggleBookmark,
-                UiCommand::ToggleShields,
+                UiCommand::OpenTaskManager,
                 UiCommand::OpenBookmarks,
                 UiCommand::Navigate("https://petal.invalid/docs".to_owned()),
             ]

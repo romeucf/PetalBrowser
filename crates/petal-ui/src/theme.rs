@@ -166,10 +166,6 @@ pub struct ChromeGeometry {
     pub omnibox_left_icon_rect: RectPx,
     /// Inner text `EDIT` control bounds inside the omnibox.
     pub omnibox_edit_rect: RectPx,
-    /// Inner right Petal shield button inside the omnibox.
-    pub omnibox_shield_btn: RectPx,
-    /// Toolbar Extensions puzzle button.
-    pub extensions_btn: RectPx,
     /// Toolbar Downloads / Tasks button.
     pub downloads_btn: RectPx,
     /// Toolbar Hamburger menu (`≡`) button.
@@ -218,16 +214,13 @@ impl ChromeGeometry {
         let menu_x1 = menu_x2.saturating_sub(ICON_BTN_SIZE_PX);
         let dl_x2 = menu_x1.saturating_sub(4);
         let dl_x1 = dl_x2.saturating_sub(ICON_BTN_SIZE_PX);
-        let ext_x2 = dl_x1.saturating_sub(4);
-        let ext_x1 = ext_x2.saturating_sub(ICON_BTN_SIZE_PX);
 
         let menu_btn = RectPx::new(menu_x1, btn_y1, menu_x2, btn_y2);
         let downloads_btn = RectPx::new(dl_x1, btn_y1, dl_x2, btn_y2);
-        let extensions_btn = RectPx::new(ext_x1, btn_y1, ext_x2, btn_y2);
 
         // Row 2 center omnibox (flex-grow between star and right utility cluster).
-        let omnibox_x1 = (bookmark_star_btn.x2 + 6).min(ext_x1.saturating_sub(68));
-        let omnibox_x2 = ext_x1.saturating_sub(8).max(omnibox_x1.saturating_add(64));
+        let omnibox_x1 = (bookmark_star_btn.x2 + 6).min(dl_x1.saturating_sub(68));
+        let omnibox_x2 = dl_x1.saturating_sub(8).max(omnibox_x1.saturating_add(64));
         let omnibox_rect = RectPx::new(omnibox_x1, btn_y1 - 1, omnibox_x2, btn_y2 + 1);
         let omnibox_left_icon_rect = RectPx::new(
             omnibox_x1.saturating_add(2),
@@ -235,11 +228,8 @@ impl ChromeGeometry {
             omnibox_x1.saturating_add(32).min(omnibox_x2),
             btn_y2,
         );
-        let shield_x1 = omnibox_x2.saturating_sub(34).max(omnibox_x1);
-        let omnibox_shield_btn =
-            RectPx::new(shield_x1, btn_y1, omnibox_x2.saturating_sub(2), btn_y2);
         let edit_x1 = omnibox_left_icon_rect.x2.saturating_add(2);
-        let edit_x2 = shield_x1.saturating_sub(4).max(edit_x1.saturating_add(16));
+        let edit_x2 = omnibox_x2.saturating_sub(10);
         let omnibox_edit_rect = RectPx::new(edit_x1, btn_y1 + 5, edit_x2, btn_y2 - 5);
 
         // Row 3 bookmarks bar controls.
@@ -260,8 +250,6 @@ impl ChromeGeometry {
             omnibox_rect,
             omnibox_left_icon_rect,
             omnibox_edit_rect,
-            omnibox_shield_btn,
-            extensions_btn,
             downloads_btn,
             menu_btn,
             bookmarks_apps_btn,

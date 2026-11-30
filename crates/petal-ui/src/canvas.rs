@@ -41,6 +41,54 @@ impl<'a> PixelCanvas<'a> {
         self.y_offset = -(band_top as f32);
     }
 
+    /// Fills a closed polygon using subpixel coverage for antialiased edges.
+    pub(crate) fn fill_polygon_aa<const N: usize>(
+        &mut self,
+        points: &[(f32, f32); N],
+        rgb: RgbHex,
+    ) {
+        let points = points.map(|(x, y)| (x * self.scale, y * self.scale + self.y_offset));
+        let (mut left, mut top, mut right, mut bottom) = (
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        );
+        for (x, y) in points {
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x);
+            bottom = bottom.max(y);
+        }
+        let (r, g, b) = unpack_rgb(rgb);
+        for y in (top.floor() as i32).max(0)..(bottom.ceil() as i32).min(self.height) {
+            for x in (left.floor() as i32).max(0)..(right.ceil() as i32).min(self.width) {
+                let mut covered = 0_u8;
+                for dy in [0.125, 0.375, 0.625, 0.875] {
+                    let sy = y as f32 + dy;
+                    for dx in [0.125, 0.375, 0.625, 0.875] {
+                        let sx = x as f32 + dx;
+                        // Each edge crossing flips the sample's inside/outside state.
+                        let mut inside = false;
+                        for (&(x0, y0), &(x1, y1)) in
+                            points.iter().zip(points.iter().cycle().skip(1))
+                        {
+                            if (y0 > sy) != (y1 > sy) && sx < x0 + (sy - y0) * (x1 - x0) / (y1 - y0)
+                            {
+                                inside = !inside;
+                            }
+                        }
+                        covered += u8::from(inside);
+                    }
+                }
+                if covered > 0 {
+                    let alpha = ((u16::from(covered) * 255 + 8) / 16) as u8;
+                    self.blend_pixel(x, y, r, g, b, alpha);
+                }
+            }
+        }
+    }
+
     /// Fills the entire canvas with an opaque `0xRRGGBB` color.
     pub fn clear(&mut self, rgb: RgbHex) {
         self.fill_device_rect(0, 0, self.width, self.height, rgb);
