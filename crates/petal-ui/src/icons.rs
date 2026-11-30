@@ -31,29 +31,29 @@ pub fn draw_petal_favicon(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, accent
 
 /// Draws a thin-stroke left chevron (`<`) for the Back button.
 pub fn draw_chevron_left(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, color: RgbHex) {
-    canvas.draw_line_aa(cx + 2.5, cy - 5.0, cx - 2.5, cy, 1.4, color, 255);
-    canvas.draw_line_aa(cx - 2.5, cy, cx + 2.5, cy + 5.0, 1.4, color, 255);
+    canvas.draw_line_aa(cx + 3.5, cy - 6.5, cx - 3.5, cy, 1.6, color, 255);
+    canvas.draw_line_aa(cx - 3.5, cy, cx + 3.5, cy + 6.5, 1.6, color, 255);
 }
 
 /// Draws a thin-stroke right chevron (`>`) for the Forward button.
 pub fn draw_chevron_right(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, color: RgbHex) {
-    canvas.draw_line_aa(cx - 2.5, cy - 5.0, cx + 2.5, cy, 1.4, color, 255);
-    canvas.draw_line_aa(cx + 2.5, cy, cx - 2.5, cy + 5.0, 1.4, color, 255);
+    canvas.draw_line_aa(cx - 3.5, cy - 6.5, cx + 3.5, cy, 1.6, color, 255);
+    canvas.draw_line_aa(cx + 3.5, cy, cx - 3.5, cy + 6.5, 1.6, color, 255);
 }
 
 /// Draws a compact downward chevron (`⌄`) for the tab-list button.
 pub fn draw_chevron_down(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, color: RgbHex) {
-    canvas.draw_line_aa(cx - 4.0, cy - 1.5, cx, cy + 2.5, 1.35, color, 255);
-    canvas.draw_line_aa(cx, cy + 2.5, cx + 4.0, cy - 1.5, 1.35, color, 255);
+    canvas.draw_line_aa(cx - 5.0, cy - 1.5, cx, cy + 3.0, 1.5, color, 255);
+    canvas.draw_line_aa(cx, cy + 3.0, cx + 5.0, cy - 1.5, 1.5, color, 255);
 }
 
 /// Draws a circular Reload (`↻`) icon with a crisp arrowhead.
 pub fn draw_reload(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, color: RgbHex) {
-    canvas.draw_arc_aa(cx, cy, 5.2, -35.0, 265.0, 1.35, color);
-    let ax = cx + 5.2 * (-35.0_f32).to_radians().cos();
-    let ay = cy + 5.2 * (-35.0_f32).to_radians().sin();
-    canvas.draw_line_aa(ax, ay, ax - 3.6, ay - 0.5, 1.3, color, 255);
-    canvas.draw_line_aa(ax, ay, ax + 0.3, ay - 3.6, 1.3, color, 255);
+    canvas.draw_arc_aa(cx, cy, 6.5, -35.0, 265.0, 1.55, color);
+    let ax = cx + 6.5 * (-35.0_f32).to_radians().cos();
+    let ay = cy + 6.5 * (-35.0_f32).to_radians().sin();
+    canvas.draw_line_aa(ax, ay, ax - 4.2, ay - 0.5, 1.5, color, 255);
+    canvas.draw_line_aa(ax, ay, ax + 0.3, ay - 4.2, 1.5, color, 255);
 }
 
 /// Draws a thin-stroke `×` / `✕` cross icon.
@@ -124,8 +124,8 @@ pub fn draw_maximize(
 
 /// Draws a 5-point bookmark star outline (or filled accent star).
 pub fn draw_star(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, filled: bool, color: RgbHex) {
-    let outer = 5.8_f32;
-    let inner = 2.4_f32;
+    let outer = 7.2_f32;
+    let inner = 3.0_f32;
     let mut pts = [(0.0_f32, 0.0_f32); 10];
     for (i, slot) in pts.iter_mut().enumerate() {
         let ang = (-90.0 + (i as f32) * 36.0).to_radians();
@@ -135,7 +135,7 @@ pub fn draw_star(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, filled: bool, c
     for i in 0..10 {
         let (x0, y0) = pts[i];
         let (x1, y1) = pts[(i + 1) % 10];
-        canvas.draw_line_aa(x0, y0, x1, y1, 1.2, color, 255);
+        canvas.draw_line_aa(x0, y0, x1, y1, 1.4, color, 255);
     }
     if filled {
         canvas.fill_circle(cx, cy + 0.2, 2.2, color, 220);
@@ -144,8 +144,8 @@ pub fn draw_star(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, filled: bool, c
 
 /// Draws a compact magnifying glass search icon for the omnibox inner-left slot.
 pub fn draw_search(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, color: RgbHex) {
-    canvas.stroke_circle(cx - 1.2, cy - 1.2, 3.8, 1.25, color, 255);
-    canvas.draw_line_aa(cx + 1.5, cy + 1.5, cx + 5.0, cy + 5.0, 1.35, color, 255);
+    canvas.stroke_circle(cx - 1.5, cy - 1.5, 4.7, 1.45, color, 255);
+    canvas.draw_line_aa(cx + 2.0, cy + 2.0, cx + 6.3, cy + 6.3, 1.5, color, 255);
 }
 
 /// Draws a compact padlock (`secure = true`) or globe (`secure = false`) icon.
@@ -193,26 +193,26 @@ pub fn draw_shield(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, active: bool,
     }
 }
 
-/// Draws a minimalist extensions / plugin icon (`28x28` cluster).
+/// Draws a minimalist extensions / plugin icon (`32x32` cluster).
 pub fn draw_extensions(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, color: RgbHex) {
     canvas.stroke_rounded_rect(cx - 4.5, cy - 3.5, cx + 3.5, cy + 4.5, 1.5, 1.2, color, 255);
     canvas.stroke_circle(cx - 0.5, cy - 4.5, 1.6, 1.1, color, 255);
     canvas.stroke_circle(cx + 4.5, cy + 0.5, 1.6, 1.1, color, 255);
 }
 
-/// Draws a minimalist downloads / tray-arrow icon (`28x28` cluster).
+/// Draws a minimalist downloads / tray-arrow icon (`32x32` cluster).
 pub fn draw_downloads(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, color: RgbHex) {
-    canvas.draw_line_aa(cx, cy - 5.0, cx, cy + 2.2, 1.3, color, 255);
-    canvas.draw_line_aa(cx - 3.2, cy - 0.8, cx, cy + 2.5, 1.3, color, 255);
-    canvas.draw_line_aa(cx + 3.2, cy - 0.8, cx, cy + 2.5, 1.3, color, 255);
-    canvas.draw_line_aa(cx - 4.8, cy + 5.0, cx + 4.8, cy + 5.0, 1.3, color, 255);
+    canvas.draw_line_aa(cx, cy - 6.5, cx, cy + 3.0, 1.5, color, 255);
+    canvas.draw_line_aa(cx - 4.0, cy - 0.8, cx, cy + 3.3, 1.5, color, 255);
+    canvas.draw_line_aa(cx + 4.0, cy - 0.8, cx, cy + 3.3, 1.5, color, 255);
+    canvas.draw_line_aa(cx - 6.0, cy + 6.5, cx + 6.0, cy + 6.5, 1.5, color, 255);
 }
 
 /// Draws a minimalist 3-line hamburger menu (`≡`) icon.
 pub fn draw_hamburger(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, color: RgbHex) {
-    canvas.draw_line_aa(cx - 5.5, cy - 3.8, cx + 5.5, cy - 3.8, 1.3, color, 255);
-    canvas.draw_line_aa(cx - 5.5, cy, cx + 5.5, cy, 1.3, color, 255);
-    canvas.draw_line_aa(cx - 5.5, cy + 3.8, cx + 5.5, cy + 3.8, 1.3, color, 255);
+    canvas.draw_line_aa(cx - 7.0, cy - 4.6, cx + 7.0, cy - 4.6, 1.5, color, 255);
+    canvas.draw_line_aa(cx - 7.0, cy, cx + 7.0, cy, 1.5, color, 255);
+    canvas.draw_line_aa(cx - 7.0, cy + 4.6, cx + 7.0, cy + 4.6, 1.5, color, 255);
 }
 
 /// Draws a `2x2` rounded grid / apps icon for the bookmarks bar.

@@ -6,6 +6,13 @@ fn main() {
         && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
     {
         let resource = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/windows/petal.res");
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("petal.manifest");
+        println!("cargo:rerun-if-changed={}", manifest.display());
+        println!("cargo:rustc-link-arg-bin=petal-browser=/MANIFEST:EMBED");
+        println!(
+            "cargo:rustc-link-arg-bin=petal-browser=/MANIFESTINPUT:{}",
+            manifest.display()
+        );
         println!("cargo:rerun-if-changed={}", resource.display());
         println!(
             "cargo:rustc-link-arg-bin=petal-browser={}",

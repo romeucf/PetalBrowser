@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use crate::NavigationTarget;
 use crate::essentials::EssentialError;
 
-const DEFAULT_SEARCH_URL_TEMPLATE: &str = "https://duckduckgo.com/?q={query}";
+const GOOGLE_SEARCH_URL_TEMPLATE: &str = "https://www.google.com/search?q={query}";
 
 /// A single local `FTS5`-style match returned by [`OmniboxFtsProvider`].
 #[derive(Debug, Clone, PartialEq)]
@@ -208,7 +208,7 @@ impl<P: OmniboxFtsProvider> OmniboxEngine<P> {
     pub fn new(provider: P) -> Self {
         let mut engine = Self {
             provider,
-            default_search_template: DEFAULT_SEARCH_URL_TEMPLATE.to_owned(),
+            default_search_template: GOOGLE_SEARCH_URL_TEMPLATE.to_owned(),
             bangs: BTreeMap::new(),
         };
         for shortcut in builtin_bangs() {
@@ -504,7 +504,7 @@ fn builtin_bangs() -> [BangShortcut; 6] {
         BangShortcut {
             trigger: "!g".to_owned(),
             name: "Google".to_owned(),
-            url_template: "https://www.google.com/search?q={query}".to_owned(),
+            url_template: GOOGLE_SEARCH_URL_TEMPLATE.to_owned(),
         },
         BangShortcut {
             trigger: "!ddg".to_owned(),
@@ -679,7 +679,7 @@ mod tests {
             ("[::1]/path", "https://[::1]/path"),
             (
                 "rust & windows",
-                "https://duckduckgo.com/?q=rust%20%26%20windows",
+                "https://www.google.com/search?q=rust%20%26%20windows",
             ),
         ] {
             assert_eq!(

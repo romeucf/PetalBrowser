@@ -13,7 +13,7 @@ use crate::model::{
 };
 
 /// Width in pixels of the new-tab (`+`) button placed immediately after the last tab.
-pub const NEW_TAB_BUTTON_WIDTH_PX: u32 = 28;
+pub const NEW_TAB_BUTTON_WIDTH_PX: u32 = 32;
 
 /// Gap in pixels between the last tab and the new-tab (`+`) button.
 const NEW_TAB_BUTTON_GAP_PX: u32 = 4;

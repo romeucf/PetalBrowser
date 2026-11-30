@@ -45,8 +45,7 @@ use petal_engine_webview2::{PageEvent, WebView2EngineAdapter};
 use petal_storage::{StorageHandle, StorageWriteOp};
 use petal_ui::{
     AudioState, ChromeViewModel, NativeHomeModel, NativeSurfaceHandle, NativeWindowChrome,
-    TabStripItem, UiCommand,
-    platform::win32::{DesktopChrome, show_error},
+    TabStripItem, UiCommand, platform::win32::DesktopChrome,
 };
 use std::time::Instant;
 use std::{
@@ -137,6 +136,15 @@ pub(super) fn run() -> Result<()> {
 impl Browser {
     fn run_messages(&mut self) -> Result<()> {
         while self.chrome.dispatch()? {
+            if self.chrome.take_address_edit()
+                && let Some(tab) = self
+                    .tabs
+                    .active_tab()
+                    .filter(|tab| tab.target.is_native_surface())
+            {
+                self.engine.prepare_navigation(tab.profile);
+            }
+
             loop {
                 let events = self.engine.drain_events();
                 let commands = self.chrome.window.drain_commands();
@@ -150,7 +158,7 @@ impl Browser {
                     match self.command(command) {
                         Ok(true) => return Ok(()),
                         Ok(false) => {}
-                        Err(error) => show_error(&error.to_string()),
+                        Err(error) => eprintln!("petal-browser command error: {error}"),
                     }
                 }
                 self.render()?;
@@ -272,13 +280,7 @@ impl Browser {
                 }
             }
             UiCommand::FocusAddressBar => self.chrome.focus_address(),
-            UiCommand::Navigate(input) => {
-                let target = self.omnibox.query(&input, 0)?.primary_target;
-                self.engine.navigate(active, target.clone())?;
-                if target.is_native_surface() {
-                    self.update(active, Some(target), Some("New tab".into()))?;
-                }
-            }
+            UiCommand::Navigate(input) => self.submit_address(active, &input)?,
             UiCommand::GoBack => {
                 self.engine.go_back(active)?;
             }
@@ -323,6 +325,32 @@ impl Browser {
         }
         Ok(false)
     }
+    fn submit_address(&mut self, active: TabId, input: &str) -> Result<()> {
+        let target = self.omnibox.query(input, 0)?.primary_target;
+        if target.is_native_surface() {
+            self.engine.navigate(active, target.clone())?;
+            self.loading.remove(&active);
+            return self.update(active, Some(target), Some("New tab".into()));
+        }
+        if !self
+            .tabs
+            .get_tab(active)
+            .is_some_and(|tab| tab.target.is_native_surface())
+        {
+            self.engine.navigate(active, target)?;
+            return Ok(());
+        }
+
+        self.loading.insert(active);
+        let result = self
+            .render()
+            .and_then(|()| Ok(self.engine.navigate(active, target)?));
+        if result.is_err() {
+            self.loading.remove(&active);
+        }
+        result
+    }
+
     fn close_tab(&mut self, id: TabId) -> Result<bool> {
         self.engine.destroy_tab(id)?;
         self.tabs.close_tab(id, timestamp())?;

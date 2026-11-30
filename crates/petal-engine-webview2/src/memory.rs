@@ -93,14 +93,25 @@ pub(super) struct Activity {
     downloads: Rc<RefCell<Vec<ICoreWebView2DownloadOperation>>>,
 }
 impl Activity {
-    pub(super) fn observe(web: &ICoreWebView2) -> Self {
+    pub(super) fn observe(web: &ICoreWebView2) -> (Self, Option<mpsc::Receiver<Result<()>>>) {
         let activity = Self::default();
-        if activity.subscribe(web).is_err() {
+        let pending = activity.subscribe(web).ok();
+        if pending.is_none() {
             activity.capture.set(true);
         }
-        activity
+        (activity, pending)
     }
-    fn subscribe(&self, web: &ICoreWebView2) -> Result<()> {
+
+    // Finish before the first navigation so all frames receive the script.
+    pub(super) fn finish_observing(&self, pending: Option<mpsc::Receiver<Result<()>>>) {
+        if let Some(rx) = pending
+            && !matches!(wait_with_pump(rx), Ok(Ok(())))
+        {
+            self.capture.set(true);
+        }
+    }
+
+    fn subscribe(&self, web: &ICoreWebView2) -> Result<mpsc::Receiver<Result<()>>> {
         let mut token = 0;
         unsafe {
             let downloads = self.downloads.clone();
@@ -168,9 +179,8 @@ impl Activity {
                     },
                 )),
             )?;
-            wait_with_pump(rx).map_err(|_| windows::core::Error::empty())??;
+            Ok(rx)
         }
-        Ok(())
     }
     pub(super) fn protected(&self, web: &ICoreWebView2) -> bool {
         self.downloads.borrow_mut().retain(|op| {

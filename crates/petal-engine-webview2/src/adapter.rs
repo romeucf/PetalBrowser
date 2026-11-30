@@ -128,11 +128,14 @@ struct Tab {
     view: Option<View>,
 }
 
+type EnvironmentResult = windows::core::Result<ICoreWebView2Environment>;
+
 /// Browser controllers and profiles owned by one UI apartment.
 pub struct WebView2EngineAdapter {
     hwnd: HWND,
     profile: PathBuf,
     environments: [Option<ICoreWebView2Environment>; 2],
+    pending_environments: [Option<mpsc::Receiver<EnvironmentResult>>; 2],
     tabs: BTreeMap<TabId, Tab>,
     next: u64,
     events: Rc<RefCell<Vec<PageEvent>>>,
@@ -173,6 +176,7 @@ impl WebView2EngineAdapter {
             hwnd: HWND(hwnd as *mut _),
             profile,
             environments: [None, None],
+            pending_environments: [None, None],
             tabs: BTreeMap::new(),
             next: 1,
             events: Rc::default(),
@@ -183,11 +187,20 @@ impl WebView2EngineAdapter {
             _sta: sta,
         }
     }
-    fn environment(&mut self, private: bool) -> Result<ICoreWebView2Environment> {
-        let slot = &mut self.environments[usize::from(private)];
-        if let Some(env) = slot {
-            return Ok(env.clone());
+    /// Starts loading the local environment metadata for an address the user is editing.
+    /// A `WebView2` controller and its processes are created only on navigation.
+    pub fn prepare_navigation(&mut self, profile: ProfileMode) {
+        let private = profile == ProfileMode::Incognito;
+        let index = usize::from(private);
+        if !self.stopped
+            && self.environments[index].is_none()
+            && self.pending_environments[index].is_none()
+        {
+            self.pending_environments[index] = self.start_environment(private).ok();
         }
+    }
+
+    fn start_environment(&self, private: bool) -> Result<mpsc::Receiver<EnvironmentResult>> {
         let path = HSTRING::from(
             self.profile
                 .join(if private { "Private" } else { "Default" })
@@ -208,8 +221,24 @@ impl WebView2EngineAdapter {
             )
         }
         .map_err(error)?;
-        let env = wait_with_pump(rx).map_err(error)?.map_err(error)?;
-        *slot = Some(env.clone());
+        Ok(rx)
+    }
+
+    fn environment(&mut self, private: bool) -> Result<ICoreWebView2Environment> {
+        let index = usize::from(private);
+        if let Some(env) = &self.environments[index] {
+            return Ok(env.clone());
+        }
+        if let Some(rx) = self.pending_environments[index].take()
+            && let Ok(env) = wait_with_pump(rx).map_err(error)?
+        {
+            self.environments[index] = Some(env.clone());
+            return Ok(env);
+        }
+        let env = wait_with_pump(self.start_environment(private)?)
+            .map_err(error)?
+            .map_err(error)?;
+        self.environments[index] = Some(env.clone());
         Ok(env)
     }
     fn create_view(&mut self, id: TabId, private: bool) -> Result<View> {
@@ -235,11 +264,11 @@ impl WebView2EngineAdapter {
         .map_err(error)?;
         let controller = wait_with_pump(rx).map_err(error)?.map_err(error)?;
         let web = unsafe { controller.CoreWebView2() }.map_err(error)?;
+        let (activity, observing) = memory::Activity::observe(&web);
         let mut pid = 0;
         unsafe { web.BrowserProcessId(&raw mut pid) }.map_err(error)?;
         self.processes.track(pid);
         memory::configure(&web).map_err(error)?;
-        let activity = memory::Activity::observe(&web);
         let filters = Rc::new(RefCell::new(Filters::default()));
         filters
             .borrow_mut()
@@ -257,6 +286,7 @@ impl WebView2EngineAdapter {
         unsafe { view.controller.SetIsVisible(active) }.map_err(error)?;
         self.bind_events(id, &view, env).map_err(error)?;
         self.size_view(&view)?;
+        view.activity.finish_observing(observing);
         Ok(view)
     }
     fn bind_events(
@@ -581,6 +611,7 @@ impl EngineAdapter for WebView2EngineAdapter {
                 self.processes.observe(env);
             }
             self.environments[1] = None;
+            self.pending_environments[1] = None;
         }
         if let Some(cb) = &mut self.callback {
             cb(EngineEvent::TabDestroyed { tab: id });
@@ -755,6 +786,9 @@ impl EngineAdapter for WebView2EngineAdapter {
         Ok(self.tab(id)?.state.audio_muted)
     }
     fn set_zoom_level(&mut self, id: TabId, zoom: f64) -> Result<()> {
+        if self.tab(id)?.state.target.is_native_surface() {
+            return Ok(());
+        }
         let zoom = zoom.clamp(MIN_ZOOM_FACTOR, MAX_ZOOM_FACTOR);
         unsafe { self.view(id)?.controller.SetZoomFactor(zoom) }.map_err(error)?;
         self.tabs
@@ -912,6 +946,7 @@ impl EngineAdapter for WebView2EngineAdapter {
         }
         self.tabs.clear();
         self.environments = [None, None];
+        self.pending_environments = [None, None];
         self.stopped = true;
         self.processes.finish()
     }
@@ -957,6 +992,19 @@ mod tests {
         let id = engine
             .create_tab(CreateTabRequest::normal(NavigationTarget::NativeHome))
             .unwrap();
+        for target in [
+            NavigationTarget::NativeHome,
+            NavigationTarget::NativeBookmarks,
+        ] {
+            engine.navigate(id, target).unwrap();
+            engine.set_zoom_level(id, 1.1).unwrap();
+            assert_eq!(engine.zoom_level(id).unwrap().to_bits(), 1.0_f64.to_bits());
+            assert!(engine.tab(id).unwrap().view.is_none());
+        }
+        engine.prepare_navigation(ProfileMode::Normal);
+        assert!(engine.pending_environments[0].is_some());
+        assert!(engine.tab(id).unwrap().view.is_none());
+        engine.environment(false).unwrap();
         let view = engine.create_view(id, false).unwrap();
         unsafe {
             let settings = view.web.Settings().unwrap();

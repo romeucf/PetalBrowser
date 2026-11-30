@@ -6,7 +6,7 @@
 
 mod branding;
 mod desktop;
-pub use desktop::{DesktopChrome, show_error};
+pub use desktop::{DesktopChrome, attach_parent_console};
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -22,9 +22,10 @@ use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreateFontW,
     CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-    DrawFocusRect, DrawTextW, EndPaint, FF_SWISS, FW_NORMAL, FillRect, HBITMAP, HBRUSH, HDC, HFONT,
-    HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, RGBQUAD, SRCCOPY, ScreenToClient,
-    SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+    DrawFocusRect, DrawTextW, EndPaint, FF_SWISS, FW_NORMAL, FillRect, GdiFlush, HBITMAP, HBRUSH,
+    HDC, HFONT, HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, RGBQUAD, SRCCOPY,
+    ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor, SetViewportOrgEx,
+    TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::Accessibility::NotifyWinEvent;
@@ -66,6 +67,17 @@ use crate::theme::{
 };
 
 const DEFAULT_DPI: u32 = 96;
+const DESKTOP_CHROME_SCALE_DPI: u32 = 120;
+
+fn chrome_logical_px(physical: u32, scale_dpi: u32) -> u32 {
+    u32::try_from(u64::from(physical) * u64::from(DEFAULT_DPI) / u64::from(scale_dpi))
+        .unwrap_or(u32::MAX)
+}
+const CHROME_FONT_HEIGHT: i32 = -16;
+fn chrome_logical_width(physical: u32, scale_dpi: u32) -> u32 {
+    u32::try_from((u64::from(physical) * u64::from(DEFAULT_DPI)).div_ceil(u64::from(scale_dpi)))
+        .unwrap_or(u32::MAX)
+}
 const INSTALL_ACCESSKIT: u32 = WM_APP + 1;
 const UIA_ROOT_OBJECT: i32 = -25;
 const DT_SINGLELINE_VCENTER: u32 = 0x0000_0024;
@@ -147,6 +159,7 @@ struct SharedWindowState {
     small_font: HFONT,
     omnibox_brush: HBRUSH,
     last_bitmap_delete_ok: bool,
+    chrome_scale_dpi: u32,
     strip_width_px: u32,
     strip_height_px: u32,
     client_width_px: u32,
@@ -154,6 +167,7 @@ struct SharedWindowState {
     showing_native_home: bool,
     show_bookmarks_bar: bool,
     omnibox_focused: bool,
+    address_edited: bool,
     is_maximized: bool,
     hovered: Option<ChromeHover>,
     tracking_mouse: bool,
@@ -164,7 +178,7 @@ struct SharedWindowState {
 }
 
 impl SharedWindowState {
-    fn new(width_px: u32, height_px: u32) -> Self {
+    fn new(width_px: u32, height_px: u32, chrome_scale_dpi: u32) -> Self {
         Self {
             commands: VecDeque::new(),
             last_layout: None,
@@ -185,6 +199,7 @@ impl SharedWindowState {
             small_font: ptr::null_mut(),
             omnibox_brush: ptr::null_mut(),
             last_bitmap_delete_ok: true,
+            chrome_scale_dpi,
             strip_width_px: width_px,
             strip_height_px: CHROME_STRIP_HEIGHT_PX,
             client_width_px: width_px,
@@ -192,6 +207,7 @@ impl SharedWindowState {
             showing_native_home: false,
             show_bookmarks_bar: false,
             omnibox_focused: false,
+            address_edited: false,
             is_maximized: false,
             hovered: None,
             tracking_mouse: false,
@@ -207,6 +223,7 @@ impl SharedWindowState {
             ring: self.focus,
             width: self.client_width_px,
             height: self.client_height_px,
+            chrome_dpi: self.chrome_scale_dpi,
         }
     }
 
@@ -225,12 +242,28 @@ impl SharedWindowState {
         movement.enqueue(self.active_tab, &mut self.commands);
     }
 
+    fn chrome_width(&self) -> u32 {
+        chrome_logical_width(self.strip_width_px, self.chrome_scale_dpi)
+    }
+
+    fn chrome_height(&self) -> u32 {
+        scale_px_for_dpi(self.strip_height_px, self.chrome_scale_dpi)
+    }
+
     fn ensure_fonts_and_brushes(&mut self) {
         if self.ui_font.is_null() {
-            self.ui_font = create_segoe_font(-13);
+            self.ui_font = create_segoe_font(
+                -to_i32(scale_px_for_dpi(
+                    CHROME_FONT_HEIGHT.unsigned_abs(),
+                    self.chrome_scale_dpi,
+                ))
+                .unwrap_or(16),
+            );
         }
         if self.small_font.is_null() {
-            self.small_font = create_segoe_font(-12);
+            self.small_font = create_segoe_font(
+                -to_i32(scale_px_for_dpi(13, self.chrome_scale_dpi)).unwrap_or(13),
+            );
         }
         if self.omnibox_brush.is_null() {
             // SAFETY: Creating cached `#08080A` solid brush for `WM_CTLCOLOREDIT`.
@@ -285,6 +318,9 @@ impl SharedWindowState {
     }
 
     fn repaint_from_cached(&mut self) {
+        if self.chrome_scale_dpi != DEFAULT_DPI {
+            return;
+        }
         let Some(model) = self.last_model.clone() else {
             return;
         };
@@ -295,53 +331,65 @@ impl SharedWindowState {
     }
 
     fn paint_strip_to_dib(&mut self, model: &ChromeViewModel, layout: &TabStripLayout) {
-        let dc = self.strip_dc;
-        if dc.is_null() || self.dib_bits.is_null() || self.dib_bytes == 0 {
-            return;
-        }
         self.ensure_fonts_and_brushes();
-
-        let width_px = self.strip_width_px;
-        let strip_h = self.strip_height_px;
-        let geom = ChromeGeometry::compute(width_px, model.show_bookmarks_bar);
-        let chips = if model.show_bookmarks_bar {
+        let geom = ChromeGeometry::compute(self.chrome_width(), model.show_bookmarks_bar);
+        self.bookmark_chips = if model.show_bookmarks_bar {
             geom.bookmark_chips(&model.native_home.pinned_tiles)
         } else {
             Vec::new()
         };
-        self.bookmark_chips.clone_from(&chips);
 
-        let hovered = self.hovered;
-        let omnibox_focused = self.omnibox_focused;
-        let is_maximized = self.is_maximized;
-
-        // Paint crisp anti-aliased backgrounds, pills, borders, and vector icons into the CPU DIB.
-        {
-            // SAFETY: `self.dib_bits` is valid for `self.dib_bytes` bytes while `strip_bitmap` is alive.
-            let bits = unsafe { std::slice::from_raw_parts_mut(self.dib_bits, self.dib_bytes) };
-            let mut canvas = PixelCanvas::new(bits, width_px, strip_h);
-            paint_chrome_pixels(
-                &mut canvas,
-                &geom,
-                model,
-                layout,
-                &chips,
-                hovered,
-                omnibox_focused,
-                is_maximized,
-            );
+        if self.chrome_scale_dpi == DEFAULT_DPI {
+            self.paint_strip_band(model, layout, &geom, 0);
         }
+    }
 
+    #[allow(clippy::cast_precision_loss)]
+    fn paint_strip_band(
+        &self,
+        model: &ChromeViewModel,
+        layout: &TabStripLayout,
+        geom: &ChromeGeometry,
+        band_top: i32,
+    ) {
+        let dc = self.strip_dc;
+        if dc.is_null() || self.dib_bits.is_null() {
+            return;
+        }
+        let scale = self.chrome_scale_dpi as f32 / DEFAULT_DPI as f32;
+
+        // Flush GDI access before writing into the same DIB from the CPU.
+        unsafe { GdiFlush() };
+        // SAFETY: The selected DIB owns these bytes and all accesses use the UI thread.
+        let bits = unsafe { std::slice::from_raw_parts_mut(self.dib_bits, self.dib_bytes) };
+        let mut canvas = PixelCanvas::new(bits, self.strip_width_px, self.strip_height_px);
+        canvas.set_transform(scale, band_top);
+        paint_chrome_pixels(
+            &mut canvas,
+            geom,
+            model,
+            layout,
+            &self.bookmark_chips,
+            self.hovered,
+            self.omnibox_focused,
+            self.is_maximized,
+        );
+
+        // The GDI font is already sized in physical pixels. Offset its drawing rectangle
+        // so the same text layout can be clipped naturally by the current bitmap band.
+        unsafe { SetViewportOrgEx(dc, 0, -band_top, ptr::null_mut()) };
         paint_chrome_text(
             dc,
             self.ui_font,
             self.small_font,
-            &geom,
+            geom,
             model,
             layout,
-            &chips,
+            &self.bookmark_chips,
             self.omnibox_hwnd.is_null(),
+            self.chrome_scale_dpi,
         );
+        unsafe { SetViewportOrgEx(dc, 0, 0, ptr::null_mut()) };
     }
 }
 
@@ -355,7 +403,23 @@ fn paint_chrome_text(
     layout: &TabStripLayout,
     chips: &[BookmarkChipSlot],
     draw_omnibox_fallback: bool,
+    scale_dpi: u32,
 ) {
+    let draw = |dc, text: &str, left: i32, top: i32, right: i32, bottom: i32, color| {
+        let scale = |value: i32| {
+            to_i32(scale_px_for_dpi(value.unsigned_abs(), scale_dpi)).unwrap_or(value)
+                * value.signum()
+        };
+        draw_text_line(
+            dc,
+            text,
+            scale(left),
+            scale(top),
+            scale(right),
+            scale(bottom),
+            color,
+        );
+    };
     let old_font = if ui_font.is_null() {
         ptr::null_mut()
     } else {
@@ -371,7 +435,7 @@ fn paint_chrome_text(
             .map_or("Group", |g| g.label.as_str());
         let x1 = to_i32(pill.x_px).unwrap_or(0);
         let x2 = to_i32(pill.x_px.saturating_add(pill.width_px)).unwrap_or(x1);
-        draw_text_line(
+        draw(
             dc,
             label,
             x1 + 10,
@@ -397,7 +461,7 @@ fn paint_chrome_text(
             } else {
                 color_from_u32(colors::TEXT_SECONDARY)
             };
-            draw_text_line(dc, &tab.title, text_left, 4, text_right, 32, fg);
+            draw(dc, &tab.title, text_left, 2, text_right, 34, fg);
         }
     }
 
@@ -408,7 +472,7 @@ fn paint_chrome_text(
         } else {
             (model.address_bar_text.as_str(), colors::TEXT_PRIMARY)
         };
-        draw_text_line(
+        draw(
             dc,
             text,
             to_i32(r.x1).unwrap_or(0),
@@ -428,7 +492,7 @@ fn paint_chrome_text(
             if let Some(tile) = model.native_home.pinned_tiles.get(chip.tile_index) {
                 let x1 = to_i32(chip.rect.x1.saturating_add(22)).unwrap_or(0);
                 let x2 = to_i32(chip.rect.x2.saturating_sub(6)).unwrap_or(x1);
-                draw_text_line(
+                draw(
                     dc,
                     &tile.title,
                     x1,
@@ -481,9 +545,21 @@ impl Win32ChromeWindow {
     ///
     /// Pass `visible = false` for headless/automated tests.
     pub fn new(title: &str, width_px: u32, height_px: u32, visible: bool) -> Result<Self, UiError> {
-        if width_px == 0 || height_px < CHROME_STRIP_HEIGHT_PX {
+        Self::new_with_chrome_scale(title, width_px, height_px, visible, DEFAULT_DPI)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn new_with_chrome_scale(
+        title: &str,
+        width_px: u32,
+        height_px: u32,
+        visible: bool,
+        scale_dpi: u32,
+    ) -> Result<Self, UiError> {
+        let chrome_height = scale_px_for_dpi(CHROME_STRIP_HEIGHT_PX, scale_dpi);
+        if width_px == 0 || height_px < chrome_height {
             return Err(UiError::InvalidGeometry(format!(
-                "viewport {width_px}x{height_px} must be >= 1x{CHROME_STRIP_HEIGHT_PX}"
+                "viewport {width_px}x{height_px} must be >= 1x{chrome_height}"
             )));
         }
         let w_i32 = to_i32(width_px)?;
@@ -491,7 +567,9 @@ impl Win32ChromeWindow {
 
         ensure_window_class()?;
 
-        let state = Rc::new(RefCell::new(SharedWindowState::new(width_px, height_px)));
+        let state = Rc::new(RefCell::new(SharedWindowState::new(
+            width_px, height_px, scale_dpi,
+        )));
         let state_raw = Rc::into_raw(Rc::clone(&state));
 
         let title_utf16 = to_wide_null(title);
@@ -547,8 +625,8 @@ impl Win32ChromeWindow {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_raw as isize);
         }
 
-        let content_h = to_i32(height_px.saturating_sub(CHROME_STRIP_HEIGHT_PX))?;
-        let strip_h = to_i32(CHROME_STRIP_HEIGHT_PX)?;
+        let content_h = to_i32(height_px.saturating_sub(chrome_height))?;
+        let strip_h = to_i32(chrome_height)?;
 
         // SAFETY: Creating a child `STATIC` container HWND for Chromium's `WebContents`.
         let content_hwnd = unsafe {
@@ -664,6 +742,8 @@ impl Win32ChromeWindow {
     pub fn handle_click_at(&mut self, x_px: u32, y_px: u32) -> Option<TabStripHit> {
         self.guard.assert_same_thread();
         let mut state = self.state.borrow_mut();
+        let x_px = chrome_logical_px(x_px, state.chrome_scale_dpi);
+        let y_px = chrome_logical_px(y_px, state.chrome_scale_dpi);
         let hit = state
             .last_layout
             .as_ref()
@@ -837,9 +917,11 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
 
     fn set_viewport_size(&mut self, width_px: u32, height_px: u32) -> Result<(), UiError> {
         self.guard.assert_same_thread();
-        if width_px == 0 || height_px < CHROME_STRIP_HEIGHT_PX {
+        let chrome_height =
+            scale_px_for_dpi(CHROME_STRIP_HEIGHT_PX, self.state.borrow().chrome_scale_dpi);
+        if width_px == 0 || height_px < chrome_height {
             return Err(UiError::InvalidGeometry(format!(
-                "viewport {width_px}x{height_px} must be >= 1x{CHROME_STRIP_HEIGHT_PX}"
+                "viewport {width_px}x{height_px} must be >= 1x{chrome_height}"
             )));
         }
         let _ = to_i32(width_px)?;
@@ -887,7 +969,7 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
         }
 
         let layout = VirtualizedTabStrip::compute_layout_with_reserve(
-            self.width_px,
+            self.state.borrow().chrome_width(),
             RIGHT_CONTROLS_WIDTH_PX,
             model.scroll_offset_px,
             &model.tabs,
@@ -972,6 +1054,7 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
         } else {
             CHROME_STRIP_HEIGHT_PX
         };
+        let chrome_h = scale_px_for_dpi(chrome_h, self.state.borrow().chrome_scale_dpi);
         (
             0,
             chrome_h,
@@ -1331,7 +1414,9 @@ fn handle_accessibility_message(
 }
 
 fn hit_test_chrome(state: &SharedWindowState, x: u32, y: u32) -> Option<ChromeHover> {
-    let geom = ChromeGeometry::compute(state.strip_width_px, state.show_bookmarks_bar);
+    let x = chrome_logical_px(x, state.chrome_scale_dpi);
+    let y = chrome_logical_px(y, state.chrome_scale_dpi);
+    let geom = ChromeGeometry::compute(state.chrome_width(), state.show_bookmarks_bar);
     if y < TAB_ROW_HEIGHT_PX {
         if geom.close_btn.contains(x, y) {
             return Some(ChromeHover::CloseButton);
@@ -1466,10 +1551,10 @@ fn nc_client_or_caption(
     if pt.y < 0 || pt.x < 0 {
         return ht_lresult(HTCLIENT);
     }
-    let cx = pt.x.unsigned_abs();
-    let cy = pt.y.unsigned_abs();
+    let cx = chrome_logical_px(pt.x.unsigned_abs(), state.chrome_scale_dpi);
+    let cy = chrome_logical_px(pt.y.unsigned_abs(), state.chrome_scale_dpi);
     if cy < TAB_ROW_HEIGHT_PX {
-        let geom = ChromeGeometry::compute(state.strip_width_px, state.show_bookmarks_bar);
+        let geom = ChromeGeometry::compute(state.chrome_width(), state.show_bookmarks_bar);
         let over_control = geom.min_btn.contains(cx, cy)
             || geom.max_btn.contains(cx, cy)
             || geom.close_btn.contains(cx, cy)
@@ -1489,8 +1574,10 @@ fn nc_client_or_caption(
     }
 }
 
-enum DeferredPopup {
+enum ClickAction {
     None,
+    Minimize,
+    ToggleMaximize,
     TabList(u32, u32),
     MainMenu(u32, u32),
     FocusEdit(HWND),
@@ -1502,24 +1589,17 @@ fn handle_row1_click(
     geom: &ChromeGeometry,
     x: u32,
     y: u32,
-) -> DeferredPopup {
+) -> ClickAction {
     if geom.close_btn.contains(x, y) {
         // SAFETY: `hwnd` is valid on this thread.
         unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
-        DeferredPopup::None
+        ClickAction::None
     } else if geom.min_btn.contains(x, y) {
-        // SAFETY: `hwnd` is valid on this thread.
-        unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
-        DeferredPopup::None
+        ClickAction::Minimize
     } else if geom.max_btn.contains(x, y) {
-        // SAFETY: `hwnd` is valid on this thread.
-        unsafe {
-            let zoomed = IsZoomed(hwnd) != 0;
-            ShowWindow(hwnd, if zoomed { SW_RESTORE } else { SW_MAXIMIZE });
-        }
-        DeferredPopup::None
+        ClickAction::ToggleMaximize
     } else if geom.tab_list_btn.contains(x, y) {
-        DeferredPopup::TabList(geom.tab_list_btn.x2, geom.tab_list_btn.y2)
+        ClickAction::TabList(geom.tab_list_btn.x2, geom.tab_list_btn.y2)
     } else {
         if let Some(hit) = state
             .last_layout
@@ -1528,7 +1608,7 @@ fn handle_row1_click(
         {
             state.commands.push_back(command_for_hit(hit));
         }
-        DeferredPopup::None
+        ClickAction::None
     }
 }
 
@@ -1537,7 +1617,7 @@ fn handle_row2_click(
     geom: &ChromeGeometry,
     x: u32,
     y: u32,
-) -> DeferredPopup {
+) -> ClickAction {
     if geom.back_btn.contains(x, y) {
         if state.last_model.as_ref().is_none_or(|m| m.can_go_back) {
             state.commands.push_back(UiCommand::GoBack);
@@ -1557,14 +1637,14 @@ fn handle_row2_click(
         if state.omnibox_hwnd.is_null() {
             state.commands.push_back(UiCommand::FocusAddressBar);
         } else {
-            return DeferredPopup::FocusEdit(state.omnibox_hwnd);
+            return ClickAction::FocusEdit(state.omnibox_hwnd);
         }
     } else if geom.extensions_btn.contains(x, y) || geom.downloads_btn.contains(x, y) {
         state.commands.push_back(UiCommand::OpenTaskManager);
     } else if geom.menu_btn.contains(x, y) {
-        return DeferredPopup::MainMenu(geom.menu_btn.x2, geom.menu_btn.y2);
+        return ClickAction::MainMenu(geom.menu_btn.x2, geom.menu_btn.y2);
     }
-    DeferredPopup::None
+    ClickAction::None
 }
 
 fn handle_row3_click(state: &mut SharedWindowState, geom: &ChromeGeometry, x: u32, y: u32) {
@@ -1582,9 +1662,11 @@ fn handle_row3_click(state: &mut SharedWindowState, geom: &ChromeGeometry, x: u3
 }
 
 fn queue_click(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, x: u32, y: u32) {
-    let popup = {
+    let action = {
         let mut state = state_cell.borrow_mut();
-        let geom = ChromeGeometry::compute(state.strip_width_px, state.show_bookmarks_bar);
+        let x = chrome_logical_px(x, state.chrome_scale_dpi);
+        let y = chrome_logical_px(y, state.chrome_scale_dpi);
+        let geom = ChromeGeometry::compute(state.chrome_width(), state.show_bookmarks_bar);
 
         if y < TAB_ROW_HEIGHT_PX {
             handle_row1_click(hwnd, &mut state, &geom, x, y)
@@ -1592,23 +1674,43 @@ fn queue_click(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, x: u32, y: u
             handle_row2_click(&mut state, &geom, x, y)
         } else if state.show_bookmarks_bar && y < geom.total_height_px {
             handle_row3_click(&mut state, &geom, x, y);
-            DeferredPopup::None
+            ClickAction::None
         } else {
-            DeferredPopup::None
+            ClickAction::None
         }
     };
 
-    match popup {
-        DeferredPopup::None => {}
-        DeferredPopup::FocusEdit(edit) => {
+    // ShowWindow can synchronously dispatch WM_SIZE, which borrows the same state.
+    match action {
+        ClickAction::None => {}
+        ClickAction::Minimize => unsafe {
+            ShowWindow(hwnd, SW_MINIMIZE);
+        },
+        ClickAction::ToggleMaximize => unsafe {
+            let zoomed = IsZoomed(hwnd) != 0;
+            ShowWindow(hwnd, if zoomed { SW_RESTORE } else { SW_MAXIMIZE });
+        },
+        ClickAction::FocusEdit(edit) => {
             // SAFETY: `edit` is the child address HWND owned by this window.
             unsafe { SetFocus(edit) };
         }
-        DeferredPopup::TabList(anchor_x, anchor_y) => {
-            show_tab_list_menu(hwnd, state_cell, anchor_x, anchor_y);
+        ClickAction::TabList(anchor_x, anchor_y) => {
+            let dpi = state_cell.borrow().chrome_scale_dpi;
+            show_tab_list_menu(
+                hwnd,
+                state_cell,
+                scale_px_for_dpi(anchor_x, dpi),
+                scale_px_for_dpi(anchor_y, dpi),
+            );
         }
-        DeferredPopup::MainMenu(anchor_x, anchor_y) => {
-            show_main_menu(hwnd, state_cell, anchor_x, anchor_y);
+        ClickAction::MainMenu(anchor_x, anchor_y) => {
+            let dpi = state_cell.borrow().chrome_scale_dpi;
+            show_main_menu(
+                hwnd,
+                state_cell,
+                scale_px_for_dpi(anchor_x, dpi),
+                scale_px_for_dpi(anchor_y, dpi),
+            );
         }
     }
 }
@@ -1853,22 +1955,52 @@ unsafe fn handle_wm_paint(hwnd: HWND, state_ptr: *const RefCell<SharedWindowStat
             if !state.strip_dc.is_null() {
                 let w = to_i32(state.strip_width_px).unwrap_or(0);
                 let h = to_i32(state.strip_height_px).unwrap_or(0);
-                BitBlt(hdc, 0, 0, w, h, state.strip_dc, 0, 0, SRCCOPY);
+                if state.chrome_scale_dpi == DEFAULT_DPI {
+                    BitBlt(hdc, 0, 0, w, h, state.strip_dc, 0, 0, SRCCOPY);
+                } else if let (Some(model), Some(layout)) = (&state.last_model, &state.last_layout)
+                {
+                    let geom =
+                        ChromeGeometry::compute(state.chrome_width(), state.show_bookmarks_bar);
+                    let height = to_i32(state.chrome_height()).unwrap_or(0);
+                    // Reuse the original-height DIB for consecutive bands at native resolution.
+                    let mut top = 0;
+                    while top < height {
+                        let band_height = h.min(height - top);
+                        if top < ps.rcPaint.bottom && top + band_height > ps.rcPaint.top {
+                            state.paint_strip_band(model, layout, &geom, top);
+                            BitBlt(hdc, 0, top, w, band_height, state.strip_dc, 0, 0, SRCCOPY);
+                        }
+                        top += band_height;
+                    }
+                }
                 if GetFocus() == hwnd {
                     let geom =
-                        ChromeGeometry::compute(state.strip_width_px, state.show_bookmarks_bar);
+                        ChromeGeometry::compute(state.chrome_width(), state.show_bookmarks_bar);
                     let omni = geom.omnibox_rect;
                     let (left, top, right, bottom) = match state.focus.target() {
-                        FocusTarget::Tabs => (1, 1, w - 1, 35),
+                        FocusTarget::Tabs => {
+                            (1, 1, to_i32(state.chrome_width()).unwrap_or(1) - 1, 35)
+                        }
                         FocusTarget::Address => (
                             to_i32(omni.x1).unwrap_or(0),
                             to_i32(omni.y1).unwrap_or(0),
                             to_i32(omni.x2).unwrap_or(w - 1),
                             to_i32(omni.y2).unwrap_or(69),
                         ),
-                        FocusTarget::Bookmarks => (1, 73, w - 1, 97),
+                        FocusTarget::Bookmarks => {
+                            (1, 73, to_i32(state.chrome_width()).unwrap_or(1) - 1, 97)
+                        }
                         FocusTarget::Web => (0, 0, 0, 0),
                     };
+                    let scale = |value: i32| {
+                        to_i32(scale_px_for_dpi(
+                            value.unsigned_abs(),
+                            state.chrome_scale_dpi,
+                        ))
+                        .unwrap_or(value)
+                    };
+                    let (left, top, right, bottom) =
+                        (scale(left), scale(top), scale(right).min(w), scale(bottom));
                     if left < right && top < bottom {
                         DrawFocusRect(
                             hdc,
@@ -1992,6 +2124,22 @@ unsafe extern "system" fn wnd_proc(
     }
 
     match msg {
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_DPICHANGED => {
+            // SAFETY: Windows supplies the suggested outer rectangle for this DPI transition.
+            let rect = unsafe { &*(lparam as *const RECT) };
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    ptr::null_mut(),
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            0
+        }
         WM_NCCALCSIZE if wparam != 0 => unsafe { handle_wm_nccalcsize(hwnd, lparam) },
         WM_NCHITTEST if !state_ptr.is_null() => {
             let sx = unpack_signed_coord(lparam);
@@ -2165,7 +2313,7 @@ fn paint_tab_strip_tabs(
         canvas,
         (plus_x1 + plus_x2) * 0.5,
         18.0,
-        5.0,
+        6.5,
         if hovered == Some(ChromeHover::NewTabButton) {
             colors::TEXT_PRIMARY
         } else {
@@ -2251,7 +2399,7 @@ fn paint_tab_slot(
                 } else {
                     colors::ICON_MUTED
                 };
-                icons::draw_close(canvas, close_pos_x, close_pos_y, 3.6, 1.2, icon_color);
+                icons::draw_close(canvas, close_pos_x, close_pos_y, 4.5, 1.4, icon_color);
             }
         }
     }
@@ -2323,8 +2471,8 @@ fn paint_window_controls(
         canvas,
         geom.close_btn.center_x() as f32,
         geom.close_btn.center_y() as f32,
-        4.6,
-        1.15,
+        5.6,
+        1.35,
         if close_hovered {
             colors::WHITE
         } else {
@@ -2479,7 +2627,7 @@ fn paint_toolbar_omnibox(
         );
     }
 
-    let div_x = i32::try_from(omni.x2.saturating_sub(32)).unwrap_or(0);
+    let div_x = i32::try_from(geom.omnibox_shield_btn.x1.saturating_sub(2)).unwrap_or(0);
     canvas.v_line(div_x, 45, 63, colors::OMNIBOX_BORDER_UNFOCUSED);
     paint_hover_pill(
         canvas,
@@ -2613,7 +2761,7 @@ fn paint_hover_pill(canvas: &mut PixelCanvas<'_>, rect: theme::RectPx, is_hovere
 }
 
 fn paint_native_home_cpu(hdc: HDC, state: &SharedWindowState) {
-    let top = to_i32(state.strip_height_px).unwrap_or(72);
+    let top = to_i32(state.chrome_height()).unwrap_or(72);
     let w = to_i32(state.client_width_px).unwrap_or(800);
     let h = to_i32(state.client_height_px).unwrap_or(600);
     if h <= top {
@@ -3027,6 +3175,58 @@ mod tests {
     }
 
     #[test]
+    fn desktop_chrome_scales_layout_and_paint_within_the_existing_dib() {
+        let mut win =
+            Win32ChromeWindow::new_with_chrome_scale("Petal scale test", 1920, 720, false, 120)
+                .expect("create scaled window");
+        for (show_bookmarks, expected_height, buffer_height) in [(false, 90, 72), (true, 123, 98)] {
+            let model = sample_model(show_bookmarks, false);
+            let layout = win.render(&model).expect("render scaled chrome");
+            assert_eq!(win.content_bounds_px(show_bookmarks).1, expected_height);
+            assert_eq!(win.framebuffer_bytes(), 1920 * buffer_height * 4);
+
+            let state = win.state.borrow();
+            let geom = ChromeGeometry::compute(state.chrome_width(), show_bookmarks);
+            assert_eq!(
+                hit_test_chrome(
+                    &state,
+                    scale_px_for_dpi(geom.menu_btn.center_x(), 120),
+                    scale_px_for_dpi(geom.menu_btn.center_y(), 120),
+                ),
+                Some(ChromeHover::MenuButton)
+            );
+
+            state.paint_strip_band(
+                &model,
+                &layout,
+                &geom,
+                to_i32(state.strip_height_px).expect("band height"),
+            );
+            unsafe { GdiFlush() };
+            let bits = unsafe { std::slice::from_raw_parts(state.dib_bits, state.dib_bytes) };
+            let last_row = (expected_height as usize - buffer_height - 1) * 1920 * 4;
+            assert_eq!(&bits[last_row..last_row + 3], &[0x28, 0x22, 0x22]);
+        }
+    }
+
+    #[test]
+    fn caption_buttons_resize_without_reentrant_borrow() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
+
+        let mut win = Win32ChromeWindow::new("Petal Caption Test", 1000, 700, false)
+            .expect("create test window");
+        let geom = ChromeGeometry::compute(1000, false);
+        for maximized in [true, false] {
+            queue_click(win.hwnd, &win.state, geom.max_btn.center_x(), 16);
+            assert_eq!(unsafe { IsZoomed(win.hwnd) } != 0, maximized);
+            assert!(win.drain_commands().contains(&UiCommand::Resize));
+        }
+        queue_click(win.hwnd, &win.state, geom.min_btn.center_x(), 16);
+        assert_ne!(unsafe { IsIconic(win.hwnd) }, 0);
+        assert!(win.drain_commands().contains(&UiCommand::Resize));
+    }
+
+    #[test]
     fn win32_rebuild_strip_dib_rejects_overflow_without_leaking_or_destroying_active_dib() {
         let mut win = Win32ChromeWindow::new("Petal DIB Overflow Guard", 1280, 720, false)
             .expect("hidden Win32ChromeWindow should create cleanly");
@@ -3119,7 +3319,10 @@ mod tests {
             assert_eq!(px_at(600, 16), [0x09, 0x09, 0x0B]);
             let active = layout.visible_tabs.iter().find(|t| t.is_active).unwrap();
             assert_eq!(px_at((active.x_px + 60) as usize, 8), [0x24, 0x24, 0x29]);
-            assert_eq!(px_at(500, 37), [0x12, 0x12, 0x15]);
+            assert_eq!(
+                px_at(500, geom.omnibox_rect.y1 as usize - 1),
+                [0x12, 0x12, 0x15]
+            );
             assert_eq!(px_at(500, 97), [0x22, 0x22, 0x28]);
 
             let omni_mid_x = geom.omnibox_rect.center_x() as usize;

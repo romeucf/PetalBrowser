@@ -18,6 +18,8 @@ pub struct PixelCanvas<'a> {
     bits: &'a mut [u8],
     width: i32,
     height: i32,
+    scale: f32,
+    y_offset: f32,
 }
 
 impl<'a> PixelCanvas<'a> {
@@ -27,16 +29,35 @@ impl<'a> PixelCanvas<'a> {
             bits,
             width: i32::try_from(width).unwrap_or(0),
             height: i32::try_from(height).unwrap_or(0),
+            scale: 1.0,
+            y_offset: 0.0,
         }
+    }
+
+    // Each band renders the same logical coordinates, clipped to its portion of the bitmap.
+    #[cfg(windows)]
+    pub(crate) fn set_transform(&mut self, scale: f32, band_top: i32) {
+        self.scale = scale;
+        self.y_offset = -(band_top as f32);
     }
 
     /// Fills the entire canvas with an opaque `0xRRGGBB` color.
     pub fn clear(&mut self, rgb: RgbHex) {
-        self.fill_rect(0, 0, self.width, self.height, rgb);
+        self.fill_device_rect(0, 0, self.width, self.height, rgb);
     }
 
     /// Fills an opaque axis-aligned rectangle `[x1, x2) x [y1, y2)`.
     pub fn fill_rect(&mut self, x1: i32, y1: i32, x2: i32, y2: i32, rgb: RgbHex) {
+        self.fill_device_rect(
+            (x1 as f32 * self.scale).round() as i32,
+            (y1 as f32 * self.scale + self.y_offset).round() as i32,
+            (x2 as f32 * self.scale).round() as i32,
+            (y2 as f32 * self.scale + self.y_offset).round() as i32,
+            rgb,
+        );
+    }
+
+    fn fill_device_rect(&mut self, x1: i32, y1: i32, x2: i32, y2: i32, rgb: RgbHex) {
         let sx1 = x1.max(0);
         let sy1 = y1.max(0);
         let sx2 = x2.min(self.width);
@@ -107,6 +128,12 @@ impl<'a> PixelCanvas<'a> {
         rgb: RgbHex,
         alpha: u8,
     ) {
+        let (x1, x2) = (x1 * self.scale, x2 * self.scale);
+        let (y1, y2) = (
+            y1 * self.scale + self.y_offset,
+            y2 * self.scale + self.y_offset,
+        );
+        let radius = radius * self.scale;
         if x2 <= x1 || y2 <= y1 || alpha == 0 {
             return;
         }
@@ -153,6 +180,13 @@ impl<'a> PixelCanvas<'a> {
         rgb: RgbHex,
         alpha: u8,
     ) {
+        let (x1, x2) = (x1 * self.scale, x2 * self.scale);
+        let (y1, y2) = (
+            y1 * self.scale + self.y_offset,
+            y2 * self.scale + self.y_offset,
+        );
+        let radius = radius * self.scale;
+        let stroke_width = stroke_width * self.scale;
         if x2 <= x1 || y2 <= y1 || stroke_width <= 0.0 || alpha == 0 {
             return;
         }
@@ -192,6 +226,9 @@ impl<'a> PixelCanvas<'a> {
 
     /// Draws an anti-aliased filled circle centered at `(cx, cy)`.
     pub fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, rgb: RgbHex, alpha: u8) {
+        let cx = cx * self.scale;
+        let cy = cy * self.scale + self.y_offset;
+        let radius = radius * self.scale;
         if radius <= 0.0 || alpha == 0 {
             return;
         }
@@ -225,6 +262,10 @@ impl<'a> PixelCanvas<'a> {
         rgb: RgbHex,
         alpha: u8,
     ) {
+        let cx = cx * self.scale;
+        let cy = cy * self.scale + self.y_offset;
+        let radius = radius * self.scale;
+        let stroke_width = stroke_width * self.scale;
         if radius <= 0.0 || stroke_width <= 0.0 || alpha == 0 {
             return;
         }
@@ -262,6 +303,12 @@ impl<'a> PixelCanvas<'a> {
         rgb: RgbHex,
         alpha: u8,
     ) {
+        let (x0, x1) = (x0 * self.scale, x1 * self.scale);
+        let (y0, y1) = (
+            y0 * self.scale + self.y_offset,
+            y1 * self.scale + self.y_offset,
+        );
+        let stroke_width = stroke_width * self.scale;
         if stroke_width <= 0.0 || alpha == 0 {
             return;
         }
@@ -328,22 +375,20 @@ impl<'a> PixelCanvas<'a> {
 
     /// Alpha-blends a 16x16 `RGBA8` favicon buffer (`1024` bytes) at `(dst_x, dst_y)`.
     pub fn blit_rgba_16x16(&mut self, dst_x: i32, dst_y: i32, rgba: &[u8; 1024]) {
-        for row in 0..16_i32 {
-            let py = dst_y + row;
-            if py < 0 || py >= self.height {
-                continue;
-            }
-            for col in 0..16_i32 {
-                let px = dst_x + col;
-                if px < 0 || px >= self.width {
-                    continue;
-                }
-                let src_idx = ((row * 16 + col) * 4) as usize;
-                let r = rgba[src_idx];
-                let g = rgba[src_idx + 1];
-                let b = rgba[src_idx + 2];
-                let a = rgba[src_idx + 3];
-                self.blend_pixel(px, py, r, g, b, a);
+        let left = (dst_x as f32 * self.scale).round() as i32;
+        let top = (dst_y as f32 * self.scale + self.y_offset).round() as i32;
+        let side = (16.0 * self.scale).round() as i32;
+        for row in 0..side {
+            for col in 0..side {
+                let src_idx = ((row * 16 / side * 16 + col * 16 / side) * 4) as usize;
+                self.blend_pixel(
+                    left + col,
+                    top + row,
+                    rgba[src_idx],
+                    rgba[src_idx + 1],
+                    rgba[src_idx + 2],
+                    rgba[src_idx + 3],
+                );
             }
         }
     }

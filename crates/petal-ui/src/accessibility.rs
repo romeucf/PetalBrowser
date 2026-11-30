@@ -33,6 +33,7 @@ pub(crate) struct Snapshot {
     pub(crate) ring: FocusRing,
     pub(crate) width: u32,
     pub(crate) height: u32,
+    pub(crate) chrome_dpi: u32,
 }
 
 impl Snapshot {
@@ -40,8 +41,12 @@ impl Snapshot {
         let right = f64::from(self.width);
         let bottom = f64::from(self.height);
         let bookmarks = self.ring.contains(FocusTarget::Bookmarks);
-        let geom = crate::theme::ChromeGeometry::compute(self.width, bookmarks);
-        let chrome_bottom = f64::from(geom.total_height_px);
+        let dpi = self.chrome_dpi.max(96);
+        let logical_width = u32::try_from((u64::from(self.width) * 96).div_ceil(u64::from(dpi)))
+            .unwrap_or(self.width);
+        let geom = crate::theme::ChromeGeometry::compute(logical_width, bookmarks);
+        let pixels = |logical: u32| (f64::from(logical) * f64::from(dpi) / 96.0).round();
+        let chrome_bottom = pixels(geom.total_height_px);
         let omni = geom.omnibox_rect;
         let mut nodes = Vec::with_capacity(5);
         let mut children = Vec::with_capacity(4);
@@ -50,24 +55,34 @@ impl Snapshot {
                 FocusTarget::Tabs,
                 Role::TabList,
                 "Tabs",
-                Rect::new(0.0, 0.0, right, 36.0),
+                Rect::new(
+                    0.0,
+                    0.0,
+                    right,
+                    pixels(crate::theme::TAB_STRIP_ROW_HEIGHT_PX),
+                ),
             ),
             (
                 FocusTarget::Address,
                 Role::TextInput,
                 "Address bar",
                 Rect::new(
-                    f64::from(omni.x1),
-                    f64::from(omni.y1),
-                    f64::from(omni.x2),
-                    f64::from(omni.y2),
+                    pixels(omni.x1),
+                    pixels(omni.y1),
+                    pixels(omni.x2),
+                    pixels(omni.y2),
                 ),
             ),
             (
                 FocusTarget::Bookmarks,
                 Role::Toolbar,
                 "Bookmarks bar",
-                Rect::new(0.0, 72.0, right, 98.0),
+                Rect::new(
+                    0.0,
+                    pixels(crate::CHROME_STRIP_HEIGHT_PX),
+                    right,
+                    chrome_bottom,
+                ),
             ),
             (
                 FocusTarget::Web,
@@ -371,6 +386,7 @@ impl HostedAccessibility {
             snapshot: Snapshot {
                 width,
                 height,
+                chrome_dpi: 96,
                 ..Snapshot::default()
             },
             ..Self::default()

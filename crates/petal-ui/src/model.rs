@@ -27,7 +27,7 @@ pub const GROUP_PILL_WIDTH_PX: u32 = 88;
 pub const MIN_TAB_WIDTH_PX: u32 = 96;
 
 /// Maximum width in pixels of a normal (unpinned) tab slot.
-pub const MAX_TAB_WIDTH_PX: u32 = 220;
+pub const MAX_TAB_WIDTH_PX: u32 = 260;
 
 /// Byte size of a strictly 16x16 `RGBA8` favicon buffer (`16 * 16 * 4 = 1024` bytes).
 pub const FAVICON_RGBA_BYTES: usize = 16 * 16 * 4;

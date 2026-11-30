@@ -1,6 +1,8 @@
 use super::{
-    SharedWindowState, Win32ChromeWindow, create_segoe_font, to_i32, translate_accelerator,
+    DESKTOP_CHROME_SCALE_DPI, SharedWindowState, Win32ChromeWindow, chrome_logical_width,
+    scale_px_for_dpi, to_i32, translate_accelerator,
 };
+use crate::CHROME_STRIP_HEIGHT_PX;
 use crate::theme::ChromeGeometry;
 use crate::{NativeWindowChrome, UiCommand, UiError};
 use std::{
@@ -17,9 +19,9 @@ use windows_sys::Win32::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
             CreateWindowExW, DispatchMessageW, ES_AUTOHSCROLL, GetClientRect, GetMessageW,
-            GetParent, GetWindowTextLengthW, GetWindowTextW, MB_ICONERROR, MB_OK, MSG, MessageBoxW,
-            MoveWindow, PostMessageW, SendMessageW, SetWindowTextW, TranslateMessage, WM_CHAR,
-            WM_KEYDOWN, WM_SETFONT, WM_SYSKEYDOWN, WS_CHILD, WS_VISIBLE,
+            GetParent, GetWindowTextLengthW, GetWindowTextW, MSG, MoveWindow, PostMessageW,
+            SendMessageW, SetWindowTextW, TranslateMessage, WM_CHAR, WM_KEYDOWN, WM_PASTE,
+            WM_SETFONT, WM_SYSKEYDOWN, WS_CHILD, WS_VISIBLE,
         },
     },
 };
@@ -30,17 +32,24 @@ const EM_SETCUEBANNER: u32 = 0x1501;
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
-/// Displays a native error dialog.
-pub fn show_error(message: &str) {
-    unsafe {
-        MessageBoxW(
-            ptr::null_mut(),
-            wide(message).as_ptr(),
-            wide("Petal Browser").as_ptr(),
-            MB_OK | MB_ICONERROR,
-        );
-    }
+/// Reuses the launching terminal for explicit command-line invocations, when available.
+pub fn attach_parent_console() {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+
+    // SAFETY: The Win32 call attaches this process to an existing console if there is one.
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
 }
+
+fn address_bounds(width_px: u32) -> (i32, i32, i32, i32) {
+    let logical_width = chrome_logical_width(width_px, DESKTOP_CHROME_SCALE_DPI);
+    let edit = ChromeGeometry::compute(logical_width, false).omnibox_edit_rect;
+    let scale =
+        |value| to_i32(scale_px_for_dpi(value, DESKTOP_CHROME_SCALE_DPI)).unwrap_or_default();
+    let x = scale(edit.x1);
+    let y = scale(edit.y1);
+    (x, y, scale(edit.x2) - x, scale(edit.y2) - y)
+}
+
 /// Interactive Win32 window with a native single-line dark omnibox editor.
 pub struct DesktopChrome {
     /// CPU-rendered tabs and native child content surface.
@@ -53,13 +62,14 @@ pub struct DesktopChrome {
 impl DesktopChrome {
     /// Creates the frameless window and its borderless dark omnibox editor on the current thread.
     pub fn open() -> Result<Self, UiError> {
-        let window = Win32ChromeWindow::new("Petal Browser", 1100, 760, true)?;
-        let geom = ChromeGeometry::compute(1100, false);
-        let er = geom.omnibox_edit_rect;
-        let edit_x = to_i32(er.x1).unwrap_or(168);
-        let edit_y = to_i32(er.y1).unwrap_or(46);
-        let edit_w = to_i32(er.width().max(40)).unwrap_or(780);
-        let edit_h = to_i32(er.height().max(16)).unwrap_or(17);
+        let window = Win32ChromeWindow::new_with_chrome_scale(
+            "Petal Browser",
+            1100,
+            760,
+            true,
+            DESKTOP_CHROME_SCALE_DPI,
+        )?;
+        let (edit_x, edit_y, edit_w, edit_h) = address_bounds(1100);
 
         let edit = unsafe {
             CreateWindowExW(
@@ -86,9 +96,7 @@ impl DesktopChrome {
         {
             let mut state = window.state.borrow_mut();
             state.omnibox_hwnd = edit;
-            if state.ui_font.is_null() {
-                state.ui_font = create_segoe_font(-13);
-            }
+            state.ensure_fonts_and_brushes();
             let font = state.ui_font;
             drop(state);
             if !font.is_null() {
@@ -203,25 +211,26 @@ impl DesktopChrome {
         unsafe {
             GetClientRect(self.window.hwnd, &raw mut r);
         }
-        if r.right <= 0 || r.bottom < 72 {
+        if r.right <= 0
+            || r.bottom
+                < to_i32(scale_px_for_dpi(
+                    CHROME_STRIP_HEIGHT_PX,
+                    DESKTOP_CHROME_SCALE_DPI,
+                ))?
+        {
             return Ok(());
         }
         let width_px = r.right.unsigned_abs();
-        let geom = ChromeGeometry::compute(width_px, self.window.last_show_bookmarks_bar);
-        let er = geom.omnibox_edit_rect;
-        unsafe {
-            MoveWindow(
-                self.edit,
-                to_i32(er.x1).unwrap_or(168),
-                to_i32(er.y1).unwrap_or(46),
-                to_i32(er.width().max(16)).unwrap_or(16),
-                to_i32(er.height().max(16)).unwrap_or(17),
-                1,
-            );
-        }
+        let (x, y, width, height) = address_bounds(width_px);
+        unsafe { MoveWindow(self.edit, x, y, width, height, 1) };
         self.window
             .set_viewport_size(width_px, r.bottom.unsigned_abs())
     }
+    /// Reports an address edit made by the user since the previous dispatch.
+    pub fn take_address_edit(&self) -> bool {
+        std::mem::take(&mut self.window.state.borrow_mut().address_edited)
+    }
+
     /// Blocks for one message and translates native editor submissions into chrome commands.
     pub fn dispatch(&mut self) -> Result<bool, UiError> {
         let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -325,6 +334,12 @@ unsafe extern "system" fn address_proc(
         return 0;
     }
     // SAFETY: The arguments are unchanged from the native subclass callback.
+    if message == WM_PASTE || (message == WM_CHAR && key >= 0x20) {
+        // SAFETY: The subclass is removed before the owning window releases this Rc.
+        unsafe { &*(state_ptr as *const RefCell<SharedWindowState>) }
+            .borrow_mut()
+            .address_edited = true;
+    }
     unsafe { DefSubclassProc(edit, message, key, flags) }
 }
 

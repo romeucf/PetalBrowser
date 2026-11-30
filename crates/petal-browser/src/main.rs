@@ -1,5 +1,7 @@
 //! `petal-browser` executable entrypoint with single `#[global_allocator]` registration.
 
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 #[cfg(windows)]
 mod desktop;
 
@@ -13,12 +15,18 @@ use petal_browser::run_default_bootstrap;
 static GLOBAL_ALLOCATOR: PetalAllocator = PetalAllocator;
 
 fn main() -> ExitCode {
-    match parse_args(std::env::args().skip(1)) {
+    let action = parse_args(std::env::args().skip(1));
+    #[cfg(windows)]
+    if !matches!(action, Ok(CliAction::Browse)) {
+        petal_ui::platform::win32::attach_parent_console();
+    }
+
+    match action {
         #[cfg(windows)]
         Ok(CliAction::Browse) => match desktop::run() {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                petal_ui::platform::win32::show_error(&e.to_string());
+                eprintln!("petal-browser: {e}");
                 ExitCode::FAILURE
             }
         },

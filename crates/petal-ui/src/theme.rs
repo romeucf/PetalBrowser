@@ -59,28 +59,29 @@ pub const TAB_STRIP_ROW_HEIGHT_PX: u32 = 36;
 pub const TOOLBAR_ROW_HEIGHT_PX: u32 = CHROME_STRIP_HEIGHT_PX - TAB_STRIP_ROW_HEIGHT_PX;
 
 /// Vertical margin inside Row 1 above and below floating pill tabs.
-pub const TAB_PILL_VERTICAL_MARGIN_PX: u32 = 4;
+pub const TAB_PILL_VERTICAL_MARGIN_PX: u32 = 2;
 
 /// Corner radius for floating pill tabs.
-pub const TAB_PILL_RADIUS_PX: f32 = 8.0;
+pub const TAB_PILL_RADIUS_PX: f32 = 10.0;
 
 /// Corner radius for the omnibox pill.
-pub const OMNIBOX_RADIUS_PX: f32 = 9.0;
+pub const OMNIBOX_RADIUS_PX: f32 = 11.0;
 
-/// Corner radius for `28x28` icon hover pills.
+/// Corner radius for `32x32` icon hover pills.
 pub const ICON_BUTTON_RADIUS_PX: f32 = 6.0;
 
 /// Width reserved on the right edge of Row 1 for tab-list chevron and min/max/close buttons.
-pub const RIGHT_CONTROLS_WIDTH_PX: u32 = 160;
+pub const RIGHT_CONTROLS_WIDTH_PX: u32 =
+    CAPTION_BTN_WIDTH_PX * 2 + CLOSE_BTN_WIDTH_PX + 4 + ICON_BTN_SIZE_PX;
 
 /// Width of each caption control button (`Minimize`, `Maximize`).
-const CAPTION_BTN_WIDTH_PX: u32 = 42;
+const CAPTION_BTN_WIDTH_PX: u32 = 48;
 
 /// Width of the caption `Close` button.
-const CLOSE_BTN_WIDTH_PX: u32 = 44;
+const CLOSE_BTN_WIDTH_PX: u32 = 48;
 
-/// Size of standard square icon buttons (`28x28`).
-pub const ICON_BTN_SIZE_PX: u32 = 28;
+/// Size of standard square icon buttons (`32x32`).
+pub const ICON_BTN_SIZE_PX: u32 = 32;
 
 /// Axis-aligned integer rectangle in chrome coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -198,15 +199,19 @@ impl ChromeGeometry {
         let close_btn = RectPx::new(close_x1, 0, width_px, TAB_STRIP_ROW_HEIGHT_PX);
         let max_btn = RectPx::new(max_x1, 0, close_x1, TAB_STRIP_ROW_HEIGHT_PX);
         let min_btn = RectPx::new(min_x1, 0, max_x1, TAB_STRIP_ROW_HEIGHT_PX);
-        let tab_list_btn = RectPx::new(chev_x1, 4, chev_x2, 32);
+        let tab_list_btn = RectPx::new(chev_x1, 2, chev_x2, TAB_STRIP_ROW_HEIGHT_PX - 2);
 
         // Row 2 left navigation controls.
-        let btn_y1 = 40;
-        let btn_y2 = 68;
-        let back_btn = RectPx::new(8, btn_y1, 36, btn_y2);
-        let forward_btn = RectPx::new(40, btn_y1, 68, btn_y2);
-        let reload_btn = RectPx::new(72, btn_y1, 100, btn_y2);
-        let bookmark_star_btn = RectPx::new(104, btn_y1, 132, btn_y2);
+        let btn_y1 = TAB_STRIP_ROW_HEIGHT_PX + 2;
+        let btn_y2 = btn_y1 + ICON_BTN_SIZE_PX;
+        let nav_button = |column| {
+            let x = 8 + column * (ICON_BTN_SIZE_PX + 4);
+            RectPx::new(x, btn_y1, x + ICON_BTN_SIZE_PX, btn_y2)
+        };
+        let back_btn = nav_button(0_u32);
+        let forward_btn = nav_button(1);
+        let reload_btn = nav_button(2);
+        let bookmark_star_btn = nav_button(3);
 
         // Row 2 right utility cluster.
         let menu_x2 = width_px.saturating_sub(8);
@@ -221,24 +226,25 @@ impl ChromeGeometry {
         let extensions_btn = RectPx::new(ext_x1, btn_y1, ext_x2, btn_y2);
 
         // Row 2 center omnibox (flex-grow between star and right utility cluster).
-        let omnibox_x1 = 138_u32.min(ext_x1.saturating_sub(68));
+        let omnibox_x1 = (bookmark_star_btn.x2 + 6).min(ext_x1.saturating_sub(68));
         let omnibox_x2 = ext_x1.saturating_sub(8).max(omnibox_x1.saturating_add(64));
-        let omnibox_rect = RectPx::new(omnibox_x1, 39, omnibox_x2, 69);
+        let omnibox_rect = RectPx::new(omnibox_x1, btn_y1 - 1, omnibox_x2, btn_y2 + 1);
         let omnibox_left_icon_rect = RectPx::new(
             omnibox_x1.saturating_add(2),
-            40,
-            omnibox_x1.saturating_add(28).min(omnibox_x2),
-            68,
+            btn_y1,
+            omnibox_x1.saturating_add(32).min(omnibox_x2),
+            btn_y2,
         );
-        let shield_x1 = omnibox_x2.saturating_sub(30).max(omnibox_x1);
-        let omnibox_shield_btn = RectPx::new(shield_x1, 40, omnibox_x2.saturating_sub(2), 68);
-        let edit_x1 = omnibox_x1.saturating_add(30);
+        let shield_x1 = omnibox_x2.saturating_sub(34).max(omnibox_x1);
+        let omnibox_shield_btn =
+            RectPx::new(shield_x1, btn_y1, omnibox_x2.saturating_sub(2), btn_y2);
+        let edit_x1 = omnibox_left_icon_rect.x2.saturating_add(2);
         let edit_x2 = shield_x1.saturating_sub(4).max(edit_x1.saturating_add(16));
-        let omnibox_edit_rect = RectPx::new(edit_x1, 46, edit_x2, 63);
+        let omnibox_edit_rect = RectPx::new(edit_x1, btn_y1 + 5, edit_x2, btn_y2 - 5);
 
         // Row 3 bookmarks bar controls.
-        let bookmarks_apps_btn = RectPx::new(10, 74, 32, 94);
-        let bookmarks_divider_x = 38;
+        let bookmarks_apps_btn = RectPx::new(8, 73, 40, 97);
+        let bookmarks_divider_x = 46;
 
         Self {
             width_px,
@@ -282,7 +288,7 @@ impl ChromeGeometry {
             }
             out.push(BookmarkChipSlot {
                 tile_index: idx,
-                rect: RectPx::new(cursor_x, 74, chip_x2, 94),
+                rect: RectPx::new(cursor_x, 73, chip_x2, 97),
             });
             cursor_x = chip_x2.saturating_add(4);
         }
