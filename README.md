@@ -1,14 +1,37 @@
-# Petal Browser
+<p align="center">
+  <img src="Petal_logo.png" alt="Petal Browser logo" width="360">
+</p>
 
-Petal is a native Windows browser with a Rust control plane, CPU-rendered Win32 chrome, and Microsoft Edge WebView2 Evergreen for web content. The 1.0 candidate targets Windows 11 x64.
+<h1 align="center">Petal Browser</h1>
 
-## Build and run
+<p align="center">A lightweight, native browser for Windows 11.</p>
 
-Install the Rust MSVC toolchain, Windows SDK, and WebView2 Evergreen Runtime. From the repository root:
+## What is Petal?
 
-    cargo build --release --locked -p petal-browser
-    .\target\release\petal-browser.exe
+Petal keeps the browser interface small and uses Microsoft Edge WebView2 to render websites. The tab strip, address bar, Home, and Bookmarks are native Windows surfaces. Home and Bookmarks can open without starting a web renderer.
 
-Use Ctrl+L to enter a URL or search, Ctrl+T to open a tab, Ctrl+Tab to switch tabs, and Ctrl+Shift+N to open a private tab. Ctrl+Shift+K toggles keep-active on the current tab. Ctrl+Shift+B toggles Shields when a signed local filter bundle is installed.
+Petal stores browsing data in a local profile. It has no browser account, cloud sync, or built-in telemetry upload.
 
-See [release readiness](docs/RELEASE_READINESS_V1.0.0.md) for the candidate's status and [Windows packaging](docs/RELEASE_PACKAGING.md) for the release procedure.
+## Try Alpha 0.1
+
+Download the Windows x64 ZIP from [GitHub Releases](https://github.com/romeucf/PetalBrowser/releases/tag/v0.1.0-alpha.1), extract it, and run `petal-browser.exe`. You will need Windows 11 x64 and the Microsoft Edge WebView2 Evergreen Runtime.
+
+This early preview includes animated tab reordering and opening, local bookmarks, and private tabs. The portable executable is distributed without an Authenticode signature.
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+L | Focus the address bar |
+| Ctrl+T | Open a new tab |
+| Ctrl+Tab | Switch tabs |
+| Ctrl+Shift+N | Open a private tab |
+
+## Build from source
+
+Install the Rust MSVC toolchain, the Windows SDK, and the WebView2 Evergreen Runtime. From the repository root, run the following commands.
+
+```powershell
+cargo build --release --locked -p petal-browser
+.\target\release\petal-browser.exe
+```
+
+See the [project architecture](AGENTS.md) and [Windows packaging guide](docs/RELEASE_PACKAGING.md) for more details.
