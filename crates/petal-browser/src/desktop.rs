@@ -257,6 +257,7 @@ impl Browser {
                 self.tabs.activate_tab(id)?;
                 self.sync_visibility()?;
             }
+            UiCommand::ReorderTab { tab, index } => self.tabs.reorder_tab(tab, index)?,
             UiCommand::NextTab => {
                 if let Some(id) = self.tabs.next_tab() {
                     self.tabs.activate_tab(id)?;

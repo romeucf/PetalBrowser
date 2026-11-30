@@ -231,34 +231,35 @@ impl VirtualizedTabStrip {
         }
 
         for slot in &layout.visible_tabs {
-            let slot_end = slot.x_px.saturating_add(slot.width_px);
-            if x_px >= slot.x_px && x_px < slot_end {
-                if slot.is_pinned {
-                    if y_px < 12 && x_px < slot.x_px.saturating_add(12) {
-                        return Some(TabStripHit::PinToggle(slot.tab_id));
-                    }
-                    return Some(TabStripHit::Tab(slot.tab_id));
-                }
-
-                // Trailing close button region on normal tabs wide enough to show it.
-                if slot.width_px >= 48 && x_px >= slot_end.saturating_sub(20) {
-                    return Some(TabStripHit::CloseButton(slot.tab_id));
-                }
-
-                // Leading audio mute toggle region when tab has active/muted audio.
-                if slot.audio_state != AudioState::Silent
-                    && slot.width_px >= 64
-                    && x_px >= slot.x_px.saturating_add(4)
-                    && x_px < slot.x_px.saturating_add(22)
-                {
-                    return Some(TabStripHit::MuteToggle(slot.tab_id));
-                }
-
-                return Some(TabStripHit::Tab(slot.tab_id));
+            if let Some(hit) = slot.hit_test(slot.x_px, x_px, y_px) {
+                return Some(hit);
             }
         }
 
         None
+    }
+}
+
+impl VisibleTabSlot {
+    pub(crate) fn hit_test(self, origin: u32, x: u32, y: u32) -> Option<TabStripHit> {
+        let relative_x = x.checked_sub(origin)?;
+        if relative_x >= self.width_px || y >= TAB_ROW_HEIGHT_PX {
+            return None;
+        }
+        let id = self.tab_id;
+        Some(if self.is_pinned && y < 12 && relative_x < 12 {
+            TabStripHit::PinToggle(id)
+        } else if !self.is_pinned && self.width_px >= 48 && relative_x >= self.width_px - 20 {
+            TabStripHit::CloseButton(id)
+        } else if !self.is_pinned
+            && self.audio_state != AudioState::Silent
+            && self.width_px >= 64
+            && (4..22).contains(&relative_x)
+        {
+            TabStripHit::MuteToggle(id)
+        } else {
+            TabStripHit::Tab(id)
+        })
     }
 }
 

@@ -18,6 +18,8 @@ pub mod colors {
     pub const TOOLBAR_BG: RgbHex = 0x12_12_15;
     /// Active floating pill tab fill (`#242429`).
     pub const TAB_ACTIVE_FILL: RgbHex = 0x24_24_29;
+    /// Raised tab background while following the pointer.
+    pub const TAB_DRAG_FILL: RgbHex = 0x32_32_39;
     /// Hovered inactive tab pill fill (`#1A1A1F`).
     pub const TAB_HOVER_FILL: RgbHex = 0x1A_1A_1F;
     /// Omnibox inner background (`#08080A`).

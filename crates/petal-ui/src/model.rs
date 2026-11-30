@@ -166,6 +166,13 @@ pub enum UiCommand {
     ReopenClosedTab,
     /// Activate/focus the specified tab.
     SelectTab(TabId),
+    /// Move a tab to a zero-based index in strip order.
+    ReorderTab {
+        /// Tab being dragged.
+        tab: TabId,
+        /// Destination index within the current tab order.
+        index: usize,
+    },
     /// Cycle to the next tab in strip order.
     NextTab,
     /// Toggle pinned state for the specified tab.

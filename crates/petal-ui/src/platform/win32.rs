@@ -7,6 +7,7 @@
 mod branding;
 mod desktop;
 mod main_menu;
+mod tab_motion;
 pub use desktop::{DesktopChrome, attach_parent_console};
 
 use std::cell::RefCell;
@@ -16,6 +17,7 @@ use std::mem::{size_of, zeroed};
 use std::ptr;
 use std::rc::Rc;
 use std::sync::Once;
+use std::time::Instant;
 
 use petal_core::{ReloadMode, TabId, ThreadAffinityGuard};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -23,31 +25,33 @@ use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreateFontW,
     CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-    DrawFocusRect, DrawTextW, EndPaint, FF_SWISS, FW_NORMAL, FillRect, GdiFlush, HBITMAP, HBRUSH,
-    HDC, HFONT, HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, RGBQUAD, SRCCOPY,
-    ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor, SetViewportOrgEx,
-    TRANSPARENT,
+    DrawFocusRect, DrawTextW, EndPaint, ExcludeClipRect, FF_SWISS, FW_NORMAL, FillRect, GdiFlush,
+    HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, RGBQUAD,
+    RestoreDC, SRCCOPY, SaveDC, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    SetViewportOrgEx, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::Accessibility::NotifyWinEvent;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ADD,
-    VK_CONTROL, VK_ESCAPE, VK_F5, VK_F6, VK_F12, VK_MENU, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS,
-    VK_SHIFT, VK_SUBTRACT, VK_TAB,
+    GetCapture, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
+    TRACKMOUSEEVENT, TrackMouseEvent, VK_ADD, VK_CONTROL, VK_ESCAPE, VK_F5, VK_F6, VK_F12, VK_MENU,
+    VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_SHIFT, VK_SUBTRACT, VK_TAB,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, EVENT_OBJECT_SHOW, GWLP_USERDATA, GetWindowLongPtrW, GetWindowRect,
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, IDC_ARROW, IsZoomed, LoadCursorW, MF_CHECKED, MF_STRING, MoveWindow,
+    HTTOPRIGHT, IDC_ARROW, IsZoomed, KillTimer, LoadCursorW, MF_CHECKED, MF_STRING, MoveWindow,
     NCCALCSIZE_PARAMS, OBJID_CLIENT, PostMessageW, RegisterClassExW, SM_CXFRAME, SM_CXPADDEDBORDER,
-    SM_CYFRAME, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN, TrackPopupMenu, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_SIZE, WNDCLASSEXW,
-    WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    SM_CYFRAME, SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TPM_RETURNCMD,
+    TPM_RIGHTALIGN, TPM_TOPALIGN, TrackPopupMenu, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS,
+    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::NativeWindowChrome;
@@ -61,11 +65,13 @@ use crate::model::{
 };
 use crate::tab_strip::{
     NEW_TAB_BUTTON_WIDTH_PX, TAB_ROW_HEIGHT_PX, TabStripHit, TabStripLayout, VirtualizedTabStrip,
+    VisibleTabSlot,
 };
 use crate::theme::{
     self, BookmarkChipSlot, ChromeGeometry, ICON_BUTTON_RADIUS_PX, OMNIBOX_RADIUS_PX,
     RIGHT_CONTROLS_WIDTH_PX, RgbHex, TAB_PILL_RADIUS_PX, TAB_PILL_VERTICAL_MARGIN_PX, colors,
 };
+use tab_motion::{TabFrame, TabMotion};
 
 const DEFAULT_DPI: u32 = 96;
 const DESKTOP_CHROME_SCALE_DPI: u32 = 120;
@@ -86,6 +92,8 @@ const DT_LEFT_ELLIPSIS: u32 = 0x0000_8024;
 const EN_SETFOCUS_CODE: u32 = 0x0100;
 const EN_KILLFOCUS_CODE: u32 = 0x0200;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const TAB_FRAME_TIMER: usize = 0x5046;
+const TAB_FRAME_INTERVAL_MS: u32 = 16;
 
 static REGISTER_CLASS: Once = Once::new();
 const CLASS_NAME_UTF16: &[u16] = &[
@@ -142,6 +150,8 @@ struct SharedWindowState {
     commands: VecDeque<UiCommand>,
     last_layout: Option<TabStripLayout>,
     last_model: Option<ChromeViewModel>,
+    tab_motion: TabMotion,
+    tab_timer_armed: bool,
     bookmark_chips: Vec<BookmarkChipSlot>,
     active_tab: Option<TabId>,
     content_hwnd: HWND,
@@ -182,6 +192,8 @@ impl SharedWindowState {
             commands: VecDeque::new(),
             last_layout: None,
             last_model: None,
+            tab_motion: TabMotion::new(client_area_animations_enabled()),
+            tab_timer_armed: false,
             bookmark_chips: Vec::new(),
             active_tab: None,
             content_hwnd: ptr::null_mut(),
@@ -316,17 +328,35 @@ impl SharedWindowState {
         }
     }
 
-    fn repaint_from_cached(&mut self) {
+    fn repaint_from_cached(&self) {
         if self.chrome_scale_dpi != DEFAULT_DPI {
             return;
         }
-        let Some(model) = self.last_model.clone() else {
-            return;
-        };
-        let Some(layout) = self.last_layout.clone() else {
-            return;
-        };
-        self.paint_strip_to_dib(&model, &layout);
+        if let (Some(model), Some(layout)) = (&self.last_model, &self.last_layout) {
+            let geom = ChromeGeometry::compute(self.chrome_width(), model.show_bookmarks_bar);
+            self.paint_strip_band(model, layout, &geom, 0);
+        }
+    }
+
+    fn tab_hit(&self, x: u32, y: u32) -> Option<TabStripHit> {
+        let layout = self.last_layout.as_ref()?;
+        self.tab_motion.frame(layout, Instant::now()).hit_test(x, y)
+    }
+
+    fn sync_tab_timer(&mut self, hwnd: HWND) {
+        // SAFETY: This timer belongs to the current window and runs on the UI thread.
+        unsafe {
+            if self.tab_motion.has_frames() && !self.tab_timer_armed {
+                self.tab_timer_armed =
+                    SetTimer(hwnd, TAB_FRAME_TIMER, TAB_FRAME_INTERVAL_MS, None) != 0;
+                if !self.tab_timer_armed {
+                    self.tab_motion.clear_frames();
+                }
+            } else if !self.tab_motion.has_frames() && self.tab_timer_armed {
+                KillTimer(hwnd, TAB_FRAME_TIMER);
+                self.tab_timer_armed = false;
+            }
+        }
     }
 
     fn paint_strip_to_dib(&mut self, model: &ChromeViewModel, layout: &TabStripLayout) {
@@ -356,6 +386,7 @@ impl SharedWindowState {
             return;
         }
         let scale = self.chrome_scale_dpi as f32 / DEFAULT_DPI as f32;
+        let tabs = self.tab_motion.frame(layout, Instant::now());
 
         // Flush GDI access before writing into the same DIB from the CPU.
         unsafe { GdiFlush() };
@@ -367,7 +398,7 @@ impl SharedWindowState {
             &mut canvas,
             geom,
             model,
-            layout,
+            &tabs,
             &self.bookmark_chips,
             self.hovered,
             self.omnibox_focused,
@@ -383,7 +414,7 @@ impl SharedWindowState {
             self.small_font,
             geom,
             model,
-            layout,
+            &tabs,
             &self.bookmark_chips,
             self.omnibox_hwnd.is_null(),
             self.chrome_scale_dpi,
@@ -399,16 +430,15 @@ fn paint_chrome_text(
     small_font: HFONT,
     geom: &ChromeGeometry,
     model: &ChromeViewModel,
-    layout: &TabStripLayout,
+    tabs: &TabFrame<'_>,
     chips: &[BookmarkChipSlot],
     draw_omnibox_fallback: bool,
     scale_dpi: u32,
 ) {
+    let scale = |value: i32| {
+        to_i32(scale_px_for_dpi(value.unsigned_abs(), scale_dpi)).unwrap_or(value) * value.signum()
+    };
     let draw = |dc, text: &str, left: i32, top: i32, right: i32, bottom: i32, color| {
-        let scale = |value: i32| {
-            to_i32(scale_px_for_dpi(value.unsigned_abs(), scale_dpi)).unwrap_or(value)
-                * value.signum()
-        };
         draw_text_line(
             dc,
             text,
@@ -426,43 +456,7 @@ fn paint_chrome_text(
         unsafe { SelectObject(dc, ui_font.cast()) }
     };
 
-    for pill in &layout.visible_group_pills {
-        let label = model
-            .groups
-            .iter()
-            .find(|g| g.id == pill.group_id)
-            .map_or("Group", |g| g.label.as_str());
-        let x1 = to_i32(pill.x_px).unwrap_or(0);
-        let x2 = to_i32(pill.x_px.saturating_add(pill.width_px)).unwrap_or(x1);
-        draw(
-            dc,
-            label,
-            x1 + 10,
-            5,
-            x2 - 8,
-            31,
-            color_from_u32(colors::WHITE),
-        );
-    }
-
-    for slot in &layout.visible_tabs {
-        if slot.is_pinned {
-            continue;
-        }
-        if let Some(tab) = model.tabs.get(slot.tab_index) {
-            let x1 = to_i32(slot.x_px).unwrap_or(0);
-            let x2 = to_i32(slot.x_px.saturating_add(slot.width_px)).unwrap_or(x1);
-            let has_audio = slot.audio_state != AudioState::Silent && slot.width_px >= 64;
-            let text_left = x1 + if has_audio { 48 } else { 32 };
-            let text_right = (x2 - 26).max(text_left);
-            let fg = if slot.is_active {
-                color_from_u32(colors::TEXT_PRIMARY)
-            } else {
-                color_from_u32(colors::TEXT_SECONDARY)
-            };
-            draw(dc, &tab.title, text_left, 2, text_right, 34, fg);
-        }
-    }
+    paint_tab_labels(dc, model, tabs, scale, draw);
 
     if draw_omnibox_fallback {
         let r = geom.omnibox_edit_rect;
@@ -507,6 +501,94 @@ fn paint_chrome_text(
     if !old_font.is_null() {
         // SAFETY: Restoring previous font on `dc`.
         unsafe { SelectObject(dc, old_font) };
+    }
+}
+
+fn paint_tab_labels(
+    dc: HDC,
+    model: &ChromeViewModel,
+    tabs: &TabFrame<'_>,
+    scale: impl Fn(i32) -> i32,
+    draw: impl Fn(HDC, &str, i32, i32, i32, i32, COLORREF),
+) {
+    let foreground_id = tabs.foreground();
+    let foreground = tabs
+        .layout
+        .visible_tabs
+        .iter()
+        .find(|slot| Some(slot.tab_id) == foreground_id);
+    let saved_dc = foreground.map_or(0, |slot| {
+        let x = tabs.visual(slot).x;
+        // SAFETY: Temporarily clip background labels where the floating tab covers them.
+        unsafe {
+            let saved = SaveDC(dc);
+            if saved != 0 {
+                ExcludeClipRect(
+                    dc,
+                    scale(x + 3),
+                    0,
+                    scale(x + to_i32(slot.width_px).unwrap_or(0) - 1),
+                    scale(36),
+                );
+            }
+            saved
+        }
+    });
+    for pill in &tabs.layout.visible_group_pills {
+        let label = model
+            .groups
+            .iter()
+            .find(|g| g.id == pill.group_id)
+            .map_or("Group", |g| g.label.as_str());
+        let x1 = to_i32(pill.x_px).unwrap_or(0);
+        let x2 = to_i32(pill.x_px.saturating_add(pill.width_px)).unwrap_or(x1);
+        draw(
+            dc,
+            label,
+            x1 + 10,
+            5,
+            x2 - 8,
+            31,
+            color_from_u32(colors::WHITE),
+        );
+    }
+
+    let draw_tab = |slot: &VisibleTabSlot| {
+        if !slot.is_pinned
+            && let Some(tab) = model.tabs.get(slot.tab_index)
+        {
+            let visual = tabs.visual(slot);
+            let x2 = visual.x + to_i32(slot.width_px).unwrap_or(0);
+            let has_audio = slot.audio_state != AudioState::Silent && slot.width_px >= 64;
+            let text_left = visual.x + if has_audio { 48 } else { 32 };
+            let text_right = (x2 - 26).max(text_left);
+            let fg = if slot.is_active {
+                color_from_u32(colors::TEXT_PRIMARY)
+            } else {
+                color_from_u32(colors::TEXT_SECONDARY)
+            };
+            draw(
+                dc,
+                &tab.title,
+                text_left,
+                2 + visual.y_offset,
+                text_right,
+                34 + visual.y_offset,
+                fg,
+            );
+        }
+    };
+    for slot in &tabs.layout.visible_tabs {
+        if Some(slot.tab_id) != foreground_id {
+            draw_tab(slot);
+        }
+    }
+    if saved_dc != 0 {
+        // SAFETY: Restore the matching saved DC before drawing the foreground title.
+        unsafe { RestoreDC(dc, saved_dc) };
+    }
+    if let Some(slot) = foreground {
+        draw_tab(slot);
     }
 }
 
@@ -743,10 +825,7 @@ impl Win32ChromeWindow {
         let mut state = self.state.borrow_mut();
         let x_px = chrome_logical_px(x_px, state.chrome_scale_dpi);
         let y_px = chrome_logical_px(y_px, state.chrome_scale_dpi);
-        let hit = state
-            .last_layout
-            .as_ref()
-            .and_then(|layout| VirtualizedTabStrip::new().hit_test(layout, x_px, y_px));
+        let hit = state.tab_hit(x_px, y_px);
         if let Some(target) = hit {
             state.commands.push_back(command_for_hit(target));
         }
@@ -978,6 +1057,22 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
         let active_tab = model.tabs.iter().find(|t| t.is_active).map(|t| t.id);
         let events = {
             let mut state = self.state.borrow_mut();
+            let SharedWindowState {
+                last_layout,
+                last_model,
+                tab_motion,
+                ..
+            } = &mut *state;
+            if let Some(previous) = last_layout {
+                let opened = active_tab.filter(|id| {
+                    last_model.as_ref().is_some_and(|old| {
+                        old.tabs.len() < model.tabs.len()
+                            && !old.tabs.iter().any(|tab| tab.id == *id)
+                    })
+                });
+                tab_motion.sync_layout(previous, &layout, opened, Instant::now());
+            }
+            state.sync_tab_timer(self.hwnd);
             state.last_layout = Some(layout.clone());
             state.last_model = Some(model.clone());
             state.active_tab = active_tab;
@@ -1073,6 +1168,8 @@ impl Drop for Win32ChromeWindow {
         self.guard.assert_same_thread();
         {
             let mut state = self.state.borrow_mut();
+            state.tab_motion.clear_frames();
+            state.sync_tab_timer(self.hwnd);
             state.access.deactivate();
             state.release_cached_resources();
         }
@@ -1429,11 +1526,7 @@ fn hit_test_chrome(state: &SharedWindowState, x: u32, y: u32) -> Option<ChromeHo
         if geom.tab_list_btn.contains(x, y) {
             return Some(ChromeHover::TabListButton);
         }
-        if let Some(hit) = state
-            .last_layout
-            .as_ref()
-            .and_then(|layout| VirtualizedTabStrip::new().hit_test(layout, x, y))
-        {
+        if let Some(hit) = state.tab_hit(x, y) {
             return Some(match hit {
                 TabStripHit::CloseButton(id) => ChromeHover::CloseTab(id),
                 TabStripHit::Tab(id) | TabStripHit::PinToggle(id) | TabStripHit::MuteToggle(id) => {
@@ -1478,6 +1571,109 @@ fn hit_test_chrome(state: &SharedWindowState, x: u32, y: u32) -> Option<ChromeHo
         }
     }
     None
+}
+
+fn client_area_animations_enabled() -> bool {
+    let mut enabled = 0_i32;
+    // SAFETY: SPI_GETCLIENTAREAANIMATION writes a Win32 BOOL to the supplied buffer.
+    unsafe {
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut enabled).cast(), 0) != 0
+            && enabled != 0
+    }
+}
+
+fn repaint_tab_row(hwnd: HWND, state: &SharedWindowState) {
+    state.repaint_from_cached();
+    let rect = RECT {
+        left: 0,
+        top: 0,
+        right: to_i32(state.strip_width_px).unwrap_or(0),
+        bottom: to_i32(scale_px_for_dpi(TAB_ROW_HEIGHT_PX, state.chrome_scale_dpi)).unwrap_or(0),
+    };
+    // SAFETY: Invalidate only the tab row on the owning HWND.
+    unsafe { InvalidateRect(hwnd, &raw const rect, 0) };
+}
+
+fn press_tab(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, x: i32, y: i32) -> bool {
+    let mut state = state_cell.borrow_mut();
+    let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) else {
+        return false;
+    };
+    let dpi = state.chrome_scale_dpi;
+    let (x, y) = (chrome_logical_px(x, dpi), chrome_logical_px(y, dpi));
+    let Some(layout) = &state.last_layout else {
+        return false;
+    };
+    if x >= state.chrome_width().saturating_sub(RIGHT_CONTROLS_WIDTH_PX) {
+        return false;
+    }
+    let frame = state.tab_motion.frame(layout, Instant::now());
+    if let Some(TabStripHit::Tab(id)) = frame.hit_test(x, y)
+        && let Some(slot) = layout
+            .visible_tabs
+            .iter()
+            .find(|slot| slot.tab_id == id)
+            .copied()
+    {
+        let drawn = frame.visual(&slot).x;
+        state.tab_motion.press(&slot, to_i32(x).unwrap_or(0), drawn);
+        drop(state);
+        // SAFETY: Capture can send messages synchronously, so release the state borrow first.
+        unsafe { SetCapture(hwnd) };
+        true
+    } else {
+        false
+    }
+}
+
+fn move_tab_pointer(state: &mut SharedWindowState, x: i32) {
+    let x = to_i32(chrome_logical_px(x.unsigned_abs(), state.chrome_scale_dpi)).unwrap_or(0)
+        * x.signum();
+    if let Some(layout) = &state.last_layout
+        && let Some((tab, index)) = state.tab_motion.move_pointer(layout, x)
+    {
+        state
+            .commands
+            .push_back(UiCommand::ReorderTab { tab, index });
+    }
+}
+
+fn finish_tab_press(
+    hwnd: HWND,
+    state_cell: &RefCell<SharedWindowState>,
+    release: Option<(i32, i32)>,
+) -> bool {
+    let mut state = state_cell.borrow_mut();
+    if state.tab_motion.drag.is_none() {
+        return false;
+    }
+    if let Some((x, _)) = release {
+        move_tab_pointer(&mut state, x);
+    }
+    let SharedWindowState {
+        last_layout,
+        tab_motion,
+        ..
+    } = &mut *state;
+    let clicked = last_layout
+        .as_ref()
+        .and_then(|layout| tab_motion.finish_drag(layout, Instant::now()));
+    if let (Some(id), Some((x, y))) = (clicked, release)
+        && let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y))
+        && hit_test_chrome(&state, x, y) == Some(ChromeHover::Tab(id))
+    {
+        state.commands.push_back(UiCommand::SelectTab(id));
+    }
+    state.sync_tab_timer(hwnd);
+    repaint_tab_row(hwnd, &state);
+    drop(state);
+    // SAFETY: Release only capture owned by this window after dropping the state borrow.
+    unsafe {
+        if GetCapture() == hwnd {
+            ReleaseCapture();
+        }
+    }
+    true
 }
 
 #[inline]
@@ -1552,11 +1748,7 @@ fn nc_client_or_caption(
             || geom.max_btn.contains(cx, cy)
             || geom.close_btn.contains(cx, cy)
             || geom.tab_list_btn.contains(cx, cy)
-            || state
-                .last_layout
-                .as_ref()
-                .and_then(|layout| VirtualizedTabStrip::new().hit_test(layout, cx, cy))
-                .is_some();
+            || state.tab_hit(cx, cy).is_some();
         if over_control {
             ht_lresult(HTCLIENT)
         } else {
@@ -1594,11 +1786,7 @@ fn handle_row1_click(
     } else if geom.tab_list_btn.contains(x, y) {
         ClickAction::TabList(geom.tab_list_btn.x2, geom.tab_list_btn.y2)
     } else {
-        if let Some(hit) = state
-            .last_layout
-            .as_ref()
-            .and_then(|layout| VirtualizedTabStrip::new().hit_test(layout, x, y))
-        {
+        if let Some(hit) = state.tab_hit(x, y) {
             state.commands.push_back(command_for_hit(hit));
         }
         ClickAction::None
@@ -1812,6 +2000,22 @@ unsafe fn handle_wm_nccalcsize(hwnd: HWND, lparam: LPARAM) -> LRESULT {
 }
 
 unsafe fn handle_wm_mousemove(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, lparam: LPARAM) {
+    {
+        let mut state = state_cell.borrow_mut();
+        if state.tab_motion.drag.is_some() {
+            move_tab_pointer(&mut state, unpack_signed_coord(lparam));
+            if state
+                .tab_motion
+                .drag
+                .as_ref()
+                .is_some_and(|drag| drag.started)
+            {
+                state.hovered = None;
+                repaint_tab_row(hwnd, &state);
+            }
+            return;
+        }
+    }
     let x = u32::try_from(lparam & 0xFFFF).unwrap_or(0);
     let y = u32::try_from((lparam >> 16) & 0xFFFF).unwrap_or(0);
     let (needs_repaint, need_track) = {
@@ -1914,7 +2118,9 @@ unsafe fn handle_wm_paint(hwnd: HWND, state_ptr: *const RefCell<SharedWindowStat
                     }
                 }
             }
-            if state.showing_native_home {
+            if state.showing_native_home
+                && ps.rcPaint.bottom > to_i32(state.chrome_height()).unwrap_or(0)
+            {
                 paint_native_home_cpu(hdc, &state);
             }
         }
@@ -2005,6 +2211,62 @@ unsafe fn handle_wm_mouseleave(hwnd: HWND, state_cell: &RefCell<SharedWindowStat
     }
 }
 
+fn handle_tab_input(
+    hwnd: HWND,
+    state: &RefCell<SharedWindowState>,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<LRESULT> {
+    Some(match msg {
+        WM_LBUTTONDOWN
+            if press_tab(
+                hwnd,
+                state,
+                unpack_signed_coord(lparam),
+                unpack_signed_coord(lparam >> 16),
+            ) =>
+        {
+            0
+        }
+        WM_LBUTTONUP => {
+            let x = unpack_signed_coord(lparam);
+            let y = unpack_signed_coord(lparam >> 16);
+            if !finish_tab_press(hwnd, state, Some((x, y)))
+                && let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y))
+            {
+                queue_click(hwnd, state, x, y);
+            }
+            0
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            finish_tab_press(hwnd, state, None);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_TIMER if wparam == TAB_FRAME_TIMER => {
+            let mut state = state.borrow_mut();
+            if state.tab_timer_armed {
+                state.tab_motion.advance(Instant::now());
+                state.sync_tab_timer(hwnd);
+                repaint_tab_row(hwnd, &state);
+            }
+            0
+        }
+        WM_SETTINGCHANGE => {
+            let enabled = client_area_animations_enabled();
+            let mut state = state.borrow_mut();
+            state.tab_motion.enabled = enabled;
+            if !enabled {
+                state.tab_motion.clear_frames();
+                state.sync_tab_timer(hwnd);
+                repaint_tab_row(hwnd, &state);
+            }
+            0
+        }
+        _ => return None,
+    })
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -2024,6 +2286,9 @@ unsafe extern "system" fn wnd_proc(
         // SAFETY: Windows supplies the item structures for these owner-draw messages.
         if let Some(result) = unsafe { main_menu::handle_message(hwnd, state, msg, wparam, lparam) }
         {
+            return result;
+        }
+        if let Some(result) = handle_tab_input(hwnd, state, msg, wparam, lparam) {
             return result;
         }
     }
@@ -2090,15 +2355,6 @@ unsafe extern "system" fn wnd_proc(
             unsafe { handle_wm_paint(hwnd, state_ptr) };
             0
         }
-        WM_LBUTTONUP => {
-            if !state_ptr.is_null() {
-                let x = u32::try_from(lparam & 0xFFFF).unwrap_or(0);
-                let y = u32::try_from((lparam >> 16) & 0xFFFF).unwrap_or(0);
-                // SAFETY: `state_ptr` is valid on the UI thread.
-                queue_click(hwnd, unsafe { &*state_ptr }, x, y);
-            }
-            0
-        }
         WM_KEYDOWN => {
             if !state_ptr.is_null() {
                 // SAFETY: `state_ptr` is valid on the UI thread.
@@ -2133,7 +2389,7 @@ fn paint_chrome_pixels(
     canvas: &mut PixelCanvas<'_>,
     geom: &ChromeGeometry,
     model: &ChromeViewModel,
-    layout: &TabStripLayout,
+    tabs: &TabFrame<'_>,
     chips: &[BookmarkChipSlot],
     hovered: Option<ChromeHover>,
     omnibox_focused: bool,
@@ -2149,7 +2405,7 @@ fn paint_chrome_pixels(
         colors::TOOLBAR_BG,
     );
 
-    paint_tab_strip_row(canvas, geom, model, layout, hovered, is_maximized);
+    paint_tab_strip_row(canvas, geom, model, tabs, hovered, is_maximized);
     paint_toolbar_row(canvas, geom, model, hovered, omnibox_focused);
     if model.show_bookmarks_bar {
         paint_bookmarks_row(canvas, geom, model, chips, hovered);
@@ -2165,11 +2421,11 @@ fn paint_tab_strip_row(
     canvas: &mut PixelCanvas<'_>,
     geom: &ChromeGeometry,
     model: &ChromeViewModel,
-    layout: &TabStripLayout,
+    tabs: &TabFrame<'_>,
     hovered: Option<ChromeHover>,
     is_maximized: bool,
 ) {
-    paint_tab_strip_tabs(canvas, model, layout, hovered);
+    paint_tab_strip_tabs(canvas, model, tabs, hovered);
     paint_window_controls(canvas, geom, hovered, is_maximized);
 }
 
@@ -2177,9 +2433,10 @@ fn paint_tab_strip_row(
 fn paint_tab_strip_tabs(
     canvas: &mut PixelCanvas<'_>,
     model: &ChromeViewModel,
-    layout: &TabStripLayout,
+    tabs: &TabFrame<'_>,
     hovered: Option<ChromeHover>,
 ) {
+    let layout = tabs.layout;
     for pill in &layout.visible_group_pills {
         let color = model
             .groups
@@ -2197,8 +2454,18 @@ fn paint_tab_strip_tabs(
         );
     }
 
+    let foreground = tabs.foreground();
     for slot in &layout.visible_tabs {
-        paint_tab_slot(canvas, model, slot, hovered);
+        if Some(slot.tab_id) != foreground {
+            paint_tab_slot(canvas, model, slot, tabs, hovered);
+        }
+    }
+    if let Some(slot) = layout
+        .visible_tabs
+        .iter()
+        .find(|slot| Some(slot.tab_id) == foreground)
+    {
+        paint_tab_slot(canvas, model, slot, tabs, None);
     }
 
     let plus_x1 = layout.new_tab_button_x_px as f32;
@@ -2231,18 +2498,33 @@ fn paint_tab_strip_tabs(
 fn paint_tab_slot(
     canvas: &mut PixelCanvas<'_>,
     model: &ChromeViewModel,
-    slot: &crate::tab_strip::VisibleTabSlot,
+    slot: &VisibleTabSlot,
+    tabs: &TabFrame<'_>,
     hovered: Option<ChromeHover>,
 ) {
-    let x1 = (slot.x_px + 3) as f32;
-    let x2 = (slot.x_px.saturating_add(slot.width_px).saturating_sub(1)) as f32;
-    let y1 = TAB_PILL_VERTICAL_MARGIN_PX as f32;
-    let y2 = (TAB_ROW_HEIGHT_PX - TAB_PILL_VERTICAL_MARGIN_PX) as f32;
+    let visual = tabs.visual(slot);
+    let x = visual.x as f32;
+    let y = visual.y_offset as f32;
+    let x1 = x + 3.0;
+    let x2 = x + slot.width_px.saturating_sub(1) as f32;
+    let y1 = TAB_PILL_VERTICAL_MARGIN_PX as f32 + y;
+    let y2 = ((TAB_ROW_HEIGHT_PX - TAB_PILL_VERTICAL_MARGIN_PX) as f32 + y)
+        .min(TAB_ROW_HEIGHT_PX as f32);
 
     let is_hovered = hovered == Some(ChromeHover::Tab(slot.tab_id))
         || hovered == Some(ChromeHover::CloseTab(slot.tab_id));
 
-    if slot.is_active {
+    if tabs.is_dragging(slot.tab_id) {
+        canvas.fill_rounded_rect(
+            x1,
+            y1,
+            x2,
+            y2,
+            TAB_PILL_RADIUS_PX,
+            colors::TAB_DRAG_FILL,
+            255,
+        );
+    } else if slot.is_active {
         canvas.fill_rounded_rect(
             x1,
             y1,
@@ -2250,9 +2532,9 @@ fn paint_tab_slot(
             y2,
             TAB_PILL_RADIUS_PX,
             colors::TAB_ACTIVE_FILL,
-            255,
+            visual.fill_alpha,
         );
-    } else if is_hovered {
+    } else if is_hovered || tabs.foreground() == Some(slot.tab_id) {
         canvas.fill_rounded_rect(
             x1,
             y1,
@@ -2265,28 +2547,26 @@ fn paint_tab_slot(
     }
 
     if let Some(tab) = model.tabs.get(slot.tab_index) {
-        let fav_x = slot
-            .x_px
-            .saturating_add(if slot.is_pinned { 10 } else { 11 });
+        let fav_x = visual.x + if slot.is_pinned { 10 } else { 11 };
         if let Some(ref rgba) = tab.favicon_rgba_16x16 {
-            canvas.blit_rgba_16x16(i32::try_from(fav_x).unwrap_or(0), 10, rgba);
+            canvas.blit_rgba_16x16(fav_x, 10 + visual.y_offset, rgba);
         } else {
-            icons::draw_petal_favicon(canvas, (fav_x + 8) as f32, 18.0, slot.is_active);
+            icons::draw_petal_favicon(canvas, (fav_x + 8) as f32, 18.0 + y, slot.is_active);
         }
 
         if !slot.is_pinned {
             if slot.audio_state != AudioState::Silent && slot.width_px >= 64 {
                 icons::draw_audio_badge(
                     canvas,
-                    (slot.x_px + 35) as f32,
-                    18.0,
+                    x + 35.0,
+                    18.0 + y,
                     slot.audio_state == AudioState::Muted,
                 );
             }
 
             if slot.width_px >= 48 {
-                let close_pos_x = (slot.x_px.saturating_add(slot.width_px) - 13) as f32;
-                let close_pos_y = 18.0_f32;
+                let close_pos_x = x + (slot.width_px - 13) as f32;
+                let close_pos_y = 18.0 + y;
                 let close_hovered = hovered == Some(ChromeHover::CloseTab(slot.tab_id));
                 if close_hovered {
                     canvas.fill_circle(
@@ -2764,6 +3044,66 @@ mod tests {
     };
     use crate::native_home::NativeHomeModel;
     use petal_core::TabLifecycleState;
+
+    #[test]
+    fn win32_drag_and_open_use_tab_row_messages() {
+        use windows_sys::Win32::Graphics::Gdi::GetPixel;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+        let mut win =
+            Win32ChromeWindow::new_with_chrome_scale("Tab motion", 1280, 720, false, 120).unwrap();
+        win.state.borrow_mut().tab_motion = TabMotion::new(true);
+        let mut model = sample_model(false, false);
+        model.tabs[1].audio_state = AudioState::Silent;
+        let mut opened = model.tabs[1].clone();
+        model.tabs[1].is_active = false;
+        opened.id = TabId::new(3);
+        let initial = win.render(&model).unwrap();
+        win.drain_commands();
+
+        let hwnd = win.hwnd;
+        let send = |message, x| {
+            let real_x = scale_px_for_dpi(x, 120);
+            let point = isize::try_from(real_x).unwrap() | (23 << 16);
+            unsafe { SendMessageW(hwnd, message, 0, point) };
+        };
+        send(WM_LBUTTONUP, initial.new_tab_button_x_px + 16);
+        assert_eq!(win.drain_commands(), [UiCommand::NewTab]);
+        model.tabs.push(opened);
+        let layout = win.render(&model).unwrap();
+        assert!(win.state.borrow().tab_timer_armed);
+
+        let source = &layout.visible_tabs[1];
+        let target = &layout.visible_tabs[2];
+        send(WM_LBUTTONDOWN, source.x_px + 32);
+        send(WM_MOUSEMOVE, target.x_px + 45);
+        {
+            let state = win.state.borrow();
+            let geom = ChromeGeometry::compute(state.chrome_width(), false);
+            state.paint_strip_band(&model, &layout, &geom, 0);
+            let x = to_i32(scale_px_for_dpi(target.x_px + target.width_px / 2, 120)).unwrap();
+            assert_eq!(
+                unsafe { GetPixel(state.strip_dc, x, 10) },
+                color_from_u32(colors::TAB_DRAG_FILL)
+            );
+        }
+        send(WM_LBUTTONUP, target.x_px + 45);
+        assert_eq!(
+            win.drain_commands(),
+            [UiCommand::ReorderTab {
+                tab: source.tab_id,
+                index: target.tab_index,
+            }]
+        );
+        assert!(win.state.borrow().tab_motion.drag.is_none());
+        assert_ne!(unsafe { GetCapture() }, win.hwnd);
+        win.state
+            .borrow_mut()
+            .tab_motion
+            .advance(Instant::now() + std::time::Duration::from_secs(1));
+        unsafe { SendMessageW(hwnd, WM_TIMER, TAB_FRAME_TIMER, 0) };
+        assert!(!win.state.borrow().tab_timer_armed);
+    }
 
     fn sample_model(show_bookmarks_bar: bool, showing_native_home: bool) -> ChromeViewModel {
         let favicon = Box::new([0xFF_u8; FAVICON_RGBA_BYTES]);
