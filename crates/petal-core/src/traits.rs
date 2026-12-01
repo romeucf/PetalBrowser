@@ -74,6 +74,8 @@ pub struct PasswordRecord {
 /// Errors produced by a [`StorageBackend`] implementation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StorageError {
+    /// Another connection is preventing access to the database.
+    DatabaseBusy,
     /// Invalid database configuration or PRAGMA mismatch.
     InvalidConfig(String),
     /// Serialization or export/import format error.
@@ -85,6 +87,7 @@ pub enum StorageError {
 impl fmt::Display for StorageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::DatabaseBusy => f.write_str("storage database is locked"),
             Self::InvalidConfig(msg) => write!(f, "storage config error: {msg}"),
             Self::FormatError(msg) => write!(f, "storage format error: {msg}"),
             Self::Io(msg) => write!(f, "storage I/O error: {msg}"),

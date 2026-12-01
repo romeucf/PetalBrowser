@@ -202,18 +202,18 @@ struct Browser {
 }
 
 pub(super) fn run(initial_urls: &[String]) -> Result<()> {
-    let _ = petal_ui::platform::win32::register_default_browser();
     let profile =
         PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is unavailable")?)
             .join("Petal");
     std::fs::create_dir_all(&profile)?;
+    let storage = StorageHandle::open_file(profile.join("petal.sqlite3"))?;
+    let _ = petal_ui::platform::win32::register_default_browser();
     let chrome = DesktopChrome::open()?;
     let NativeSurfaceHandle::Win32Hwnd(hwnd) = chrome.window.surface_handle() else {
         return Err("Missing Win32 content HWND".into());
     };
     let engine =
         WebView2EngineAdapter::new(hwnd, profile.join("WebView2"), chrome.shortcut_sink())?;
-    let storage = StorageHandle::open_file(profile.join("petal.sqlite3"))?;
     let bookmarks = storage.list_bookmarks().unwrap_or_default();
     let history = storage
         .recent_history(200)

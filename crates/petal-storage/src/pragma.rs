@@ -8,7 +8,14 @@
 //! 3. `PRAGMA hard_heap_limit = 4194304;` is verified immediately via `PRAGMA hard_heap_limit;`.
 
 use petal_core::StorageError;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, ErrorCode, OptionalExtension};
+
+pub(crate) fn sqlite_startup_error(context: &str, error: &rusqlite::Error) -> StorageError {
+    match error.sqlite_error_code() {
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => StorageError::DatabaseBusy,
+        _ => StorageError::Io(format!("{context}: {error}")),
+    }
+}
 
 /// Mandatory `SQLite` page size in bytes (4 KiB).
 pub const SQLITE_PAGE_SIZE: u32 = 4096;
@@ -120,7 +127,7 @@ pub fn apply_and_verify_pragmas(
          PRAGMA mmap_size = 0;
          PRAGMA foreign_keys = ON;",
     )
-    .map_err(|err| StorageError::Io(format!("failed applying mandatory SQLite PRAGMAs: {err}")))?;
+    .map_err(|err| sqlite_startup_error("failed applying mandatory SQLite PRAGMAs", &err))?;
 
     if expect_wal_on_disk {
         // Checkpoint between transactions at roughly 512 KiB of frames. After reuse,
@@ -129,7 +136,7 @@ pub fn apply_and_verify_pragmas(
             "PRAGMA wal_autocheckpoint = 128;
              PRAGMA journal_size_limit = 1048576;",
         )
-        .map_err(|err| StorageError::Io(format!("failed configuring SQLite WAL reuse: {err}")))?;
+        .map_err(|err| sqlite_startup_error("failed configuring SQLite WAL reuse", &err))?;
     }
 
     let report = query_pragma_audit(conn)?;

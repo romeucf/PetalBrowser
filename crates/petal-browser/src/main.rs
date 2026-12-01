@@ -23,23 +23,7 @@ fn main() -> ExitCode {
 
     match action {
         #[cfg(windows)]
-        Ok(CliAction::Browse { urls, new_window }) => {
-            let forwarded = if new_window {
-                petal_ui::platform::win32::try_forward_new_window_to_running_instance(&urls)
-            } else {
-                petal_ui::platform::win32::try_forward_urls_to_running_instance(&urls)
-            };
-            if forwarded {
-                return ExitCode::SUCCESS;
-            }
-            match desktop::run(&urls) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("petal-browser: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        Ok(CliAction::Browse { urls, new_window }) => browse(&urls, new_window),
         #[cfg(windows)]
         Ok(CliAction::RegisterDefaultBrowser) => {
             match petal_ui::platform::win32::register_default_browser() {
@@ -84,6 +68,45 @@ fn main() -> ExitCode {
         Err(err) => {
             eprintln!("error: {err}\n\n{}", format_help_text());
             ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn browse(urls: &[String], new_window: bool) -> ExitCode {
+    use petal_core::StorageError;
+    use petal_ui::platform::win32::{
+        show_launch_error, try_forward_new_window_to_running_instance,
+        try_forward_urls_to_running_instance,
+    };
+
+    loop {
+        let forwarded = if new_window {
+            try_forward_new_window_to_running_instance(urls)
+        } else {
+            try_forward_urls_to_running_instance(urls)
+        };
+        if forwarded {
+            return ExitCode::SUCCESS;
+        }
+        let Err(err) = desktop::run(urls) else {
+            return ExitCode::SUCCESS;
+        };
+        eprintln!("petal-browser: {err}");
+        let profile_locked = err.downcast_ref() == Some(&StorageError::DatabaseBusy);
+        let retry = if profile_locked {
+            show_launch_error(
+                "Petal could not open your profile because its database is locked. Close any other Petal Browser windows, including older copies, then choose Retry.",
+                true,
+            )
+        } else {
+            show_launch_error(
+                &format!("Petal Browser encountered an error.\n\n{err}"),
+                false,
+            )
+        };
+        if !retry {
+            return ExitCode::FAILURE;
         }
     }
 }

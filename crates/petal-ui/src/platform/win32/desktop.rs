@@ -47,6 +47,27 @@ pub fn attach_parent_console() {
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
 }
 
+/// Displays a native error dialog and returns whether the user chose Retry.
+pub fn show_launch_error(message: &str, can_retry: bool) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IDRETRY, MB_ICONERROR, MB_OK, MB_RETRYCANCEL, MB_SETFOREGROUND, MessageBoxW,
+    };
+
+    let message = wide(message);
+    let title = wide("Petal Browser");
+    let buttons = if can_retry { MB_RETRYCANCEL } else { MB_OK };
+    // SAFETY: Both UTF-16 strings are null-terminated and live until the dialog closes.
+    let choice = unsafe {
+        MessageBoxW(
+            ptr::null_mut(),
+            message.as_ptr(),
+            title.as_ptr(),
+            buttons | MB_ICONERROR | MB_SETFOREGROUND,
+        )
+    };
+    choice == IDRETRY
+}
+
 fn address_bounds(width_px: u32) -> (i32, i32, i32, i32) {
     let logical_width = chrome_logical_width(width_px, DESKTOP_CHROME_SCALE_DPI);
     let edit = ChromeGeometry::compute(logical_width, false).omnibox_edit_rect;

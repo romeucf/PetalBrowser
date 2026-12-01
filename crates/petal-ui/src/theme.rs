@@ -61,14 +61,16 @@ pub const TAB_STRIP_ROW_HEIGHT_PX: u32 = 38;
 pub const TOOLBAR_ROW_HEIGHT_PX: u32 = CHROME_STRIP_HEIGHT_PX - TAB_STRIP_ROW_HEIGHT_PX;
 
 /// Vertical margin inside Row 1 above and below floating pill tabs.
-pub const TAB_PILL_VERTICAL_MARGIN_PX: u32 = 1;
+pub const TAB_PILL_VERTICAL_MARGIN_PX: u32 = 4;
 
 /// Corner radius for floating pill tabs.
 pub const TAB_PILL_RADIUS_PX: f32 = 14.0;
 
-/// Corner radius for the omnibox pill.
+const OMNIBOX_HEIGHT_PX: u16 = 28;
+const OMNIBOX_EDIT_HEIGHT_PX: u32 = 22;
+
 /// Corner radius for the pill-shaped omnibox (`height / 2` for full semicircular ends).
-pub const OMNIBOX_RADIUS_PX: f32 = 13.0;
+pub const OMNIBOX_RADIUS_PX: f32 = OMNIBOX_HEIGHT_PX as f32 / 2.0;
 
 /// Corner radius for `32x32` icon hover pills.
 pub const ICON_BUTTON_RADIUS_PX: f32 = 6.0;
@@ -234,16 +236,25 @@ impl ChromeGeometry {
         // Row 2 center omnibox (pill-shaped, flex-grow between star and right utility cluster).
         let omnibox_x1 = (bookmark_star_btn.x2 + 6).min(imp_x1.saturating_sub(68));
         let omnibox_x2 = imp_x1.saturating_sub(8).max(omnibox_x1.saturating_add(64));
-        let omnibox_rect = RectPx::new(omnibox_x1, btn_y1, omnibox_x2, btn_y2);
+        let omnibox_height = u32::from(OMNIBOX_HEIGHT_PX);
+        let pill_top = TAB_STRIP_ROW_HEIGHT_PX + (TOOLBAR_ROW_HEIGHT_PX - omnibox_height) / 2;
+        let pill_bottom = pill_top + omnibox_height;
+        let omnibox_rect = RectPx::new(omnibox_x1, pill_top, omnibox_x2, pill_bottom);
         let omnibox_left_icon_rect = RectPx::new(
             omnibox_x1.saturating_add(4),
-            btn_y1,
+            pill_top,
             omnibox_x1.saturating_add(34).min(omnibox_x2),
-            btn_y2,
+            pill_bottom,
         );
         let edit_x1 = omnibox_left_icon_rect.x2.saturating_add(2);
         let edit_x2 = omnibox_x2.saturating_sub(14);
-        let omnibox_edit_rect = RectPx::new(edit_x1, btn_y1 + 2, edit_x2, btn_y2 - 1);
+        let edit_top = omnibox_rect.center_y() - OMNIBOX_EDIT_HEIGHT_PX / 2;
+        let omnibox_edit_rect = RectPx::new(
+            edit_x1,
+            edit_top,
+            edit_x2,
+            edit_top + OMNIBOX_EDIT_HEIGHT_PX,
+        );
 
         // Row 3 bookmarks bar controls.
         let bookmarks_apps_btn = RectPx::new(8, 73, 40, 105);

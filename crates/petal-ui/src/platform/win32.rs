@@ -15,7 +15,7 @@ pub use default_browser::{
     is_default_browser, open_default_browser_settings, register_default_browser,
     try_forward_new_window_to_running_instance, try_forward_urls_to_running_instance,
 };
-pub use desktop::{DesktopChrome, attach_parent_console, dispatch_windows};
+pub use desktop::{DesktopChrome, attach_parent_console, dispatch_windows, show_launch_error};
 pub use import_passwords_view::pick_password_csv_file;
 
 use std::cell::RefCell;
@@ -48,21 +48,20 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_SHIFT, VK_SUBTRACT, VK_TAB,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DestroyWindow, EVENT_OBJECT_SHOW, GWL_STYLE, GWLP_USERDATA, GetClientRect,
-    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, HWND_TOP, IDC_ARROW, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MF_CHECKED,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, MoveWindow, NCCALCSIZE_PARAMS, OBJID_CLIENT, PostMessageW,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, EVENT_OBJECT_SHOW,
+    GWL_STYLE, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
+    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW, IsWindowVisible,
+    IsZoomed, KillTimer, LoadCursorW, MoveWindow, NCCALCSIZE_PARAMS, OBJID_CLIENT, PostMessageW,
     RegisterClassExW, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SPI_GETCLIENTAREAANIMATION,
     SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW,
     SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW,
-    TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN, TrackPopupMenu, WINDOWPLACEMENT, WM_APP,
-    WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY,
-    WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    WINDOWPLACEMENT, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLOREDIT, WM_DESTROY, WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS,
+    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::NativeWindowChrome;
@@ -506,16 +505,25 @@ fn paint_chrome_text(
             color,
         );
     };
-    let old_font = if ui_font.is_null() {
+    let tab_font = if small_font.is_null() {
+        ui_font
+    } else {
+        small_font
+    };
+    let old_font = if tab_font.is_null() {
         ptr::null_mut()
     } else {
-        // SAFETY: Selecting cached `ui_font` into `dc`.
-        unsafe { SelectObject(dc, ui_font.cast()) }
+        // SAFETY: Selecting cached `small_font` (or `ui_font` fallback) into `dc`.
+        unsafe { SelectObject(dc, tab_font.cast()) }
     };
 
     paint_tab_labels(dc, model, tabs, scale, draw);
 
     if draw_omnibox_fallback {
+        if !ui_font.is_null() {
+            // SAFETY: Selecting cached `ui_font` into `dc` for omnibox fallback text.
+            unsafe { SelectObject(dc, ui_font.cast()) };
+        }
         let r = geom.omnibox_edit_rect;
         let (text, fg) = if model.address_bar_text.is_empty() {
             ("Search or enter address", colors::ICON_MUTED)
@@ -650,9 +658,9 @@ fn paint_tab_labels(
                 dc,
                 &tab.title,
                 text_left,
-                visual.y_offset,
+                1 + visual.y_offset,
                 text_right,
-                36 + visual.y_offset,
+                37 + visual.y_offset,
                 fg,
             );
         }
@@ -2285,39 +2293,10 @@ fn show_tab_list_menu(
         x: to_i32(anchor_x).unwrap_or(0),
         y: to_i32(anchor_y).unwrap_or(0),
     };
-    // SAFETY: Building and displaying a transient Win32 popup menu on the UI thread.
-    let chosen = unsafe {
-        ClientToScreen(hwnd, &raw mut pt);
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
-            return;
-        }
-        for (idx, (_, title, active)) in tabs.iter().enumerate() {
-            let label = to_wide_null(if title.is_empty() { "New tab" } else { title });
-            let flags = MF_STRING | if *active { MF_CHECKED } else { 0 };
-            AppendMenuW(menu, flags, idx + 1, label.as_ptr());
-        }
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN,
-            pt.x,
-            pt.y,
-            0,
-            hwnd,
-            ptr::null(),
-        );
-        DestroyMenu(menu);
-        cmd
-    };
-
-    if chosen > 0
-        && let Ok(idx) = usize::try_from(chosen - 1)
-        && let Some((id, _, _)) = tabs.get(idx)
-    {
-        state_cell
-            .borrow_mut()
-            .commands
-            .push_back(UiCommand::SelectTab(*id));
+    // SAFETY: The live parent window owns this client point.
+    unsafe { ClientToScreen(hwnd, &raw mut pt) };
+    if let Some(ui_cmd) = main_menu::track_tab_list(hwnd, pt, &tabs) {
+        state_cell.borrow_mut().commands.push_back(ui_cmd);
     }
 }
 
@@ -2438,73 +2417,29 @@ fn show_downloads_menu(
     anchor_x: u32,
     anchor_y: u32,
 ) {
-    let recent: Vec<crate::DownloadViewItem> = {
+    let items: Vec<(String, String, bool)> = {
         let state = state_cell.borrow();
-        state.downloads.iter().take(10).cloned().collect()
+        state
+            .downloads
+            .iter()
+            .take(10)
+            .map(|item| {
+                let subtitle = format_download_subtitle(item);
+                let label = format!("{}  ({subtitle})", item.filename);
+                let enabled = item.is_completed && !item.target_path.is_empty();
+                (label, item.target_path.clone(), enabled)
+            })
+            .collect()
     };
 
     let mut pt = POINT {
         x: to_i32(anchor_x).unwrap_or(0),
         y: to_i32(anchor_y).unwrap_or(0),
     };
-    // SAFETY: Building and displaying a transient Win32 popup menu on the UI thread.
-    let chosen = unsafe {
-        ClientToScreen(hwnd, &raw mut pt);
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
-            return;
-        }
-        if recent.is_empty() {
-            let empty_label = to_wide_null("No recent downloads");
-            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, empty_label.as_ptr());
-        } else {
-            for (idx, item) in recent.iter().enumerate() {
-                let subtitle = format_download_subtitle(item);
-                let label = to_wide_null(&format!("{}  ({subtitle})", item.filename));
-                let flags = MF_STRING
-                    | if item.is_completed && !item.target_path.is_empty() {
-                        0
-                    } else {
-                        MF_GRAYED
-                    };
-                AppendMenuW(menu, flags, idx + 1, label.as_ptr());
-            }
-        }
-        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-        let all_label = to_wide_null("All Downloads\tCtrl+J");
-        let all_cmd_id = recent.len() + 1;
-        AppendMenuW(menu, MF_STRING, all_cmd_id, all_label.as_ptr());
-
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN,
-            pt.x,
-            pt.y,
-            0,
-            hwnd,
-            ptr::null(),
-        );
-        DestroyMenu(menu);
-        cmd
-    };
-
-    if chosen > 0
-        && let Ok(idx) = usize::try_from(chosen - 1)
-    {
-        if idx == recent.len() {
-            state_cell
-                .borrow_mut()
-                .commands
-                .push_back(UiCommand::OpenDownloads);
-        } else if let Some(item) = recent.get(idx)
-            && item.is_completed
-            && !item.target_path.is_empty()
-        {
-            state_cell
-                .borrow_mut()
-                .commands
-                .push_back(UiCommand::OpenDownload(item.target_path.clone()));
-        }
+    // SAFETY: The live parent window owns this client point.
+    unsafe { ClientToScreen(hwnd, &raw mut pt) };
+    if let Some(ui_cmd) = main_menu::track_downloads(hwnd, pt, &items) {
+        state_cell.borrow_mut().commands.push_back(ui_cmd);
     }
 }
 
@@ -4662,6 +4597,11 @@ mod tests {
             assert_eq!(px_at(500, 105), [0x22, 0x22, 0x28]);
 
             let omni_mid_x = geom.omnibox_rect.center_x() as usize;
+            assert_eq!(geom.omnibox_rect.height(), 28);
+            assert_eq!(
+                px_at(geom.omnibox_rect.x1 as usize, geom.omnibox_rect.y1 as usize),
+                [0x12, 0x12, 0x15]
+            );
             assert_eq!(
                 px_at(omni_mid_x, geom.omnibox_rect.y1 as usize),
                 [0x2A, 0x2A, 0x32]

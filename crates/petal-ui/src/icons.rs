@@ -196,11 +196,7 @@ pub fn draw_apps_grid(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, color: Rgb
 
 /// Draws a compact speaker / muted audio badge for a tab slot.
 pub fn draw_audio_badge(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, muted: bool) {
-    let color = if muted {
-        colors::AUDIO_MUTED
-    } else {
-        colors::AUDIO_PLAYING
-    };
+    let color = colors::WHITE;
     canvas.fill_rounded_rect(cx - 3.5, cy - 1.8, cx - 1.0, cy + 1.8, 0.5, color, 255);
     canvas.draw_line_aa(cx - 1.0, cy - 1.8, cx + 1.8, cy - 3.6, 1.2, color, 255);
     canvas.draw_line_aa(cx + 1.8, cy - 3.6, cx + 1.8, cy + 3.6, 1.2, color, 255);

@@ -24,7 +24,9 @@ use rusqlite::{Connection, OpenFlags, params};
 use crate::ASYNC_WRITE_BATCH_MS;
 use crate::export::{export_bookmarks_html, export_bookmarks_json, import_bookmarks_json};
 use crate::fts::{OmniboxMatch, maintain_omnibox_fts_incremental, query_omnibox_prefix};
-use crate::pragma::{PragmaAuditReport, apply_and_verify_pragmas, query_pragma_audit};
+use crate::pragma::{
+    PragmaAuditReport, apply_and_verify_pragmas, query_pragma_audit, sqlite_startup_error,
+};
 use crate::schema::initialize_schema;
 
 /// Bounded capacity of the command channel feeding the dedicated storage actor thread.
@@ -565,7 +567,7 @@ fn open_connection(target: &DbTarget) -> Result<(Connection, PragmaAuditReport),
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX;
             let conn = Connection::open_with_flags(path, flags)
-                .map_err(|err| StorageError::Io(format!("SQLite open failed: {err}")))?;
+                .map_err(|err| sqlite_startup_error("SQLite open failed", &err))?;
             (conn, true)
         }
         DbTarget::InMemory => {

@@ -106,6 +106,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS omnibox_fts USING fts5(
 
 /// Initializes the unified database schema inside a single transaction.
 pub fn initialize_schema(conn: &Connection) -> Result<(), StorageError> {
-    conn.execute_batch(UNIFIED_SCHEMA_DDL)
-        .map_err(|err| StorageError::Io(format!("failed initializing unified schema: {err}")))
+    conn.execute_batch(UNIFIED_SCHEMA_DDL).map_err(|err| {
+        crate::pragma::sqlite_startup_error("failed initializing unified schema", &err)
+    })
 }

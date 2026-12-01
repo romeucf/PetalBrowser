@@ -5,14 +5,15 @@ use super::{
 };
 use crate::model::UiCommand;
 use crate::theme::colors;
+use petal_core::TabId;
 use std::cell::{Cell, RefCell};
 use std::mem::size_of;
 use std::ptr;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateRoundRectRgn, CreateSolidBrush, DC_BRUSH, DT_NOPREFIX, DT_RIGHT, DeleteObject, DrawTextW,
-    FillRect, GetStockObject, HDC, NULL_PEN, RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode,
-    SetDCBrushColor, SetTextColor, SetWindowRgn, TRANSPARENT,
+    CreateRoundRectRgn, CreateSolidBrush, DC_BRUSH, DT_END_ELLIPSIS, DT_NOPREFIX, DT_RIGHT,
+    DeleteObject, DrawTextW, FillRect, GetStockObject, HDC, NULL_PEN, RestoreDC, RoundRect, SaveDC,
+    SelectObject, SetBkMode, SetDCBrushColor, SetTextColor, SetWindowRgn, TRANSPARENT,
 };
 use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows_sys::Win32::UI::Controls::{
@@ -36,7 +37,8 @@ enum MenuRow {
 #[derive(Clone)]
 enum ActiveRow {
     Item {
-        label: String,
+        title: String,
+        shortcut: &'static str,
         command: UiCommand,
         checked: bool,
         enabled: bool,
@@ -118,8 +120,10 @@ pub(super) fn track(hwnd: HWND, anchor: POINT, state: MenuState) -> Option<UiCom
                     UiCommand::MergeWindows => state.can_merge_windows,
                     _ => true,
                 };
+                let (title, shortcut) = label.split_once('\t').unwrap_or((*label, ""));
                 ActiveRow::Item {
-                    label: (*label).to_owned(),
+                    title: title.to_owned(),
+                    shortcut,
                     command: command.clone(),
                     checked,
                     enabled,
@@ -144,7 +148,11 @@ pub(super) fn track_merge_picker(
     rows.push(ActiveRow::Padding);
     for (idx, summary) in other_windows.iter().enumerate() {
         rows.push(ActiveRow::Item {
-            label: format!("Merge: {}", truncate_menu_label(summary, 28)),
+            title: format!(
+                "Merge: {}",
+                truncate_menu_label(&sanitize_menu_title(summary), 28)
+            ),
+            shortcut: "",
             command: UiCommand::MergeWindow(idx),
             checked: false,
             enabled: true,
@@ -152,13 +160,99 @@ pub(super) fn track_merge_picker(
     }
     rows.push(ActiveRow::Divider);
     rows.push(ActiveRow::Item {
-        label: "Merge All Windows".to_owned(),
+        title: "Merge All Windows".to_owned(),
+        shortcut: "",
         command: UiCommand::MergeWindows,
         checked: false,
         enabled: true,
     });
     rows.push(ActiveRow::Padding);
     track_rows(hwnd, anchor, rows)
+}
+
+pub(super) fn track_tab_list(
+    hwnd: HWND,
+    anchor: POINT,
+    tabs: &[(TabId, String, bool)],
+) -> Option<UiCommand> {
+    if tabs.is_empty() {
+        return None;
+    }
+    let rows = tab_list_rows(tabs);
+    track_rows(hwnd, anchor, rows)
+}
+
+fn tab_list_rows(tabs: &[(TabId, String, bool)]) -> Vec<ActiveRow> {
+    let mut rows = Vec::with_capacity(tabs.len() + 2);
+    rows.push(ActiveRow::Padding);
+    for (id, title, active) in tabs {
+        let title = if title.is_empty() {
+            "New tab".to_owned()
+        } else {
+            sanitize_menu_title(title)
+        };
+        rows.push(ActiveRow::Item {
+            title,
+            shortcut: "",
+            command: UiCommand::SelectTab(*id),
+            checked: *active,
+            enabled: true,
+        });
+    }
+    rows.push(ActiveRow::Padding);
+    rows
+}
+
+pub(super) fn track_downloads(
+    hwnd: HWND,
+    anchor: POINT,
+    items: &[(String, String, bool)],
+) -> Option<UiCommand> {
+    let rows = downloads_rows(items);
+    track_rows(hwnd, anchor, rows)
+}
+
+fn downloads_rows(items: &[(String, String, bool)]) -> Vec<ActiveRow> {
+    let mut rows = Vec::with_capacity(items.len().max(1) + 4);
+    rows.push(ActiveRow::Padding);
+    if items.is_empty() {
+        rows.push(ActiveRow::Item {
+            title: "No recent downloads".to_owned(),
+            shortcut: "",
+            command: UiCommand::OpenDownloads,
+            checked: false,
+            enabled: false,
+        });
+    } else {
+        for (label, target_path, enabled) in items {
+            rows.push(ActiveRow::Item {
+                title: sanitize_menu_title(label),
+                shortcut: "",
+                command: UiCommand::OpenDownload(target_path.clone()),
+                checked: false,
+                enabled: *enabled,
+            });
+        }
+    }
+    rows.push(ActiveRow::Divider);
+    rows.push(ActiveRow::Item {
+        title: "All Downloads".to_owned(),
+        shortcut: "Ctrl+J",
+        command: UiCommand::OpenDownloads,
+        checked: false,
+        enabled: true,
+    });
+    rows.push(ActiveRow::Padding);
+    rows
+}
+
+fn sanitize_menu_title(text: &str) -> String {
+    text.chars()
+        .map(|ch| match ch {
+            '\t' | '\r' | '\n' => ' ',
+            _ => ch,
+        })
+        .collect()
 }
 
 fn truncate_menu_label(text: &str, max_chars: usize) -> String {
@@ -242,20 +336,28 @@ fn populate(menu: HMENU, owner_draw: bool, rows: &[ActiveRow]) -> bool {
     for (index, row) in rows.iter().enumerate() {
         let (label, separator, checked, enabled) = match row {
             ActiveRow::Item {
-                label,
+                title,
+                shortcut,
                 checked,
                 enabled,
                 ..
-            } => (label.as_str(), false, *checked, *enabled),
-            ActiveRow::Divider => ("", true, false, true),
+            } => {
+                let text = if owner_draw || shortcut.is_empty() {
+                    title.clone()
+                } else {
+                    format!("{title}\t{shortcut}")
+                };
+                (text, false, *checked, *enabled)
+            }
+            ActiveRow::Divider => (String::new(), true, false, true),
             ActiveRow::Padding => {
                 if !owner_draw {
                     continue;
                 }
-                ("", true, false, true)
+                (String::new(), true, false, true)
             }
         };
-        let mut label = to_wide_null(label);
+        let mut label = to_wide_null(&label);
         let item = MENUITEMINFOW {
             cbSize: u32::try_from(size_of::<MENUITEMINFOW>()).unwrap_or(0),
             fMask: MIIM_FTYPE | MIIM_ID | MIIM_STATE | MIIM_DATA | MIIM_STRING,
@@ -390,7 +492,9 @@ fn paint(item: &DRAWITEMSTRUCT, state: &SharedWindowState, row: &ActiveRow) {
                 SetDCBrushColor(dc, color_from_u32(colors::OMNIBOX_BORDER_UNFOCUSED));
                 FillRect(dc, &raw const divider, brush);
             }
-            ActiveRow::Item { label, .. } => {
+            ActiveRow::Item {
+                title, shortcut, ..
+            } => {
                 let disabled = item.itemState & (ODS_DISABLED | ODS_GRAYED) != 0;
                 if !disabled && item.itemState & (ODS_SELECTED | ODS_FOCUS) != 0 {
                     let pill = item_rect(PILL_INSET_X, PILL_INSET_X);
@@ -418,7 +522,6 @@ fn paint(item: &DRAWITEMSTRUCT, state: &SharedWindowState, row: &ActiveRow) {
                     FillRect(dc, &raw const accent, brush);
                 }
 
-                let (title, shortcut) = label.split_once('\t').unwrap_or((label, ""));
                 SetBkMode(dc, i32::try_from(TRANSPARENT).unwrap_or(1));
                 SelectObject(dc, state.ui_font);
                 SetTextColor(
@@ -433,7 +536,7 @@ fn paint(item: &DRAWITEMSTRUCT, state: &SharedWindowState, row: &ActiveRow) {
                     dc,
                     title,
                     item_rect(CONTENT_INSET_LEFT, CONTENT_INSET_RIGHT),
-                    0,
+                    DT_END_ELLIPSIS,
                 );
                 if item.itemState & ODS_CHECKED != 0 {
                     SetTextColor(dc, color_from_u32(colors::ACCENT_INDIGO));
@@ -512,5 +615,67 @@ mod tests {
                 .iter()
                 .any(|r| matches!(r, MenuRow::Item(_, UiCommand::OpenImportPasswords)))
         );
+    }
+
+    #[test]
+    fn tab_list_rows_preserve_active_checkmark_and_sanitize_titles() {
+        let tabs = vec![
+            (
+                TabId::new(1),
+                "my viewers\tMOST EMBARRASSING\nstories".to_owned(),
+                true,
+            ),
+            (TabId::new(2), String::new(), false),
+        ];
+        let rows = tab_list_rows(&tabs);
+        assert_eq!(rows.len(), 4);
+        assert!(matches!(rows.first(), Some(ActiveRow::Padding)));
+        assert!(matches!(rows.last(), Some(ActiveRow::Padding)));
+        assert!(matches!(
+            &rows[1],
+            ActiveRow::Item {
+                title,
+                shortcut: "",
+                command: UiCommand::SelectTab(id),
+                checked: true,
+                enabled: true,
+            } if title == "my viewers MOST EMBARRASSING stories" && *id == TabId::new(1)
+        ));
+        assert!(matches!(
+            &rows[2],
+            ActiveRow::Item {
+                title,
+                shortcut: "",
+                command: UiCommand::SelectTab(id),
+                checked: false,
+                enabled: true,
+            } if title == "New tab" && *id == TabId::new(2)
+        ));
+    }
+
+    #[test]
+    fn downloads_rows_include_all_downloads_shortcut_and_empty_state() {
+        let empty = downloads_rows(&[]);
+        assert!(matches!(empty.first(), Some(ActiveRow::Padding)));
+        assert!(matches!(
+            &empty[1],
+            ActiveRow::Item {
+                title,
+                enabled: false,
+                ..
+            } if title == "No recent downloads"
+        ));
+        assert!(matches!(empty[2], ActiveRow::Divider));
+        assert!(matches!(
+            &empty[3],
+            ActiveRow::Item {
+                title,
+                shortcut: "Ctrl+J",
+                command: UiCommand::OpenDownloads,
+                enabled: true,
+                ..
+            } if title == "All Downloads"
+        ));
+        assert!(matches!(empty.last(), Some(ActiveRow::Padding)));
     }
 }
