@@ -59,12 +59,23 @@ pub struct DownloadViewItem {
     pub is_completed: bool,
 }
 
-/// View model for Petal's native CPU-rendered Home, Bookmarks, and Downloads surfaces.
+/// Lightweight browsing history entry rendered in the native History surface (`Ctrl+H`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryViewItem {
+    /// Page title (may be empty for URL-only entries).
+    pub title: String,
+    /// Visited page URL.
+    pub url: String,
+    /// Unix epoch seconds of the most recent visit.
+    pub visited_at_secs: i64,
+}
+
+/// View model for Petal's native CPU-rendered Home, Bookmarks, History, and Downloads surfaces.
 ///
 /// Renders with strictly `0` Blink renderer processes and `0` network requests.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NativeHomeModel {
-    /// Active filter query entered in the Home/Bookmarks search box.
+    /// Active filter query entered in the Home/Bookmarks/History search box.
     pub search_query: String,
     /// Pinned bookmark quick-launch tiles.
     pub pinned_tiles: Vec<BookmarkTile>,
@@ -74,8 +85,12 @@ pub struct NativeHomeModel {
     pub show_bookmarks_view: bool,
     /// Whether the native Downloads history view (`Ctrl+J`) is currently active.
     pub show_downloads_view: bool,
+    /// Whether the native Browsing history search view (`Ctrl+H`) is currently active.
+    pub show_history_view: bool,
     /// Recent and persisted downloads ordered newest first.
     pub downloads: Vec<DownloadViewItem>,
+    /// Recent or search-filtered browsing history items ordered newest first.
+    pub history: Vec<HistoryViewItem>,
 }
 
 impl NativeHomeModel {
@@ -118,7 +133,9 @@ impl NativeHomeModel {
             recent_tree,
             show_bookmarks_view: false,
             show_downloads_view: false,
+            show_history_view: false,
             downloads: Vec::new(),
+            history: Vec::new(),
         }
     }
 

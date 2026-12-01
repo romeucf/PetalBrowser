@@ -349,7 +349,8 @@ void PetalHostBridge::EmitEvent(FfiEngineEvent event) const {
 bool PetalHostBridge::IsNativeSurface(FfiNavigationKind kind) {
   return kind == FfiNavigationKind::NativeHome ||
          kind == FfiNavigationKind::NativeBookmarks ||
-         kind == FfiNavigationKind::NativeDownloads;
+         kind == FfiNavigationKind::NativeDownloads ||
+         kind == FfiNavigationKind::NativeHistory;
 }
 
 bool PetalHostBridge::ValidateTarget(FfiNavigationKind kind,
@@ -390,6 +391,9 @@ std::string PetalHostBridge::ExtractHostKey(FfiNavigationKind kind,
   }
   if (kind == FfiNavigationKind::NativeDownloads) {
     return "petal://downloads";
+  }
+  if (kind == FfiNavigationKind::NativeHistory) {
+    return "petal://history";
   }
   std::string trimmed = TrimAscii(url);
   const size_t scheme_pos = trimmed.find("://");

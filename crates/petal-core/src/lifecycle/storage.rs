@@ -62,6 +62,7 @@ impl DiscardedTabSnapshot {
                 NavigationTarget::NativeHome => ("native_home", ""),
                 NavigationTarget::NativeBookmarks => ("native_bookmarks", ""),
                 NavigationTarget::NativeDownloads => ("native_downloads", ""),
+                NavigationTarget::NativeHistory => ("native_history", ""),
                 NavigationTarget::Url(u) => ("url", u.as_str()),
             };
             let _ = write!(
@@ -124,6 +125,8 @@ impl IncognitoDiscardedTabStub {
             NavigationTarget::NativeBookmarks
         } else if self.url == "petal://downloads" {
             NavigationTarget::NativeDownloads
+        } else if self.url == "petal://history" {
+            NavigationTarget::NativeHistory
         } else {
             NavigationTarget::Url(self.url.clone())
         };
@@ -634,6 +637,7 @@ impl<'a> JsonCursor<'a> {
             "native_home" => NavigationTarget::NativeHome,
             "native_bookmarks" => NavigationTarget::NativeBookmarks,
             "native_downloads" => NavigationTarget::NativeDownloads,
+            "native_history" => NavigationTarget::NativeHistory,
             "url" => NavigationTarget::Url(url),
             other => {
                 return Err(StorageError::FormatError(format!(

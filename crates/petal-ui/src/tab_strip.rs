@@ -254,7 +254,7 @@ impl VisibleTabSlot {
         } else if !self.is_pinned
             && self.audio_state != AudioState::Silent
             && self.width_px >= 64
-            && (4..22).contains(&relative_x)
+            && (27..45).contains(&relative_x)
         {
             TabStripHit::MuteToggle(id)
         } else {
@@ -526,14 +526,18 @@ mod tests {
             Some(TabStripHit::GroupPill(g1))
         );
 
-        // Normal tab starts at x = 36 + 88 = 124.
+        // Normal tab starts at x = 36 + 88 = 124; speaker icon sits at +36 and title starts at +48.
         let normal_slot = layout.visible_tabs.iter().find(|s| !s.is_pinned).unwrap();
         assert_eq!(
-            strip.hit_test(&layout, normal_slot.x_px + 10, 16),
+            strip.hit_test(&layout, normal_slot.x_px + 18, 16),
+            Some(TabStripHit::Tab(TabId::new(2)))
+        );
+        assert_eq!(
+            strip.hit_test(&layout, normal_slot.x_px + 36, 16),
             Some(TabStripHit::MuteToggle(TabId::new(2)))
         );
         assert_eq!(
-            strip.hit_test(&layout, normal_slot.x_px + 40, 16),
+            strip.hit_test(&layout, normal_slot.x_px + 54, 16),
             Some(TabStripHit::Tab(TabId::new(2)))
         );
         assert_eq!(

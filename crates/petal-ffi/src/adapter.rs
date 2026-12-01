@@ -1018,6 +1018,7 @@ fn split_navigation_target(target: &NavigationTarget) -> (FfiNavigationKind, Str
         NavigationTarget::NativeHome => (FfiNavigationKind::NativeHome, String::new()),
         NavigationTarget::NativeBookmarks => (FfiNavigationKind::NativeBookmarks, String::new()),
         NavigationTarget::NativeDownloads => (FfiNavigationKind::NativeDownloads, String::new()),
+        NavigationTarget::NativeHistory => (FfiNavigationKind::NativeHistory, String::new()),
         NavigationTarget::Url(url) => (FfiNavigationKind::WebUrl, url.clone()),
     }
 }
@@ -1026,6 +1027,7 @@ fn combine_navigation_target(kind: FfiNavigationKind, url: String) -> Navigation
     match kind {
         FfiNavigationKind::NativeBookmarks => NavigationTarget::NativeBookmarks,
         FfiNavigationKind::NativeDownloads => NavigationTarget::NativeDownloads,
+        FfiNavigationKind::NativeHistory => NavigationTarget::NativeHistory,
         FfiNavigationKind::WebUrl => NavigationTarget::Url(url),
         _ => NavigationTarget::NativeHome,
     }

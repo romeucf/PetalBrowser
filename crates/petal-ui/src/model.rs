@@ -129,6 +129,8 @@ pub struct ChromeViewModel {
     pub showing_native_home: bool,
     /// Whether the window is currently in borderless full-screen mode.
     pub fullscreen: bool,
+    /// Summaries of other open browser windows that can be merged into this window.
+    pub mergeable_windows: Vec<String>,
     /// State for the native zero-renderer Home and Bookmarks surfaces.
     pub native_home: NativeHomeModel,
 }
@@ -143,6 +145,34 @@ impl ChromeViewModel {
             CHROME_STRIP_HEIGHT_PX
         }
     }
+}
+
+/// Category of an omnibox dropdown suggestion row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OmniboxPopupKind {
+    /// Previously visited website or bookmark (`globe` icon).
+    Site,
+    /// Search engine fallback (`magnifying glass` icon).
+    SearchEngine,
+    /// Previously executed search query (`clock` icon).
+    PastSearch,
+}
+
+/// Single prediction item displayed in the floating Win32 omnibox dropdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OmniboxPopupItem {
+    /// Icon category rendered on the left of the row.
+    pub kind: OmniboxPopupKind,
+    /// Primary display text (site title or query string).
+    pub primary_text: String,
+    /// Secondary muted text (`"youtube.com"`, `"Google Search"`, or empty).
+    pub secondary_text: String,
+    /// Value placed in the omnibox editor when this item is selected.
+    pub edit_text: String,
+    /// Destination URL or search URL navigated when activated.
+    pub target_url: String,
+    /// Raw search query if activating this item should record a search.
+    pub search_query: Option<String>,
 }
 
 /// User-initiated UI commands emitted by a [`crate::NativeWindowChrome`] surface.
@@ -185,6 +215,15 @@ pub enum UiCommand {
     ToggleGroupCollapse(TabGroupId),
     /// Navigate the active tab to the given URL or search query.
     Navigate(String),
+    /// User edited the omnibox text and wants updated offline predictions.
+    OmniboxInputChanged {
+        /// Current typed query string.
+        query: String,
+        /// True when forward-typing at the end of the text allows inline suffix completion.
+        allow_inline: bool,
+    },
+    /// Activate a specific prediction item from the omnibox dropdown.
+    SelectOmniboxSuggestion(OmniboxPopupItem),
     /// Navigate backward in the active tab.
     GoBack,
     /// Navigate forward in the active tab.
@@ -233,6 +272,26 @@ pub enum UiCommand {
     OpenBookmarks,
     /// Open the native zero-renderer Downloads history surface (`Ctrl+J`).
     OpenDownloads,
+    /// Open the native zero-renderer Browsing history search tab (`Ctrl+H`).
+    OpenHistory,
+    /// Filter browsing history results inside the native History view.
+    SearchHistory(String),
+    /// Delete a single browsing history URL entry.
+    DeleteHistoryEntry(String),
+    /// Open an external URL or local file passed from the OS shell in a new tab.
+    OpenExternalUrl(String),
+    /// Open a new standalone browser window (`Ctrl+N`).
+    NewWindow,
+    /// Open a new standalone browser window preloaded with external URLs.
+    NewWindowWithUrls(Vec<String>),
+    /// Merge all other open windows (or the single other window) into this window (`Ctrl+Shift+M`).
+    MergeWindows,
+    /// Merge the other open window at the given index (`mergeable_windows[idx]`) into this window.
+    MergeWindow(usize),
+    /// Register Petal on Windows and open Default Apps settings to set it as default browser.
+    SetDefaultBrowser,
+    /// Clear all browsing history entries.
+    ClearHistory,
     /// Open a downloaded file at the given local path.
     OpenDownload(String),
     /// Trigger page translation for the active tab.

@@ -493,6 +493,7 @@ fn verify_win32_accelerators(win: &mut petal_ui::platform::win32::Win32ChromeWin
         ),
         (u16::from(b'T'), true, true, UiCommand::ReopenClosedTab),
         (u16::from(b'L'), true, false, UiCommand::FocusAddressBar),
+        (u16::from(b'H'), true, false, UiCommand::OpenHistory),
         (u16::from(b'J'), true, false, UiCommand::OpenDownloads),
         (u16::from(b'F'), true, false, UiCommand::OpenFindInPage),
         (u16::from(b'P'), true, false, UiCommand::PrintToPdf),

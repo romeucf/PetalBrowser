@@ -16,50 +16,76 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows_sys::Win32::UI::Controls::{
-    DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_CHECKED, ODS_FOCUS, ODS_SELECTED, ODT_MENU,
+    DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_CHECKED, ODS_DISABLED, ODS_FOCUS, ODS_GRAYED,
+    ODS_SELECTED, ODT_MENU,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, GetWindowRect, HMENU, InsertMenuItemW, MENUINFO, MENUITEMINFOW,
-    MFS_CHECKED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_DATA, MIIM_FTYPE, MIIM_ID, MIIM_STATE,
-    MIIM_STRING, MIM_BACKGROUND, MSGF_MENU, SPI_GETHIGHCONTRAST, SetMenuInfo,
+    MFS_CHECKED, MFS_DISABLED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_DATA, MIIM_FTYPE, MIIM_ID,
+    MIIM_STATE, MIIM_STRING, MIM_BACKGROUND, MSGF_MENU, SPI_GETHIGHCONTRAST, SetMenuInfo,
     SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN, TrackPopupMenu,
     WM_DRAWITEM, WM_ENTERIDLE, WM_MEASUREITEM,
 };
 
-const SEPARATOR: (&str, Option<UiCommand>) = ("", None);
-const ITEMS: &[(&str, Option<UiCommand>)] = &[
-    ("New Tab\tCtrl+T", Some(UiCommand::NewTab)),
-    (
-        "New Private Tab\tCtrl+Shift+N",
-        Some(UiCommand::NewPrivateTab),
-    ),
-    SEPARATOR,
-    ("Show Bookmarks Bar", Some(UiCommand::ToggleBookmarksBar)),
-    ("Bookmarks\tCtrl+Shift+O", Some(UiCommand::OpenBookmarks)),
-    ("Downloads\tCtrl+J", Some(UiCommand::OpenDownloads)),
-    (
-        "Petal Shields\tCtrl+Shift+B",
-        Some(UiCommand::ToggleShields),
-    ),
-    SEPARATOR,
-    ("Find in Page\tCtrl+F", Some(UiCommand::OpenFindInPage)),
-    ("Zoom In\tCtrl++", Some(UiCommand::ZoomDelta(0.1))),
-    ("Zoom Out\tCtrl+-", Some(UiCommand::ZoomDelta(-0.1))),
-    ("Reset Zoom\tCtrl+0", Some(UiCommand::ZoomReset)),
-    ("Full Screen\tF11", Some(UiCommand::ToggleFullscreen)),
-    SEPARATOR,
-    ("Task Manager\tShift+Esc", Some(UiCommand::OpenTaskManager)),
-    ("Developer Tools\tF12", Some(UiCommand::ToggleDevTools)),
-    SEPARATOR,
-    ("Exit", Some(UiCommand::CloseWindow)),
+enum MenuRow {
+    Item(&'static str, UiCommand),
+    Divider,
+    Padding,
+}
+
+#[derive(Clone)]
+enum ActiveRow {
+    Item {
+        label: String,
+        command: UiCommand,
+        checked: bool,
+        enabled: bool,
+    },
+    Divider,
+    Padding,
+}
+
+const ITEMS: &[MenuRow] = &[
+    MenuRow::Padding,
+    MenuRow::Item("New Tab\tCtrl+T", UiCommand::NewTab),
+    MenuRow::Item("New Window\tCtrl+N", UiCommand::NewWindow),
+    MenuRow::Item("New Private Tab\tCtrl+Shift+N", UiCommand::NewPrivateTab),
+    MenuRow::Item("Merge Windows\tCtrl+Shift+M", UiCommand::MergeWindows),
+    MenuRow::Divider,
+    MenuRow::Item("Show Bookmarks Bar", UiCommand::ToggleBookmarksBar),
+    MenuRow::Item("Bookmarks\tCtrl+Shift+O", UiCommand::OpenBookmarks),
+    MenuRow::Item("History\tCtrl+H", UiCommand::OpenHistory),
+    MenuRow::Item("Downloads\tCtrl+J", UiCommand::OpenDownloads),
+    MenuRow::Item("Petal Shields\tCtrl+Shift+B", UiCommand::ToggleShields),
+    MenuRow::Divider,
+    MenuRow::Item("Find in Page\tCtrl+F", UiCommand::OpenFindInPage),
+    MenuRow::Item("Zoom In\tCtrl++", UiCommand::ZoomDelta(0.1)),
+    MenuRow::Item("Zoom Out\tCtrl+-", UiCommand::ZoomDelta(-0.1)),
+    MenuRow::Item("Reset Zoom\tCtrl+0", UiCommand::ZoomReset),
+    MenuRow::Item("Full Screen\tF11", UiCommand::ToggleFullscreen),
+    MenuRow::Divider,
+    MenuRow::Item("Task Manager\tShift+Esc", UiCommand::OpenTaskManager),
+    MenuRow::Item("Developer Tools\tF12", UiCommand::ToggleDevTools),
+    MenuRow::Item("Set as Default Browser", UiCommand::SetDefaultBrowser),
+    MenuRow::Divider,
+    MenuRow::Item("Exit", UiCommand::CloseWindow),
+    MenuRow::Padding,
 ];
 
-const MENU_WIDTH: u32 = 292;
-const ROW_HEIGHT: u32 = 28;
+const MENU_WIDTH: u32 = 316;
+const ROW_HEIGHT: u32 = 32;
 const SEPARATOR_HEIGHT: u32 = 9;
+const EDGE_PADDING_HEIGHT: u32 = 6;
+const MENU_CORNER_DIAMETER: u32 = 32;
+const PILL_INSET_X: u32 = 8;
+const PILL_INSET_Y: u32 = 2;
+const PILL_CORNER_DIAMETER: u32 = 18;
+const CONTENT_INSET_LEFT: u32 = 40;
+const CONTENT_INSET_RIGHT: u32 = 20;
 
 thread_local! {
     static PENDING_FRAME: Cell<Option<HWND>> = const { Cell::new(None) };
+    static ACTIVE_ROWS: RefCell<Vec<ActiveRow>> = const { RefCell::new(Vec::new()) };
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -68,11 +94,81 @@ pub(super) struct MenuState {
     pub bookmarks: bool,
     pub shields: bool,
     pub fullscreen: bool,
+    pub is_default_browser: bool,
+    pub can_merge_windows: bool,
 }
 
 pub(super) fn track(hwnd: HWND, anchor: POINT, state: MenuState) -> Option<UiCommand> {
-    // SAFETY: This runs on the owner's UI thread. The background brush outlives the menu,
-    // and TrackPopupMenu returns before the menu and brush are destroyed.
+    let rows: Vec<ActiveRow> = ITEMS
+        .iter()
+        .map(|row| match row {
+            MenuRow::Item(label, command) => {
+                let checked = match command {
+                    UiCommand::ToggleBookmarksBar => state.bookmarks,
+                    UiCommand::ToggleShields => state.shields,
+                    UiCommand::ToggleFullscreen => state.fullscreen,
+                    UiCommand::SetDefaultBrowser => state.is_default_browser,
+                    _ => false,
+                };
+                let enabled = match command {
+                    UiCommand::MergeWindows => state.can_merge_windows,
+                    _ => true,
+                };
+                ActiveRow::Item {
+                    label: (*label).to_owned(),
+                    command: command.clone(),
+                    checked,
+                    enabled,
+                }
+            }
+            MenuRow::Divider => ActiveRow::Divider,
+            MenuRow::Padding => ActiveRow::Padding,
+        })
+        .collect();
+    track_rows(hwnd, anchor, rows)
+}
+
+pub(super) fn track_merge_picker(
+    hwnd: HWND,
+    anchor: POINT,
+    other_windows: &[String],
+) -> Option<UiCommand> {
+    if other_windows.is_empty() {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(other_windows.len() + 4);
+    rows.push(ActiveRow::Padding);
+    for (idx, summary) in other_windows.iter().enumerate() {
+        rows.push(ActiveRow::Item {
+            label: format!("Merge: {}", truncate_menu_label(summary, 28)),
+            command: UiCommand::MergeWindow(idx),
+            checked: false,
+            enabled: true,
+        });
+    }
+    rows.push(ActiveRow::Divider);
+    rows.push(ActiveRow::Item {
+        label: "Merge All Windows".to_owned(),
+        command: UiCommand::MergeWindows,
+        checked: false,
+        enabled: true,
+    });
+    rows.push(ActiveRow::Padding);
+    track_rows(hwnd, anchor, rows)
+}
+
+fn truncate_menu_label(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    let prefix: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{prefix}…")
+}
+
+fn track_rows(hwnd: HWND, anchor: POINT, rows: Vec<ActiveRow>) -> Option<UiCommand> {
+    // SAFETY: This runs on the owner's UI thread. The background brush and ACTIVE_ROWS outlive
+    // TrackPopupMenu, and both are cleared before track_rows returns.
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
@@ -103,7 +199,8 @@ pub(super) fn track(hwnd: HWND, anchor: POINT, state: MenuState) -> Option<UiCom
         };
         let owner_draw = !brush.is_null() && SetMenuInfo(menu, &raw const info) != 0;
         let mut chosen = 0;
-        if populate(menu, owner_draw, state) {
+        if populate(menu, owner_draw, &rows) {
+            ACTIVE_ROWS.with(|slot| *slot.borrow_mut() = rows);
             PENDING_FRAME.set(owner_draw.then_some(hwnd));
             chosen = TrackPopupMenu(
                 menu,
@@ -116,25 +213,43 @@ pub(super) fn track(hwnd: HWND, anchor: POINT, state: MenuState) -> Option<UiCom
             );
             PENDING_FRAME.set(None);
         }
+        let selected = usize::try_from(chosen)
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|idx| {
+                ACTIVE_ROWS.with(|slot| match slot.borrow().get(idx)? {
+                    ActiveRow::Item {
+                        command, enabled, ..
+                    } if *enabled => Some(command.clone()),
+                    _ => None,
+                })
+            });
+        ACTIVE_ROWS.with(|slot| slot.borrow_mut().clear());
         DestroyMenu(menu);
         if !brush.is_null() {
             DeleteObject(brush);
         }
-        ITEMS
-            .get(usize::try_from(chosen).ok()?.checked_sub(1)?)
-            .and_then(|(_, command)| command.clone())
+        selected
     }
 }
 
-fn populate(menu: HMENU, owner_draw: bool, state: MenuState) -> bool {
-    for (index, (label, command)) in ITEMS.iter().enumerate() {
-        let position = u32::try_from(index).unwrap_or(0);
-        let separator = command.is_none();
-        let checked = match command {
-            Some(UiCommand::ToggleBookmarksBar) => state.bookmarks,
-            Some(UiCommand::ToggleShields) => state.shields,
-            Some(UiCommand::ToggleFullscreen) => state.fullscreen,
-            _ => false,
+fn populate(menu: HMENU, owner_draw: bool, rows: &[ActiveRow]) -> bool {
+    let mut position = 0u32;
+    for (index, row) in rows.iter().enumerate() {
+        let (label, separator, checked, enabled) = match row {
+            ActiveRow::Item {
+                label,
+                checked,
+                enabled,
+                ..
+            } => (label.as_str(), false, *checked, *enabled),
+            ActiveRow::Divider => ("", true, false, true),
+            ActiveRow::Padding => {
+                if !owner_draw {
+                    continue;
+                }
+                ("", true, false, true)
+            }
         };
         let mut label = to_wide_null(label);
         let item = MENUITEMINFOW {
@@ -142,8 +257,9 @@ fn populate(menu: HMENU, owner_draw: bool, state: MenuState) -> bool {
             fMask: MIIM_FTYPE | MIIM_ID | MIIM_STATE | MIIM_DATA | MIIM_STRING,
             fType: (if separator { MFT_SEPARATOR } else { 0 })
                 | if owner_draw { MFT_OWNERDRAW } else { 0 },
-            fState: if checked { MFS_CHECKED } else { 0 },
-            wID: position + 1,
+            fState: (if checked { MFS_CHECKED } else { 0 })
+                | if enabled { 0 } else { MFS_DISABLED },
+            wID: u32::try_from(index + 1).unwrap_or(0),
             dwItemData: if owner_draw { index + 1 } else { 0 },
             dwTypeData: label.as_mut_ptr(),
             ..unsafe { std::mem::zeroed() }
@@ -152,6 +268,7 @@ fn populate(menu: HMENU, owner_draw: bool, state: MenuState) -> bool {
         if unsafe { InsertMenuItemW(menu, position, 1, &raw const item) } == 0 {
             return false;
         }
+        position += 1;
     }
     true
 }
@@ -180,27 +297,34 @@ pub(super) unsafe fn handle_message(
         WM_MEASUREITEM => {
             // SAFETY: Win32 provides a writable MEASUREITEMSTRUCT for this message.
             let item = unsafe { &mut *(lparam as *mut MEASUREITEMSTRUCT) };
-            let (_, command) = ITEMS.get(item.itemData.checked_sub(1)?)?;
+            let idx = item.itemData.checked_sub(1)?;
             if item.CtlType != ODT_MENU {
                 return None;
             }
+            let height = ACTIVE_ROWS.with(|slot| match slot.borrow().get(idx)? {
+                ActiveRow::Item { .. } => Some(ROW_HEIGHT),
+                ActiveRow::Divider => Some(SEPARATOR_HEIGHT),
+                ActiveRow::Padding => Some(EDGE_PADDING_HEIGHT),
+            })?;
             let dpi = state.borrow().chrome_scale_dpi;
             item.itemWidth = scale_px_for_dpi(MENU_WIDTH, dpi);
-            let height = if command.is_some() {
-                ROW_HEIGHT
-            } else {
-                SEPARATOR_HEIGHT
-            };
             item.itemHeight = scale_px_for_dpi(height, dpi);
         }
         WM_DRAWITEM => {
             // SAFETY: Win32 provides a DRAWITEMSTRUCT and its menu DC for this message.
             let item = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
-            let (label, _) = ITEMS.get(item.itemData.checked_sub(1)?)?;
+            let idx = item.itemData.checked_sub(1)?;
             if item.CtlType != ODT_MENU {
                 return None;
             }
-            paint(item, &state.borrow(), label);
+            ACTIVE_ROWS.with(|slot| {
+                if let Some(row) = slot.borrow().get(idx) {
+                    paint(item, &state.borrow(), row);
+                    Some(())
+                } else {
+                    None
+                }
+            })?;
         }
         _ => return None,
     }
@@ -216,7 +340,7 @@ fn round_popup_frame(popup: HWND, dpi: u32) {
             return;
         }
         let inset = i32::try_from(scale_px_for_dpi(2, dpi)).unwrap_or(2);
-        let diameter = i32::try_from(scale_px_for_dpi(18, dpi)).unwrap_or(18);
+        let diameter = i32::try_from(scale_px_for_dpi(MENU_CORNER_DIAMETER, dpi)).unwrap_or(32);
         let region = CreateRoundRectRgn(
             inset,
             inset,
@@ -231,7 +355,7 @@ fn round_popup_frame(popup: HWND, dpi: u32) {
     }
 }
 
-fn paint(item: &DRAWITEMSTRUCT, state: &SharedWindowState, label: &str) {
+fn paint(item: &DRAWITEMSTRUCT, state: &SharedWindowState, row: &ActiveRow) {
     let px = |size| i32::try_from(scale_px_for_dpi(size, state.chrome_scale_dpi)).unwrap_or(0);
     let bounds = item.rcItem;
     let dc = item.hDC;
@@ -250,53 +374,84 @@ fn paint(item: &DRAWITEMSTRUCT, state: &SharedWindowState, label: &str) {
         let brush = GetStockObject(DC_BRUSH);
         SetDCBrushColor(dc, color_from_u32(colors::TAB_HOVER_FILL));
         FillRect(dc, &raw const bounds, brush);
-        if label.is_empty() {
-            let middle = bounds.top + (bounds.bottom - bounds.top) / 2;
-            let divider = RECT {
-                top: middle,
-                bottom: middle + 1,
-                ..item_rect(12, 12)
-            };
-            SetDCBrushColor(dc, color_from_u32(colors::OMNIBOX_BORDER_UNFOCUSED));
-            FillRect(dc, &raw const divider, brush);
-        } else {
-            if item.itemState & (ODS_SELECTED | ODS_FOCUS) != 0 {
-                let pill = item_rect(5, 5);
-                SelectObject(dc, brush);
-                SelectObject(dc, GetStockObject(NULL_PEN));
-                SetDCBrushColor(dc, color_from_u32(0x30_32_49));
-                RoundRect(
-                    dc,
-                    pill.left,
-                    pill.top + 1,
-                    pill.right,
-                    pill.bottom - 1,
-                    px(10),
-                    px(10),
-                );
-                let accent = RECT {
-                    left: bounds.left + px(9),
-                    right: bounds.left + px(11),
-                    top: bounds.top + px(7),
-                    bottom: bounds.bottom - px(7),
+        match row {
+            ActiveRow::Padding => {}
+            ActiveRow::Divider => {
+                let middle = bounds.top + (bounds.bottom - bounds.top) / 2;
+                let divider = RECT {
+                    top: middle,
+                    bottom: middle + 1,
+                    ..item_rect(14, 14)
                 };
-                SetDCBrushColor(dc, color_from_u32(colors::ACCENT_INDIGO));
-                FillRect(dc, &raw const accent, brush);
+                SetDCBrushColor(dc, color_from_u32(colors::OMNIBOX_BORDER_UNFOCUSED));
+                FillRect(dc, &raw const divider, brush);
             }
+            ActiveRow::Item { label, .. } => {
+                let disabled = item.itemState & (ODS_DISABLED | ODS_GRAYED) != 0;
+                if !disabled && item.itemState & (ODS_SELECTED | ODS_FOCUS) != 0 {
+                    let pill = item_rect(PILL_INSET_X, PILL_INSET_X);
+                    let inset_y = px(PILL_INSET_Y);
+                    let pill_diameter = px(PILL_CORNER_DIAMETER);
+                    SelectObject(dc, brush);
+                    SelectObject(dc, GetStockObject(NULL_PEN));
+                    SetDCBrushColor(dc, color_from_u32(0x30_32_49));
+                    RoundRect(
+                        dc,
+                        pill.left,
+                        pill.top + inset_y,
+                        pill.right,
+                        pill.bottom - inset_y,
+                        pill_diameter,
+                        pill_diameter,
+                    );
+                    let accent = RECT {
+                        left: bounds.left + px(13),
+                        right: bounds.left + px(15),
+                        top: bounds.top + px(8),
+                        bottom: bounds.bottom - px(8),
+                    };
+                    SetDCBrushColor(dc, color_from_u32(colors::ACCENT_INDIGO));
+                    FillRect(dc, &raw const accent, brush);
+                }
 
-            let (title, shortcut) = label.split_once('\t').unwrap_or((label, ""));
-            SetBkMode(dc, i32::try_from(TRANSPARENT).unwrap_or(1));
-            SelectObject(dc, state.ui_font);
-            SetTextColor(dc, color_from_u32(colors::TEXT_PRIMARY));
-            draw_text(dc, title, item_rect(35, 14), 0);
-            if item.itemState & ODS_CHECKED != 0 {
-                SetTextColor(dc, color_from_u32(colors::ACCENT_INDIGO));
-                draw_text(dc, "✓", item_rect(16, 14), 0);
-            }
-            if !shortcut.is_empty() {
-                SelectObject(dc, state.small_font);
-                SetTextColor(dc, color_from_u32(colors::TEXT_SECONDARY));
-                draw_text(dc, shortcut, item_rect(35, 15), DT_RIGHT);
+                let (title, shortcut) = label.split_once('\t').unwrap_or((label, ""));
+                SetBkMode(dc, i32::try_from(TRANSPARENT).unwrap_or(1));
+                SelectObject(dc, state.ui_font);
+                SetTextColor(
+                    dc,
+                    color_from_u32(if disabled {
+                        colors::ICON_MUTED
+                    } else {
+                        colors::TEXT_PRIMARY
+                    }),
+                );
+                draw_text(
+                    dc,
+                    title,
+                    item_rect(CONTENT_INSET_LEFT, CONTENT_INSET_RIGHT),
+                    0,
+                );
+                if item.itemState & ODS_CHECKED != 0 {
+                    SetTextColor(dc, color_from_u32(colors::ACCENT_INDIGO));
+                    draw_text(dc, "✓", item_rect(20, CONTENT_INSET_RIGHT), 0);
+                }
+                if !shortcut.is_empty() {
+                    SelectObject(dc, state.small_font);
+                    SetTextColor(
+                        dc,
+                        color_from_u32(if disabled {
+                            colors::ICON_MUTED
+                        } else {
+                            colors::TEXT_SECONDARY
+                        }),
+                    );
+                    draw_text(
+                        dc,
+                        shortcut,
+                        item_rect(CONTENT_INSET_LEFT, CONTENT_INSET_RIGHT),
+                        DT_RIGHT,
+                    );
+                }
             }
         }
         RestoreDC(dc, saved);
@@ -315,4 +470,38 @@ fn draw_text(dc: HDC, text: &str, mut bounds: RECT, align: u32) {
             DT_SINGLELINE_VCENTER | DT_NOPREFIX | align,
         )
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_layout_has_edge_padding_and_matching_rounded_corners() {
+        assert!(matches!(ITEMS.first(), Some(MenuRow::Padding)));
+        assert!(matches!(ITEMS.last(), Some(MenuRow::Padding)));
+
+        // Outer menu corners and hover pill corners follow concentric geometry.
+        const {
+            let outer_radius = MENU_CORNER_DIAMETER / 2;
+            let inner_radius = PILL_CORNER_DIAMETER / 2;
+            assert!(outer_radius >= 14);
+            assert!(inner_radius >= 8);
+            assert!(outer_radius - PILL_INSET_X == inner_radius - 1);
+            assert!(EDGE_PADDING_HEIGHT + PILL_INSET_Y == PILL_INSET_X);
+            assert!(CONTENT_INSET_LEFT > PILL_INSET_X + 20);
+            assert!(CONTENT_INSET_RIGHT >= PILL_INSET_X + 10);
+        }
+
+        assert!(
+            ITEMS
+                .iter()
+                .any(|r| matches!(r, MenuRow::Item(_, UiCommand::NewWindow)))
+        );
+        assert!(
+            ITEMS
+                .iter()
+                .any(|r| matches!(r, MenuRow::Item(_, UiCommand::MergeWindows)))
+        );
+    }
 }

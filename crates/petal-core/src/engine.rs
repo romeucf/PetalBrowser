@@ -73,6 +73,8 @@ pub enum NavigationTarget {
     NativeBookmarks,
     /// Native CPU-rendered Downloads history surface (0 Blink renderers, 0 network requests).
     NativeDownloads,
+    /// Native CPU-rendered Browsing history surface (0 Blink renderers, 0 network requests).
+    NativeHistory,
     /// Web URL routed through `//content` and `CreateURLLoaderThrottles`.
     Url(String),
 }
@@ -82,7 +84,7 @@ impl NavigationTarget {
     pub const fn is_native_surface(&self) -> bool {
         matches!(
             self,
-            Self::NativeHome | Self::NativeBookmarks | Self::NativeDownloads
+            Self::NativeHome | Self::NativeBookmarks | Self::NativeDownloads | Self::NativeHistory
         )
     }
 
@@ -92,6 +94,7 @@ impl NavigationTarget {
             Self::NativeHome => "petal://home".to_owned(),
             Self::NativeBookmarks => "petal://bookmarks".to_owned(),
             Self::NativeDownloads => "petal://downloads".to_owned(),
+            Self::NativeHistory => "petal://history".to_owned(),
             Self::Url(url) => extract_host_from_url(url),
         }
     }

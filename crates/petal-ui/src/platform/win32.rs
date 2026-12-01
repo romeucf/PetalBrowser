@@ -5,10 +5,16 @@
 //! `BitBlt` with zero GPU, Direct3D, Vulkan, OpenGL, `wgpu`, or `WebView` contexts.
 
 mod branding;
+mod default_browser;
 mod desktop;
 mod main_menu;
+mod omnibox_popup;
 mod tab_motion;
-pub use desktop::{DesktopChrome, attach_parent_console};
+pub use default_browser::{
+    is_default_browser, open_default_browser_settings, register_default_browser,
+    try_forward_new_window_to_running_instance, try_forward_urls_to_running_instance,
+};
+pub use desktop::{DesktopChrome, attach_parent_console, dispatch_windows};
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -42,19 +48,19 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, EVENT_OBJECT_SHOW, GWL_STYLE, GWLP_USERDATA, GetClientRect,
-    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW,
-    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, MoveWindow, NCCALCSIZE_PARAMS, OBJID_CLIENT, PostMessageW, RegisterClassExW,
-    SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPlacement,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN,
-    TrackPopupMenu, WINDOWPLACEMENT, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS,
-    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, HWND_TOP, IDC_ARROW, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MF_CHECKED,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MoveWindow, NCCALCSIZE_PARAMS, OBJID_CLIENT, PostMessageW,
+    RegisterClassExW, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SPI_GETCLIENTAREAANIMATION,
+    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW,
+    SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW,
+    TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN, TrackPopupMenu, WINDOWPLACEMENT, WM_APP,
+    WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY,
+    WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
+    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::NativeWindowChrome;
@@ -94,6 +100,7 @@ const DT_SINGLELINE_VCENTER: u32 = 0x0000_0024;
 const DT_LEFT_ELLIPSIS: u32 = 0x0000_8024;
 const EN_SETFOCUS_CODE: u32 = 0x0100;
 const EN_KILLFOCUS_CODE: u32 = 0x0200;
+const EN_CHANGE_CODE: u32 = 0x0300;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TAB_FRAME_TIMER: usize = 0x5046;
 const TAB_FRAME_INTERVAL_MS: u32 = 16;
@@ -130,6 +137,7 @@ const STATIC_CLASS_UTF16: &[u16] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChromeHover {
     Tab(TabId),
+    MuteTab(TabId),
     CloseTab(TabId),
     NewTabButton,
     TabListButton,
@@ -166,6 +174,7 @@ struct SharedWindowState {
     active_tab: Option<TabId>,
     content_hwnd: HWND,
     omnibox_hwnd: HWND,
+    history_search_hwnd: HWND,
     focus: FocusRing,
     access: LazyAccessibilityBridge,
     requested_web_tree: Option<TabId>,
@@ -186,6 +195,9 @@ struct SharedWindowState {
     showing_native_home: bool,
     show_bookmarks_bar: bool,
     omnibox_focused: bool,
+    omnibox_programmatic: bool,
+    omnibox_allow_inline: bool,
+    history_search_focused: bool,
     address_edited: bool,
     is_maximized: bool,
     is_fullscreen: bool,
@@ -197,7 +209,9 @@ struct SharedWindowState {
     native_home_tile_count: usize,
     native_home_show_bookmarks: bool,
     native_home_show_downloads: bool,
+    native_home_show_history: bool,
     downloads: Vec<crate::DownloadViewItem>,
+    history: Vec<crate::HistoryViewItem>,
 }
 
 impl SharedWindowState {
@@ -212,6 +226,7 @@ impl SharedWindowState {
             active_tab: None,
             content_hwnd: ptr::null_mut(),
             omnibox_hwnd: ptr::null_mut(),
+            history_search_hwnd: ptr::null_mut(),
             focus: FocusRing::default(),
             access: LazyAccessibilityBridge::default(),
             requested_web_tree: None,
@@ -232,6 +247,9 @@ impl SharedWindowState {
             showing_native_home: false,
             show_bookmarks_bar: false,
             omnibox_focused: false,
+            omnibox_programmatic: false,
+            omnibox_allow_inline: false,
+            history_search_focused: false,
             address_edited: false,
             is_maximized: false,
             is_fullscreen: false,
@@ -243,7 +261,9 @@ impl SharedWindowState {
             native_home_tile_count: 0,
             native_home_show_bookmarks: false,
             native_home_show_downloads: false,
+            native_home_show_history: false,
             downloads: Vec::new(),
+            history: Vec::new(),
         }
     }
 
@@ -994,6 +1014,47 @@ impl Win32ChromeWindow {
                 );
             }
         }
+        let (history_hwnd, show_history, is_fullscreen, logical_w, dpi) = {
+            let state = self.state.borrow();
+            (
+                state.history_search_hwnd,
+                showing_native_home && state.native_home_show_history,
+                state.is_fullscreen,
+                state.chrome_width(),
+                state.chrome_scale_dpi,
+            )
+        };
+        if !history_hwnd.is_null() {
+            if show_history && !is_fullscreen {
+                let top_logical = if show_bookmarks_bar {
+                    CHROME_WITH_BOOKMARKS_HEIGHT_PX
+                } else {
+                    CHROME_STRIP_HEIGHT_PX
+                };
+                let (bx1, by1, bx2, by2) = history_search_box_logical(logical_w, top_logical);
+                let ex1 = scale_px_for_dpi(bx1 + 12, dpi);
+                let ey1 = scale_px_for_dpi(by1 + 8, dpi);
+                let ex2 = scale_px_for_dpi(bx2.saturating_sub(32), dpi);
+                let ey2 = scale_px_for_dpi(by2.saturating_sub(6), dpi);
+                if let (Ok(ex), Ok(ey), Ok(ew), Ok(eh)) = (
+                    to_i32(ex1),
+                    to_i32(ey1),
+                    to_i32(ex2.saturating_sub(ex1)),
+                    to_i32(ey2.saturating_sub(ey1)),
+                ) {
+                    // SAFETY: `history_hwnd` is a valid child EDIT control on this thread.
+                    unsafe {
+                        MoveWindow(history_hwnd, ex, ey, ew.max(40), eh.max(18), 1);
+                        ShowWindow(history_hwnd, SW_SHOW);
+                    }
+                }
+            } else {
+                // SAFETY: `history_hwnd` is a valid child EDIT control on this thread.
+                unsafe {
+                    ShowWindow(history_hwnd, SW_HIDE);
+                }
+            }
+        }
     }
 
     fn sync_client_dimensions_from_hwnd(&mut self) -> Result<(), UiError> {
@@ -1127,7 +1188,9 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
             state.native_home_tile_count = model.native_home.pinned_tiles.len();
             state.native_home_show_bookmarks = model.native_home.show_bookmarks_view;
             state.native_home_show_downloads = model.native_home.show_downloads_view;
+            state.native_home_show_history = model.native_home.show_history_view;
             state.downloads.clone_from(&model.native_home.downloads);
+            state.history.clone_from(&model.native_home.history);
             state.focus.configure(
                 model.show_bookmarks_bar,
                 active_tab.is_some() && !model.showing_native_home,
@@ -1343,6 +1406,7 @@ impl Drop for Win32ChromeWindow {
         }
 
         if !self.hwnd.is_null() {
+            default_browser::unmark_interactive_window(self.hwnd);
             // SAFETY: Clear `GWLP_USERDATA` before destroying `hwnd` and releasing `state_raw`.
             unsafe {
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
@@ -1381,9 +1445,9 @@ pub const fn command_for_hit(hit: TabStripHit) -> UiCommand {
 
 /// Translates a Win32 virtual-key + modifier chord into a browser [`UiCommand`].
 ///
-/// Covers `Ctrl+T`, `Ctrl+W`, `Ctrl+Shift+T`, `Ctrl+L`, `Ctrl+F`, `Ctrl+P`, `Ctrl+S`,
-/// `Ctrl+R`, `Ctrl+Shift+R`, `Ctrl+D`, `Ctrl+Plus`/`Ctrl+Minus`/`Ctrl+0`, `F5`, `F12`, and
-/// `Shift+Esc`.
+/// Covers `Ctrl+T`, `Ctrl+W`, `Ctrl+Shift+T`, `Ctrl+L`, `Ctrl+H`, `Ctrl+J`, `Ctrl+F`,
+/// `Ctrl+P`, `Ctrl+S`, `Ctrl+R`, `Ctrl+Shift+R`, `Ctrl+D`, `Ctrl+Plus`/`Ctrl+Minus`/`Ctrl+0`,
+/// `F5`, `F11`, `F12`, and `Shift+Esc`.
 pub const fn translate_accelerator(
     vk: u16,
     ctrl: bool,
@@ -1401,12 +1465,14 @@ pub const fn translate_accelerator(
 
     if ctrl && !shift {
         return match vk {
+            0x4e => Some(UiCommand::NewWindow),
             0x54 => Some(UiCommand::NewTab),
             0x57 => match active_tab {
                 Some(id) => Some(UiCommand::CloseTab(id)),
                 None => None,
             },
             0x44 => Some(UiCommand::ToggleBookmark),
+            0x48 => Some(UiCommand::OpenHistory),
             0x4D => match active_tab {
                 Some(id) => Some(UiCommand::ToggleMute(id)),
                 None => None,
@@ -1429,6 +1495,7 @@ pub const fn translate_accelerator(
         return match vk {
             0x54 => Some(UiCommand::ReopenClosedTab),
             0x4e => Some(UiCommand::NewPrivateTab),
+            0x4d => Some(UiCommand::MergeWindows),
             0x4f => Some(UiCommand::OpenBookmarks),
             0x4b => match active_tab {
                 Some(id) => Some(UiCommand::ToggleKeepActive(id)),
@@ -1709,9 +1776,8 @@ fn hit_test_chrome(state: &SharedWindowState, x: u32, y: u32) -> Option<ChromeHo
         if let Some(hit) = state.tab_hit(x, y) {
             return Some(match hit {
                 TabStripHit::CloseButton(id) => ChromeHover::CloseTab(id),
-                TabStripHit::Tab(id) | TabStripHit::PinToggle(id) | TabStripHit::MuteToggle(id) => {
-                    ChromeHover::Tab(id)
-                }
+                TabStripHit::MuteToggle(id) => ChromeHover::MuteTab(id),
+                TabStripHit::Tab(id) | TabStripHit::PinToggle(id) => ChromeHover::Tab(id),
                 TabStripHit::NewTabButton | TabStripHit::GroupPill(_) => ChromeHover::NewTabButton,
             });
         }
@@ -1953,6 +2019,7 @@ enum ClickAction {
     DownloadsMenu(u32, u32),
     MainMenu(u32, u32),
     FocusEdit(HWND),
+    ClearHistorySearch(HWND),
 }
 
 fn handle_row1_click(
@@ -2044,10 +2111,12 @@ fn queue_click(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, x: u32, y: u
         } else if state.show_bookmarks_bar && y < geom.total_height_px {
             handle_row3_click(&mut state, &geom, x, y);
             ClickAction::None
+        } else if state.showing_native_home && state.native_home_show_downloads {
+            handle_downloads_page_click(&mut state, x, y, geom.total_height_px);
+            ClickAction::None
+        } else if state.showing_native_home && state.native_home_show_history {
+            handle_history_page_click(&mut state, x, y, geom.total_height_px, geom.width_px)
         } else {
-            if state.showing_native_home && state.native_home_show_downloads {
-                handle_downloads_page_click(&mut state, x, y, geom.total_height_px);
-            }
             ClickAction::None
         }
     };
@@ -2068,6 +2137,15 @@ fn queue_click(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, x: u32, y: u
                 if GetFocus() != edit {
                     SetFocus(edit);
                     windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(edit, 0x00B1, 0, -1);
+                }
+            }
+        }
+        ClickAction::ClearHistorySearch(edit) => {
+            if !edit.is_null() {
+                // SAFETY: `edit` is the child history search HWND owned by this window.
+                unsafe {
+                    SetWindowTextW(edit, to_wide_null("").as_ptr());
+                    SetFocus(edit);
                 }
             }
         }
@@ -2192,6 +2270,71 @@ fn format_download_subtitle(item: &crate::DownloadViewItem) -> String {
     }
 }
 
+fn history_search_box_logical(chrome_width: u32, chrome_top: u32) -> (u32, u32, u32, u32) {
+    let x1 = 32;
+    let x2 = chrome_width.saturating_sub(32).min(x1 + 640).max(x1 + 120);
+    let y1 = chrome_top + 64;
+    let y2 = chrome_top + 100;
+    (x1, y1, x2, y2)
+}
+
+fn handle_history_page_click(
+    state: &mut SharedWindowState,
+    x: u32,
+    y: u32,
+    chrome_top: u32,
+    chrome_width: u32,
+) -> ClickAction {
+    // "Clear History" button on the top-right of the History header.
+    let clear_x1 = chrome_width.saturating_sub(148);
+    let clear_x2 = chrome_width.saturating_sub(32);
+    if !state.history.is_empty()
+        && x >= clear_x1
+        && x < clear_x2
+        && y >= chrome_top + 22
+        && y < chrome_top + 52
+    {
+        state.commands.push_back(UiCommand::ClearHistory);
+        return ClickAction::None;
+    }
+
+    // History search input bar (including clear-search "×" button).
+    let (sx1, sy1, sx2, sy2) = history_search_box_logical(chrome_width, chrome_top);
+    if x >= sx1 && x < sx2 && y >= sy1 && y < sy2 {
+        if !state.native_home_search.is_empty() && x >= sx2.saturating_sub(32) {
+            state.native_home_search.clear();
+            state
+                .commands
+                .push_back(UiCommand::SearchHistory(String::new()));
+            return ClickAction::ClearHistorySearch(state.history_search_hwnd);
+        }
+        if !state.history_search_hwnd.is_null() {
+            return ClickAction::FocusEdit(state.history_search_hwnd);
+        }
+        return ClickAction::None;
+    }
+
+    let list_top = chrome_top + 140;
+    let right = chrome_width.saturating_sub(32);
+    let remove_x1 = chrome_width.saturating_sub(60);
+    if x < 32 || x >= right || y < list_top {
+        return ClickAction::None;
+    }
+    let idx = usize::try_from((y - list_top) / 52).unwrap_or(usize::MAX);
+    if let Some(item) = state.history.get(idx) {
+        if x >= remove_x1 {
+            state
+                .commands
+                .push_back(UiCommand::DeleteHistoryEntry(item.url.clone()));
+        } else {
+            state
+                .commands
+                .push_back(UiCommand::Navigate(item.url.clone()));
+        }
+    }
+    ClickAction::None
+}
+
 fn handle_downloads_page_click(state: &mut SharedWindowState, x: u32, y: u32, chrome_top: u32) {
     let list_top = chrome_top + 104;
     if x < 32 || y < list_top {
@@ -2290,13 +2433,21 @@ fn show_main_menu(
     anchor_x: u32,
     anchor_y: u32,
 ) {
-    let menu_state = {
+    let (menu_state, mergeable_windows) = {
         let s = state_cell.borrow();
-        main_menu::MenuState {
+        let mergeable = s
+            .last_model
+            .as_ref()
+            .map(|m| m.mergeable_windows.clone())
+            .unwrap_or_default();
+        let state = main_menu::MenuState {
             bookmarks: s.show_bookmarks_bar,
             shields: s.last_model.as_ref().is_some_and(|m| m.shields_active),
             fullscreen: s.is_fullscreen,
-        }
+            is_default_browser: default_browser::is_default_browser(),
+            can_merge_windows: !mergeable.is_empty(),
+        };
+        (state, mergeable)
     };
 
     let mut pt = POINT {
@@ -2306,7 +2457,17 @@ fn show_main_menu(
 
     // SAFETY: The live parent window owns this client point.
     unsafe { ClientToScreen(hwnd, &raw mut pt) };
-    if let Some(ui_cmd) = main_menu::track(hwnd, pt, menu_state) {
+    let selected = match main_menu::track(hwnd, pt, menu_state) {
+        Some(UiCommand::MergeWindows) if mergeable_windows.is_empty() => None,
+        Some(UiCommand::MergeWindows) if mergeable_windows.len() == 1 => {
+            Some(UiCommand::MergeWindow(0))
+        }
+        Some(UiCommand::MergeWindows) => {
+            main_menu::track_merge_picker(hwnd, pt, &mergeable_windows)
+        }
+        other => other,
+    };
+    if let Some(ui_cmd) = selected {
         state_cell.borrow_mut().commands.push_back(ui_cmd);
     }
 }
@@ -2408,21 +2569,12 @@ unsafe fn handle_wm_paint(hwnd: HWND, state_ptr: *const RefCell<SharedWindowStat
                     }
                 }
                 if GetFocus() == hwnd {
-                    let geom =
-                        ChromeGeometry::compute(state.chrome_width(), state.show_bookmarks_bar);
-                    let omni = geom.omnibox_rect;
                     let (left, top, right, bottom) = match state.focus.target() {
                         FocusTarget::Tabs => (
                             1,
                             1,
                             to_i32(state.chrome_width()).unwrap_or(1) - 1,
                             to_i32(TAB_ROW_HEIGHT_PX.saturating_sub(1)).unwrap_or(37),
-                        ),
-                        FocusTarget::Address => (
-                            to_i32(omni.x1).unwrap_or(0),
-                            to_i32(omni.y1).unwrap_or(0),
-                            to_i32(omni.x2).unwrap_or(w - 1),
-                            to_i32(omni.y2).unwrap_or(69),
                         ),
                         FocusTarget::Bookmarks => (
                             1,
@@ -2431,7 +2583,9 @@ unsafe fn handle_wm_paint(hwnd: HWND, state_ptr: *const RefCell<SharedWindowStat
                             to_i32(CHROME_WITH_BOOKMARKS_HEIGHT_PX.saturating_sub(1))
                                 .unwrap_or(105),
                         ),
-                        FocusTarget::Web => (0, 0, 0, 0),
+                        // The omnibox renders its own rounded focus border; Win32's
+                        // rectangular DrawFocusRect would draw a dotted box around it.
+                        FocusTarget::Address | FocusTarget::Web => (0, 0, 0, 0),
                     };
                     let scale = |value: i32| {
                         to_i32(scale_px_for_dpi(
@@ -2497,6 +2651,23 @@ unsafe fn handle_wm_keydown(
     false
 }
 
+fn read_edit_text(edit: HWND) -> String {
+    if edit.is_null() {
+        return String::new();
+    }
+    // SAFETY: Reading window text from a live Win32 EDIT child control on this UI thread.
+    unsafe {
+        let capacity = usize::try_from(GetWindowTextLengthW(edit)).unwrap_or_default() + 1;
+        let mut text = vec![0u16; capacity];
+        let len = GetWindowTextW(
+            edit,
+            text.as_mut_ptr(),
+            i32::try_from(capacity).unwrap_or(i32::MAX),
+        );
+        String::from_utf16_lossy(&text[..usize::try_from(len.max(0)).unwrap_or(0)])
+    }
+}
+
 unsafe fn handle_wm_command(
     hwnd: HWND,
     state_cell: &RefCell<SharedWindowState>,
@@ -2508,19 +2679,63 @@ unsafe fn handle_wm_command(
     let changed = {
         let mut state = state_cell.borrow_mut();
         if !ctrl_hwnd.is_null() && ctrl_hwnd == state.omnibox_hwnd {
-            let next = match notify_code {
-                EN_SETFOCUS_CODE => Some(true),
-                EN_KILLFOCUS_CODE => Some(false),
-                _ => None,
-            };
-            if let Some(focused) = next
-                && focused != state.omnibox_focused
-            {
-                state.omnibox_focused = focused;
-                state.repaint_from_cached();
-                true
-            } else {
-                false
+            match notify_code {
+                EN_SETFOCUS_CODE | EN_KILLFOCUS_CODE => {
+                    let focused = notify_code == EN_SETFOCUS_CODE;
+                    if focused == state.omnibox_focused {
+                        false
+                    } else {
+                        state.omnibox_focused = focused;
+                        state.repaint_from_cached();
+                        true
+                    }
+                }
+                EN_CHANGE_CODE if !state.omnibox_programmatic => {
+                    let query = read_edit_text(ctrl_hwnd);
+                    let (mut start, mut end) = (0_u32, 0_u32);
+                    // SAFETY: `ctrl_hwnd` is the live omnibox EDIT control on this thread.
+                    unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                            ctrl_hwnd,
+                            0x00B0,
+                            (&raw mut start) as usize,
+                            (&raw mut end) as isize,
+                        );
+                    }
+                    let utf16_len = u32::try_from(query.encode_utf16().count()).unwrap_or(u32::MAX);
+                    let caret_at_end = start == end && end == utf16_len;
+                    let allow_inline =
+                        state.omnibox_allow_inline && caret_at_end && !query.is_empty();
+                    state.omnibox_allow_inline = false;
+                    state.commands.push_back(UiCommand::OmniboxInputChanged {
+                        query,
+                        allow_inline,
+                    });
+                    false
+                }
+                _ => false,
+            }
+        } else if !ctrl_hwnd.is_null() && ctrl_hwnd == state.history_search_hwnd {
+            match notify_code {
+                EN_SETFOCUS_CODE if !state.history_search_focused => {
+                    state.history_search_focused = true;
+                    true
+                }
+                EN_KILLFOCUS_CODE if state.history_search_focused => {
+                    state.history_search_focused = false;
+                    true
+                }
+                EN_CHANGE_CODE => {
+                    let query = read_edit_text(ctrl_hwnd);
+                    if query == state.native_home_search {
+                        false
+                    } else {
+                        state.native_home_search.clone_from(&query);
+                        state.commands.push_back(UiCommand::SearchHistory(query));
+                        true
+                    }
+                }
+                _ => false,
             }
         } else {
             false
@@ -2605,6 +2820,29 @@ fn handle_tab_input(
     })
 }
 
+unsafe fn handle_state_submessage(
+    hwnd: HWND,
+    state: &RefCell<SharedWindowState>,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<LRESULT> {
+    if let Some(result) = handle_accessibility_message(hwnd, state, msg, wparam, lparam) {
+        return Some(result);
+    }
+    // SAFETY: Windows supplies the item structures for these owner-draw messages.
+    if let Some(result) = unsafe { main_menu::handle_message(hwnd, state, msg, wparam, lparam) } {
+        return Some(result);
+    }
+    if let Some(result) = handle_tab_input(hwnd, state, msg, wparam, lparam) {
+        return Some(result);
+    }
+    if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_COPYDATA {
+        return unsafe { default_browser::handle_wm_copydata(state, lparam) };
+    }
+    None
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -2615,20 +2853,11 @@ unsafe extern "system" fn wnd_proc(
     let state_ptr =
         unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<SharedWindowState>;
 
-    if !state_ptr.is_null() {
-        // SAFETY: The parent window owns the published Rc on this UI thread.
-        let state = unsafe { &*state_ptr };
-        if let Some(result) = handle_accessibility_message(hwnd, state, msg, wparam, lparam) {
-            return result;
-        }
-        // SAFETY: Windows supplies the item structures for these owner-draw messages.
-        if let Some(result) = unsafe { main_menu::handle_message(hwnd, state, msg, wparam, lparam) }
-        {
-            return result;
-        }
-        if let Some(result) = handle_tab_input(hwnd, state, msg, wparam, lparam) {
-            return result;
-        }
+    if !state_ptr.is_null()
+        && let Some(result) =
+            unsafe { handle_state_submessage(hwnd, &*state_ptr, msg, wparam, lparam) }
+    {
+        return result;
     }
 
     match msg {
@@ -2665,7 +2894,9 @@ unsafe extern "system" fn wnd_proc(
             let hdc = wparam as HDC;
             // SAFETY: `state_ptr` is valid on the UI thread.
             let mut state = unsafe { (*state_ptr).borrow_mut() };
-            if !edit_hwnd.is_null() && edit_hwnd == state.omnibox_hwnd {
+            if !edit_hwnd.is_null()
+                && (edit_hwnd == state.omnibox_hwnd || edit_hwnd == state.history_search_hwnd)
+            {
                 state.ensure_fonts_and_brushes();
                 // SAFETY: Setting ultra-dark omnibox text/background colors on `hdc`.
                 unsafe {
@@ -2813,22 +3044,22 @@ fn paint_tab_strip_tabs(
 
     let plus_x1 = layout.new_tab_button_x_px as f32;
     let plus_x2 = (layout.new_tab_button_x_px + NEW_TAB_BUTTON_WIDTH_PX) as f32;
+    let plus_center_x = (plus_x1 + plus_x2) * 0.5;
+    let plus_center_y = (TAB_ROW_HEIGHT_PX as f32) * 0.5;
     if hovered == Some(ChromeHover::NewTabButton) {
-        canvas.fill_rounded_rect(
-            plus_x1,
-            4.0,
-            plus_x2,
-            (TAB_ROW_HEIGHT_PX - 4) as f32,
-            ICON_BUTTON_RADIUS_PX,
+        canvas.fill_circle(
+            plus_center_x,
+            plus_center_y,
+            14.0,
             colors::WHITE,
             colors::HOVER_OVERLAY_ALPHA,
         );
     }
     icons::draw_plus(
         canvas,
-        (plus_x1 + plus_x2) * 0.5,
-        (TAB_ROW_HEIGHT_PX as f32) * 0.5,
-        6.5,
+        plus_center_x,
+        plus_center_y,
+        6.0,
         if hovered == Some(ChromeHover::NewTabButton) {
             colors::TEXT_PRIMARY
         } else {
@@ -2855,6 +3086,7 @@ fn paint_tab_slot(
         .min(TAB_ROW_HEIGHT_PX as f32);
 
     let is_hovered = hovered == Some(ChromeHover::Tab(slot.tab_id))
+        || hovered == Some(ChromeHover::MuteTab(slot.tab_id))
         || hovered == Some(ChromeHover::CloseTab(slot.tab_id));
 
     if tabs.is_dragging(slot.tab_id) {
@@ -2901,10 +3133,21 @@ fn paint_tab_slot(
 
         if !slot.is_pinned {
             if slot.audio_state != AudioState::Silent && slot.width_px >= 64 {
+                let mute_pos_x = x + 36.0;
+                let mute_pos_y = center_y + y;
+                if hovered == Some(ChromeHover::MuteTab(slot.tab_id)) {
+                    canvas.fill_circle(
+                        mute_pos_x,
+                        mute_pos_y,
+                        9.0,
+                        colors::WHITE,
+                        colors::CLOSE_TAB_HOVER_ALPHA,
+                    );
+                }
                 icons::draw_audio_badge(
                     canvas,
-                    x + 36.0,
-                    center_y + y,
+                    mute_pos_x,
+                    mute_pos_y,
                     slot.audio_state == AudioState::Muted,
                 );
             }
@@ -3275,7 +3518,9 @@ fn paint_native_home_cpu(hdc: HDC, state: &SharedWindowState) {
     }
 
     fill_solid_rect(hdc, 0, top, w, h, color_from_u32(colors::NATIVE_HOME_BG));
-    let heading = if state.native_home_show_downloads {
+    let heading = if state.native_home_show_history {
+        "Petal History (0 Blink Renderers)"
+    } else if state.native_home_show_downloads {
         "Petal Downloads (0 Blink Renderers)"
     } else if state.native_home_show_bookmarks {
         "Petal Bookmarks (0 Blink Renderers)"
@@ -3284,6 +3529,7 @@ fn paint_native_home_cpu(hdc: HDC, state: &SharedWindowState) {
     };
     let branded = !state.native_home_show_bookmarks
         && !state.native_home_show_downloads
+        && !state.native_home_show_history
         && branding::paint_home_logo(hdc, w, h, top);
     let old_font = if state.ui_font.is_null() {
         ptr::null_mut()
@@ -3292,17 +3538,27 @@ fn paint_native_home_cpu(hdc: HDC, state: &SharedWindowState) {
         unsafe { SelectObject(hdc, state.ui_font.cast()) }
     };
     if !branded {
+        let sx = to_i32(scale_px_for_dpi(32, state.chrome_scale_dpi)).unwrap_or(32);
+        let sy1 = top + to_i32(scale_px_for_dpi(24, state.chrome_scale_dpi)).unwrap_or(24);
+        let sy2 = top + to_i32(scale_px_for_dpi(56, state.chrome_scale_dpi)).unwrap_or(56);
+        let right = if state.native_home_show_history {
+            w - to_i32(scale_px_for_dpi(160, state.chrome_scale_dpi)).unwrap_or(160)
+        } else {
+            w - sx
+        };
         draw_text_line(
             hdc,
             heading,
-            32,
-            top + 24,
-            w - 32,
-            top + 56,
+            sx,
+            sy1,
+            right.max(sx),
+            sy2,
             color_from_u32(colors::TEXT_PRIMARY),
         );
     }
-    if state.native_home_show_downloads {
+    if state.native_home_show_history {
+        paint_native_history_cpu(hdc, state, top, w, h);
+    } else if state.native_home_show_downloads {
         paint_native_downloads_cpu(hdc, state, top, w, h);
     } else {
         let summary_top = if branded { top + 156 } else { top + 64 };
@@ -3323,6 +3579,211 @@ fn paint_native_home_cpu(hdc: HDC, state: &SharedWindowState) {
     if !old_font.is_null() {
         // SAFETY: Restoring previous font on `hdc`.
         unsafe { SelectObject(hdc, old_font) };
+    }
+}
+
+fn format_history_age(visited_at_secs: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(visited_at_secs);
+    let delta = (now - visited_at_secs).max(0);
+    if delta < 60 {
+        "Just now".to_owned()
+    } else if delta < 3_600 {
+        format!("{}m ago", delta / 60)
+    } else if delta < 86_400 {
+        format!("{}h ago", delta / 3_600)
+    } else {
+        format!("{}d ago", delta / 86_400)
+    }
+}
+
+fn paint_native_history_cpu(hdc: HDC, state: &SharedWindowState, top: i32, w: i32, h: i32) {
+    let chrome_w = state.chrome_width();
+    paint_history_controls(hdc, state, top, w, chrome_w);
+    paint_history_rows(hdc, state, top, w, h, chrome_w);
+}
+
+fn paint_history_controls(hdc: HDC, state: &SharedWindowState, top: i32, w: i32, chrome_w: u32) {
+    let scale = |v: u32| to_i32(scale_px_for_dpi(v, state.chrome_scale_dpi)).unwrap_or(0);
+    let chrome_top_logical = if state.is_fullscreen {
+        0
+    } else if state.show_bookmarks_bar {
+        CHROME_WITH_BOOKMARKS_HEIGHT_PX
+    } else {
+        CHROME_STRIP_HEIGHT_PX
+    };
+    let pad_x = scale(32);
+
+    if !state.history.is_empty() {
+        let cx1 = scale(chrome_w.saturating_sub(148));
+        let cx2 = scale(chrome_w.saturating_sub(32));
+        let cy1 = scale(22) + top;
+        let cy2 = scale(52) + top;
+        fill_solid_rect(
+            hdc,
+            cx1,
+            cy1,
+            cx2,
+            cy2,
+            color_from_u32(colors::BORDER_SUBTLE),
+        );
+        draw_text_line(
+            hdc,
+            "Clear History",
+            cx1 + scale(14),
+            cy1,
+            cx2 - scale(10),
+            cy2,
+            color_from_u32(colors::TEXT_PRIMARY),
+        );
+    }
+
+    let (bx1, by1, bx2, by2) = history_search_box_logical(chrome_w, chrome_top_logical);
+    let (sx1, sy1, sx2, sy2) = (scale(bx1), scale(by1), scale(bx2), scale(by2));
+    let border_color = if state.history_search_focused {
+        colors::OMNIBOX_BORDER_FOCUSED
+    } else {
+        colors::OMNIBOX_BORDER_UNFOCUSED
+    };
+    fill_solid_rect(hdc, sx1, sy1, sx2, sy2, color_from_u32(border_color));
+    fill_solid_rect(
+        hdc,
+        sx1 + 1,
+        sy1 + 1,
+        sx2 - 1,
+        sy2 - 1,
+        color_from_u32(colors::OMNIBOX_FILL),
+    );
+    if state.history_search_hwnd.is_null() {
+        let (text, color) = if state.native_home_search.is_empty() {
+            (
+                "Search history by title or URL...",
+                color_from_u32(colors::ICON_MUTED),
+            )
+        } else {
+            (
+                state.native_home_search.as_str(),
+                color_from_u32(colors::TEXT_PRIMARY),
+            )
+        };
+        draw_text_line(hdc, text, sx1 + scale(12), sy1, sx2 - scale(36), sy2, color);
+    }
+    if !state.native_home_search.is_empty() {
+        draw_text_line(
+            hdc,
+            "×",
+            sx2 - scale(24),
+            sy1,
+            sx2 - scale(6),
+            sy2,
+            color_from_u32(colors::TEXT_SECONDARY),
+        );
+    }
+
+    let query = state.native_home_search.trim();
+    let subtitle = if state.history.is_empty() {
+        if query.is_empty() {
+            "No browsing history recorded yet.".to_owned()
+        } else {
+            format!("No history matching \"{query}\"")
+        }
+    } else if query.is_empty() {
+        format!(
+            "{} visited page(s) — Click an entry to open",
+            state.history.len()
+        )
+    } else {
+        format!(
+            "{} match(es) for \"{query}\" — Click an entry to open",
+            state.history.len()
+        )
+    };
+    draw_text_line(
+        hdc,
+        &subtitle,
+        pad_x,
+        top + scale(106),
+        w - pad_x,
+        top + scale(134),
+        color_from_u32(colors::TEXT_SECONDARY),
+    );
+}
+
+fn paint_history_rows(
+    hdc: HDC,
+    state: &SharedWindowState,
+    top: i32,
+    w: i32,
+    h: i32,
+    chrome_w: u32,
+) {
+    let scale = |v: u32| to_i32(scale_px_for_dpi(v, state.chrome_scale_dpi)).unwrap_or(0);
+    let pad_x = scale(32);
+    let row_h = scale(52).max(1);
+    let mut row_y = top + scale(140);
+    let remove_x1 = scale(chrome_w.saturating_sub(60));
+    let remove_x2 = scale(chrome_w.saturating_sub(32));
+    for item in &state.history {
+        if row_y + row_h > h {
+            break;
+        }
+        fill_solid_rect(
+            hdc,
+            pad_x,
+            row_y,
+            w - pad_x,
+            row_y + 1,
+            color_from_u32(colors::BORDER_SUBTLE),
+        );
+        let heading = if item.title.is_empty() {
+            &item.url
+        } else {
+            &item.title
+        };
+        draw_text_line(
+            hdc,
+            heading,
+            pad_x,
+            row_y + scale(6),
+            remove_x1 - scale(8),
+            row_y + scale(28),
+            color_from_u32(colors::TEXT_PRIMARY),
+        );
+        let detail = format!(
+            "{}  ·  {}",
+            format_history_age(item.visited_at_secs),
+            item.url
+        );
+        if !state.small_font.is_null() {
+            // SAFETY: Switching to cached small font for URL/timestamp subtitle.
+            unsafe { SelectObject(hdc, state.small_font.cast()) };
+        }
+        draw_text_line(
+            hdc,
+            &detail,
+            pad_x,
+            row_y + scale(28),
+            remove_x1 - scale(8),
+            row_y + scale(48),
+            color_from_u32(colors::TEXT_SECONDARY),
+        );
+        if !state.ui_font.is_null() {
+            // SAFETY: Restoring cached UI font for entry titles and next rows.
+            unsafe { SelectObject(hdc, state.ui_font.cast()) };
+        }
+        draw_text_line(
+            hdc,
+            "×",
+            remove_x1 + scale(8),
+            row_y + scale(12),
+            remove_x2,
+            row_y + scale(38),
+            color_from_u32(colors::TEXT_SECONDARY),
+        );
+        row_y += row_h;
     }
 }
 
@@ -3573,6 +4034,7 @@ mod tests {
             show_bookmarks_bar,
             showing_native_home,
             fullscreen: false,
+            mergeable_windows: Vec::new(),
             native_home: NativeHomeModel::new(),
         }
     }
@@ -3583,6 +4045,14 @@ mod tests {
         assert_eq!(
             translate_accelerator(u16::from(b'T'), true, false, false, active),
             Some(UiCommand::NewTab)
+        );
+        assert_eq!(
+            translate_accelerator(u16::from(b'N'), true, false, false, active),
+            Some(UiCommand::NewWindow)
+        );
+        assert_eq!(
+            translate_accelerator(u16::from(b'M'), true, true, false, active),
+            Some(UiCommand::MergeWindows)
         );
         assert_eq!(
             translate_accelerator(u16::from(b'W'), true, false, false, active),
@@ -3599,6 +4069,10 @@ mod tests {
         assert_eq!(
             translate_accelerator(u16::from(b'L'), true, false, false, active),
             Some(UiCommand::FocusAddressBar)
+        );
+        assert_eq!(
+            translate_accelerator(u16::from(b'H'), true, false, false, active),
+            Some(UiCommand::OpenHistory)
         );
         assert_eq!(
             translate_accelerator(u16::from(b'J'), true, false, false, active),
@@ -3712,7 +4186,7 @@ mod tests {
         );
         let normal = layout.visible_tabs.iter().find(|s| !s.is_pinned).unwrap();
         assert_eq!(
-            win.handle_click_at(normal.x_px + 10, 16),
+            win.handle_click_at(normal.x_px + 36, 16),
             Some(TabStripHit::MuteToggle(TabId::new(2)))
         );
         assert_eq!(
@@ -4100,6 +4574,49 @@ mod tests {
                 r"C:\Users\Test\Downloads\petal-setup.exe".to_owned()
             )]
         );
+    }
+
+    #[test]
+    fn history_page_renders_and_dispatches_open_delete_clear_and_search_clear() {
+        let mut win = Win32ChromeWindow::new("Petal History Test", 960, 640, false)
+            .expect("hidden Win32ChromeWindow should create cleanly");
+        let mut model = sample_model(false, true);
+        model.native_home.show_history_view = true;
+        model.native_home.search_query = "rust".to_owned();
+        model.native_home.history = vec![crate::HistoryViewItem {
+            title: "The Rust Programming Language".to_owned(),
+            url: "https://www.rust-lang.org/".to_owned(),
+            visited_at_secs: 1_700_000_000,
+        }];
+        win.render(&model).expect("render history view");
+        win.drain_commands();
+
+        // Click on the history row -> Navigate to URL.
+        queue_click(win.hwnd, &win.state, 120, 72 + 156);
+        assert_eq!(
+            win.drain_commands(),
+            vec![UiCommand::Navigate("https://www.rust-lang.org/".to_owned())]
+        );
+
+        // Click on the row's remove "×" button -> DeleteHistoryEntry.
+        queue_click(win.hwnd, &win.state, 960 - 44, 72 + 156);
+        assert_eq!(
+            win.drain_commands(),
+            vec![UiCommand::DeleteHistoryEntry(
+                "https://www.rust-lang.org/".to_owned()
+            )]
+        );
+
+        // Click the search bar clear button -> SearchHistory("").
+        queue_click(win.hwnd, &win.state, 32 + 640 - 12, 72 + 80);
+        assert_eq!(
+            win.drain_commands(),
+            vec![UiCommand::SearchHistory(String::new())]
+        );
+
+        // Click "Clear History" in the header -> ClearHistory.
+        queue_click(win.hwnd, &win.state, 960 - 60, 72 + 36);
+        assert_eq!(win.drain_commands(), vec![UiCommand::ClearHistory]);
     }
 
     #[test]

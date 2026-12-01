@@ -212,6 +212,35 @@ impl TabManager {
         Ok(&self.tabs[insert_idx])
     }
 
+    /// Adopts an existing [`ManagedTab`] (e.g. merged from another window), keeping its history and pinned state.
+    pub fn adopt_tab(&mut self, mut tab: ManagedTab) -> Result<&ManagedTab, FeatureError> {
+        let id = tab.id;
+        if self.tabs.iter().any(|existing| existing.id == id) {
+            return Err(FeatureError::InvalidState(format!(
+                "tab {} already exists",
+                id.get()
+            )));
+        }
+        tab.group_id = None;
+        let insert_idx = if tab.pinned {
+            self.pinned_count()
+        } else {
+            self.tabs.len()
+        };
+        self.tabs.insert(insert_idx, tab);
+        if self.active_tab.is_none() {
+            self.active_tab = Some(id);
+        }
+        Ok(&self.tabs[insert_idx])
+    }
+
+    /// Removes and returns all tabs from this manager (used when merging into another window).
+    pub fn take_all_tabs(&mut self) -> Vec<ManagedTab> {
+        self.active_tab = None;
+        self.groups.clear();
+        std::mem::take(&mut self.tabs)
+    }
+
     /// Closes a tab, updates the active tab, and records `Normal`-profile tabs for `Ctrl+Shift+T`.
     ///
     /// `ProfileMode::Incognito` tabs are never pushed onto the `recently_closed` stack.
@@ -517,6 +546,7 @@ impl TabManager {
                     NavigationTarget::NativeHome => "petal://home".contains(&needle),
                     NavigationTarget::NativeBookmarks => "petal://bookmarks".contains(&needle),
                     NavigationTarget::NativeDownloads => "petal://downloads".contains(&needle),
+                    NavigationTarget::NativeHistory => "petal://history".contains(&needle),
                 };
                 title_matches || url_matches
             })
@@ -1238,6 +1268,72 @@ mod tests {
                 .get_group(TabGroupId::new(2))
                 .unwrap()
                 .collapsed
+        );
+    }
+
+    #[test]
+    fn take_all_tabs_and_adopt_tab_preserve_pinned_and_history() {
+        let mut target = TabManager::new();
+        target
+            .open_tab(
+                TabId::new(1),
+                ProfileMode::Normal,
+                url("https://target.example"),
+                "Target",
+                false,
+            )
+            .unwrap();
+
+        let mut source = TabManager::new();
+        let gid = source.create_group("Grp", TabGroupColor::Pink);
+        source
+            .open_tab(
+                TabId::new(2),
+                ProfileMode::Normal,
+                url("https://pinned.example"),
+                "Pinned Source",
+                true,
+            )
+            .unwrap();
+        source
+            .open_tab(
+                TabId::new(3),
+                ProfileMode::Normal,
+                url("https://other.example"),
+                "Normal Source",
+                false,
+            )
+            .unwrap();
+        source.assign_tab_to_group(TabId::new(3), gid).unwrap();
+
+        let moved = source.take_all_tabs();
+        assert!(source.tabs().is_empty());
+        assert_eq!(source.active_tab_id(), None);
+        assert_eq!(moved.len(), 2);
+
+        for tab in moved {
+            target.adopt_tab(tab).unwrap();
+        }
+        assert_eq!(target.active_tab_id(), Some(TabId::new(1)));
+        let ids: Vec<u64> = target.tabs().iter().map(|t| t.id.get()).collect();
+        // Pinned tab (2) inserted at pinned boundary ahead of normal tabs (1, 3).
+        assert_eq!(ids, vec![2, 1, 3]);
+        assert_eq!(target.get_tab(TabId::new(3)).unwrap().group_id, None);
+        assert!(
+            target
+                .adopt_tab(ManagedTab {
+                    id: TabId::new(3),
+                    profile: ProfileMode::Normal,
+                    target: url("https://dup.example"),
+                    title: "Dup".to_owned(),
+                    pinned: false,
+                    group_id: None,
+                    history: SerializedHistory {
+                        entries: Vec::new(),
+                        current_index: 0,
+                    },
+                })
+                .is_err()
         );
     }
 }

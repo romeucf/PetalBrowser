@@ -38,14 +38,17 @@ impl Shields {
 use petal_core::{
     BookmarkRecord, CreateTabRequest, DownloadRecord, EngineAdapter, FindInPageOptions,
     HistoryEntry, HistoryRecord, NavigationTarget, ProfileMode, TabId, TabLifecycleState,
-    essentials::omnibox::{InMemoryOmniboxFtsIndex, OmniboxEngine},
+    essentials::omnibox::{InMemoryOmniboxFtsIndex, OmniboxEngine, OmniboxSuggestionKind},
+    extract_host_from_url,
     features::{DownloadState, TabManager},
 };
 use petal_engine_webview2::{DownloadNotice, PageEvent, WebView2EngineAdapter};
 use petal_storage::{StorageHandle, StorageWriteOp};
 use petal_ui::{
-    AudioState, ChromeViewModel, DownloadViewItem, NativeHomeModel, NativeSurfaceHandle,
-    NativeWindowChrome, TabStripItem, UiCommand, platform::win32::DesktopChrome,
+    AudioState, ChromeViewModel, DownloadViewItem, HistoryViewItem, NativeHomeModel,
+    NativeSurfaceHandle, NativeWindowChrome, OmniboxPopupItem, OmniboxPopupKind, TabStripItem,
+    UiCommand,
+    platform::win32::{DesktopChrome, dispatch_windows},
 };
 use std::time::Instant;
 use std::{
@@ -55,6 +58,39 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+fn clean_site_host(url: &str) -> String {
+    let host = extract_host_from_url(url);
+    host.strip_prefix("www.").unwrap_or(&host).to_owned()
+}
+
+fn inline_url_candidate(typed: &str, url: &str) -> Option<String> {
+    let typed_lower = typed.to_ascii_lowercase();
+    if typed_lower.is_empty() {
+        return None;
+    }
+    let host = clean_site_host(url);
+    if !typed_lower.contains('/')
+        && host.starts_with(&typed_lower)
+        && host.len() > typed_lower.len()
+    {
+        return Some(host);
+    }
+    let trimmed = url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let bare = without_scheme
+        .strip_prefix("www.")
+        .unwrap_or(without_scheme);
+    let bare_trimmed = bare.trim_end_matches('/');
+    if bare_trimmed.to_ascii_lowercase().starts_with(&typed_lower)
+        && bare_trimmed.len() > typed_lower.len()
+    {
+        return Some(bare_trimmed.to_owned());
+    }
+    None
+}
 fn timestamp() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -64,35 +100,101 @@ fn timestamp() -> i64 {
 }
 
 #[allow(clippy::struct_excessive_bools)]
-struct Browser {
-    // Release controllers and apartment before destroying their parent window.
-    engine: WebView2EngineAdapter,
+struct BrowserWindow {
     chrome: DesktopChrome,
-    storage: StorageHandle,
+    content_hwnd: isize,
     tabs: TabManager,
-    profile: PathBuf,
-    shields: Option<Rc<Shields>>,
     filtered: BTreeSet<TabId>,
-    started: Instant,
     hidden: BTreeMap<TabId, Instant>,
     keep: BTreeSet<TabId>,
     scroll: BTreeMap<TabId, u32>,
     restore_scroll: BTreeMap<TabId, u32>,
     minimized: bool,
-    trimmed: bool,
-    pressured: bool,
     loading: BTreeSet<TabId>,
     icons: BTreeMap<TabId, Box<[u8; 1024]>>,
+    focus_history_search_next: bool,
+    show_bookmarks_bar: bool,
+    user_fullscreen: bool,
+    content_fullscreen_tab: Option<TabId>,
+}
+
+impl BrowserWindow {
+    fn new(chrome: DesktopChrome, content_hwnd: isize) -> Self {
+        Self {
+            chrome,
+            content_hwnd,
+            tabs: TabManager::new(),
+            filtered: BTreeSet::new(),
+            hidden: BTreeMap::new(),
+            keep: BTreeSet::new(),
+            scroll: BTreeMap::new(),
+            restore_scroll: BTreeMap::new(),
+            minimized: false,
+            loading: BTreeSet::new(),
+            icons: BTreeMap::new(),
+            focus_history_search_next: false,
+            show_bookmarks_bar: true,
+            user_fullscreen: false,
+            content_fullscreen_tab: None,
+        }
+    }
+
+    fn is_fullscreen(&self) -> bool {
+        self.user_fullscreen || self.content_fullscreen_tab.is_some()
+    }
+
+    fn summary(&self) -> String {
+        let base = self.tabs.active_tab().map_or_else(
+            || "New tab".to_owned(),
+            |t| {
+                let raw = if t.title.trim().is_empty() {
+                    "New tab"
+                } else {
+                    t.title.trim()
+                };
+                if t.profile == ProfileMode::Incognito {
+                    format!("Private · {raw}")
+                } else {
+                    raw.to_owned()
+                }
+            },
+        );
+        let count = self.tabs.tabs().len();
+        if count > 1 {
+            format!("{base} ({count} tabs)")
+        } else {
+            base
+        }
+    }
+}
+
+enum WindowStep {
+    Continue(usize),
+    CloseCurrent,
+    ExitApp,
+}
+
+struct Browser {
+    // Release controllers and apartment before destroying any parent window.
+    engine: WebView2EngineAdapter,
+    windows: Vec<BrowserWindow>,
+    storage: StorageHandle,
+    profile: PathBuf,
+    shields: Option<Rc<Shields>>,
+    started: Instant,
+    trimmed: bool,
+    pressured: bool,
     site_favicons: BTreeMap<String, Box<[u8; 1024]>>,
     host_favicons: BTreeMap<String, Box<[u8; 1024]>>,
     omnibox: OmniboxEngine,
     bookmarks: Vec<BookmarkRecord>,
     downloads: Vec<DownloadViewItem>,
-    show_bookmarks_bar: bool,
-    user_fullscreen: bool,
-    content_fullscreen_tab: Option<TabId>,
+    history: Vec<HistoryViewItem>,
+    history_query: String,
 }
-pub(super) fn run() -> Result<()> {
+
+pub(super) fn run(initial_urls: &[String]) -> Result<()> {
+    let _ = petal_ui::platform::win32::register_default_browser();
     let profile =
         PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is unavailable")?)
             .join("Petal");
@@ -105,6 +207,16 @@ pub(super) fn run() -> Result<()> {
         WebView2EngineAdapter::new(hwnd, profile.join("WebView2"), chrome.shortcut_sink())?;
     let storage = StorageHandle::open_file(profile.join("petal.sqlite3"))?;
     let bookmarks = storage.list_bookmarks().unwrap_or_default();
+    let history = storage
+        .recent_history(200)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|h| HistoryViewItem {
+            title: h.title,
+            url: h.url,
+            visited_at_secs: h.visited_at_secs,
+        })
+        .collect();
     let downloads = storage
         .list_downloads(200)
         .unwrap_or_default()
@@ -127,34 +239,24 @@ pub(super) fn run() -> Result<()> {
         .collect();
     let mut browser = Browser {
         engine,
-        chrome,
+        windows: vec![BrowserWindow::new(chrome, hwnd)],
         storage,
-        tabs: TabManager::new(),
         profile,
         shields: None,
-        filtered: BTreeSet::new(),
         started: Instant::now(),
-        hidden: BTreeMap::new(),
-        keep: BTreeSet::new(),
-        scroll: BTreeMap::new(),
-        restore_scroll: BTreeMap::new(),
-        minimized: false,
         trimmed: false,
         pressured: false,
-        loading: BTreeSet::new(),
-        icons: BTreeMap::new(),
         site_favicons: BTreeMap::new(),
         host_favicons: BTreeMap::new(),
         omnibox: OmniboxEngine::new(InMemoryOmniboxFtsIndex::new()),
         bookmarks,
         downloads,
-        show_bookmarks_bar: true,
-        user_fullscreen: false,
-        content_fullscreen_tab: None,
+        history,
+        history_query: String::new(),
     };
-    browser.new_tab(ProfileMode::Normal)?;
-    browser.chrome.resize()?;
-    browser.render()?;
+    browser.seed_initial_tabs(0, initial_urls)?;
+    browser.windows[0].chrome.resize()?;
+    browser.render_all()?;
     let session_result = browser.run_messages();
     let engine_result = browser.engine.shutdown();
     let storage_result = browser.storage.shutdown();
@@ -164,98 +266,309 @@ pub(super) fn run() -> Result<()> {
     Ok(())
 }
 impl Browser {
+    fn seed_initial_tabs(&mut self, w_idx: usize, initial_urls: &[String]) -> Result<()> {
+        if initial_urls.is_empty() {
+            self.new_tab_in(w_idx, ProfileMode::Normal)?;
+            return Ok(());
+        }
+        for url in initial_urls {
+            if let Err(err) = self.open_external_url_in(w_idx, url) {
+                eprintln!("petal-browser failed opening '{url}': {err}");
+            }
+        }
+        if self.windows[w_idx].tabs.tabs().is_empty() {
+            self.new_tab_in(w_idx, ProfileMode::Normal)?;
+        }
+        Ok(())
+    }
+
+    fn window_index_for_tab(&self, id: TabId) -> Option<usize> {
+        self.windows
+            .iter()
+            .position(|w| w.tabs.get_tab(id).is_some())
+    }
+
+    fn mergeable_windows_for(&self, window_idx: usize) -> Vec<String> {
+        self.windows
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| *idx != window_idx)
+            .map(|(_, w)| w.summary())
+            .collect()
+    }
+
+    fn other_window_index(&self, target_idx: usize, pick_idx: usize) -> Option<usize> {
+        self.windows
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| *idx != target_idx)
+            .nth(pick_idx)
+            .map(|(idx, _)| idx)
+    }
+
+    fn open_new_window(&mut self, initial_urls: &[String]) -> Result<usize> {
+        let chrome = DesktopChrome::open()?;
+        let NativeSurfaceHandle::Win32Hwnd(content_hwnd) = chrome.window.surface_handle() else {
+            return Err("Missing Win32 content HWND".into());
+        };
+        self.engine
+            .register_host(content_hwnd, chrome.shortcut_sink());
+        self.windows.push(BrowserWindow::new(chrome, content_hwnd));
+        let idx = self.windows.len() - 1;
+        if let Err(err) = self.seed_initial_tabs(idx, initial_urls) {
+            self.close_window(idx);
+            return Err(err);
+        }
+        self.windows[idx].chrome.resize()?;
+        self.windows[idx].chrome.focus_window();
+        Ok(idx)
+    }
+
+    fn close_window(&mut self, w_idx: usize) {
+        if w_idx >= self.windows.len() {
+            return;
+        }
+        let closing = self.windows.remove(w_idx);
+        self.engine.unregister_host(closing.content_hwnd);
+        let tab_ids: Vec<TabId> = closing.tabs.tabs().iter().map(|t| t.id).collect();
+        for id in tab_ids {
+            let _ = self.engine.destroy_tab(id);
+        }
+        if self.windows.iter().all(|w| w.filtered.is_empty()) {
+            self.shields = None;
+        }
+        drop(closing);
+    }
+
+    fn merge_window_into(&mut self, target_idx: usize, source_idx: usize) -> Result<usize> {
+        if target_idx == source_idx
+            || target_idx >= self.windows.len()
+            || source_idx >= self.windows.len()
+        {
+            return Ok(target_idx);
+        }
+        let target_hwnd = self.windows[target_idx].content_hwnd;
+        let new_target = if source_idx < target_idx {
+            target_idx - 1
+        } else {
+            target_idx
+        };
+        let mut source = self.windows.remove(source_idx);
+        self.engine.unregister_host(source.content_hwnd);
+        let moved_tabs = source.tabs.take_all_tabs();
+        let target_active = self.windows[new_target].tabs.active_tab_id();
+        for tab in moved_tabs {
+            let id = tab.id;
+            self.engine.set_tab_host(id, target_hwnd)?;
+            let target = &mut self.windows[new_target];
+            if source.loading.remove(&id) {
+                target.loading.insert(id);
+            }
+            if source.filtered.remove(&id) {
+                target.filtered.insert(id);
+            }
+            if source.keep.remove(&id) {
+                target.keep.insert(id);
+            }
+            if let Some(y) = source.scroll.remove(&id) {
+                target.scroll.insert(id, y);
+            }
+            if let Some(y) = source.restore_scroll.remove(&id) {
+                target.restore_scroll.insert(id, y);
+            }
+            if let Some(icon) = source.icons.remove(&id) {
+                target.icons.insert(id, icon);
+            }
+            if let Some(when) = source.hidden.remove(&id) {
+                target.hidden.insert(id, when);
+            } else if target_active.is_some() {
+                target.hidden.insert(id, Instant::now());
+            }
+            target.tabs.adopt_tab(tab)?;
+        }
+        drop(source);
+        self.sync_visibility(new_target)?;
+        self.windows[new_target].chrome.focus_window();
+        Ok(new_target)
+    }
+
+    fn merge_all_windows_into(&mut self, mut target_idx: usize) -> Result<usize> {
+        while self.windows.len() > 1 {
+            let source_idx = usize::from(target_idx == 0);
+            target_idx = self.merge_window_into(target_idx, source_idx)?;
+        }
+        Ok(target_idx)
+    }
+
     fn run_messages(&mut self) -> Result<()> {
-        while self.chrome.dispatch()? {
-            if self.chrome.take_address_edit()
-                && let Some(tab) = self
-                    .tabs
-                    .active_tab()
-                    .filter(|tab| tab.target.is_native_surface())
-            {
-                self.engine.prepare_navigation(tab.profile);
+        loop {
+            let more = {
+                let chromes: Vec<&DesktopChrome> = self.windows.iter().map(|w| &w.chrome).collect();
+                dispatch_windows(&chromes)?
+            };
+            if !more {
+                break;
+            }
+            for win in &self.windows {
+                if win.chrome.take_address_edit()
+                    && let Some(tab) = win
+                        .tabs
+                        .active_tab()
+                        .filter(|tab| tab.target.is_native_surface())
+                {
+                    self.engine.prepare_navigation(tab.profile);
+                }
             }
 
             loop {
+                let mut did_work = false;
                 let events = self.engine.drain_events();
-                let commands = self.chrome.window.drain_commands();
-                if events.is_empty() && commands.is_empty() {
-                    break;
-                }
-                for event in events {
-                    self.page_event(event)?;
-                }
-                for command in commands {
-                    match self.command(command) {
-                        Ok(true) => return Ok(()),
-                        Ok(false) => {}
-                        Err(error) => eprintln!("petal-browser command error: {error}"),
+                if !events.is_empty() {
+                    did_work = true;
+                    for event in events {
+                        self.page_event(event)?;
                     }
                 }
-                self.render()?;
+                let mut w_idx = 0;
+                while w_idx < self.windows.len() {
+                    let commands = self.windows[w_idx].chrome.window.drain_commands();
+                    if commands.is_empty() {
+                        w_idx += 1;
+                        continue;
+                    }
+                    did_work = true;
+                    let mut closed_or_shifted = false;
+                    for command in commands {
+                        match self.command_in(w_idx, command) {
+                            Ok(WindowStep::ExitApp) => return Ok(()),
+                            Ok(WindowStep::CloseCurrent) => {
+                                self.close_window(w_idx);
+                                if self.windows.is_empty() {
+                                    return Ok(());
+                                }
+                                closed_or_shifted = true;
+                                break;
+                            }
+                            Ok(WindowStep::Continue(next_idx)) => {
+                                w_idx = next_idx;
+                            }
+                            Err(error) => eprintln!("petal-browser command error: {error}"),
+                        }
+                    }
+                    if !closed_or_shifted {
+                        w_idx += 1;
+                    }
+                }
+                if !did_work {
+                    break;
+                }
+                self.render_all()?;
             }
         }
         Ok(())
     }
-    fn new_tab(&mut self, profile: ProfileMode) -> Result<()> {
-        let target = NavigationTarget::NativeHome;
-        let id = self.engine.create_tab(CreateTabRequest {
-            profile,
-            initial_target: target.clone(),
-            pinned: false,
-        })?;
-        self.tabs.open_tab(id, profile, target, "New tab", false)?;
-        self.sync_visibility()?;
-        self.chrome.focus_address();
+    fn open_external_url_in(&mut self, w_idx: usize, raw_url: &str) -> Result<()> {
+        self.windows[w_idx].chrome.hide_omnibox_popup();
+        let target = self.omnibox.query(raw_url, 0)?.primary_target;
+        let title = match &target {
+            NavigationTarget::NativeBookmarks => "Bookmarks",
+            NavigationTarget::NativeDownloads => "Downloads",
+            NavigationTarget::NativeHistory => {
+                let _ = self.refresh_history();
+                self.windows[w_idx].focus_history_search_next = true;
+                "History"
+            }
+            NavigationTarget::NativeHome => "New tab",
+            NavigationTarget::Url(u) => u.as_str(),
+        }
+        .to_owned();
+        let host_hwnd = self.windows[w_idx].content_hwnd;
+        let id = self.engine.create_tab_in_host(
+            host_hwnd,
+            CreateTabRequest {
+                profile: ProfileMode::Normal,
+                initial_target: target.clone(),
+                pinned: false,
+            },
+        )?;
+        if !target.is_native_surface() {
+            self.windows[w_idx].loading.insert(id);
+        }
+        self.windows[w_idx]
+            .tabs
+            .open_tab(id, ProfileMode::Normal, target, title, false)?;
+        self.sync_visibility(w_idx)?;
         Ok(())
     }
-    fn is_fullscreen(&self) -> bool {
-        self.user_fullscreen || self.content_fullscreen_tab.is_some()
+    fn new_tab_in(&mut self, w_idx: usize, profile: ProfileMode) -> Result<()> {
+        let target = NavigationTarget::NativeHome;
+        let host_hwnd = self.windows[w_idx].content_hwnd;
+        let id = self.engine.create_tab_in_host(
+            host_hwnd,
+            CreateTabRequest {
+                profile,
+                initial_target: target.clone(),
+                pinned: false,
+            },
+        )?;
+        self.windows[w_idx]
+            .tabs
+            .open_tab(id, profile, target, "New tab", false)?;
+        self.sync_visibility(w_idx)?;
+        self.windows[w_idx].chrome.focus_address();
+        Ok(())
     }
-    fn sync_fullscreen(&mut self) -> Result<()> {
-        let target = self.is_fullscreen();
-        if target != self.chrome.is_fullscreen() {
-            self.chrome.set_fullscreen(target)?;
-            self.engine.resize()?;
+    fn sync_fullscreen(&mut self, w_idx: usize) -> Result<()> {
+        let target = self.windows[w_idx].is_fullscreen();
+        if target != self.windows[w_idx].chrome.is_fullscreen() {
+            self.windows[w_idx].chrome.set_fullscreen(target)?;
+            self.engine.resize_host(self.windows[w_idx].content_hwnd)?;
         }
         Ok(())
     }
-    fn sync_visibility(&mut self) -> Result<()> {
-        let active = self.tabs.active_tab_id();
-        if let Some(fs_tab) = self.content_fullscreen_tab
+    fn sync_visibility(&mut self, w_idx: usize) -> Result<()> {
+        let active = self.windows[w_idx].tabs.active_tab_id();
+        if let Some(fs_tab) = self.windows[w_idx].content_fullscreen_tab
             && Some(fs_tab) != active
         {
-            self.content_fullscreen_tab = None;
+            self.windows[w_idx].content_fullscreen_tab = None;
             let _ = self.engine.exit_fullscreen(fs_tab);
-            self.sync_fullscreen()?;
+            self.sync_fullscreen(w_idx)?;
         }
-        for tab in self.tabs.tabs() {
-            let Some(s) = self.engine.tab_snapshot(tab.id) else {
+        let ids: Vec<TabId> = self.windows[w_idx]
+            .tabs
+            .tabs()
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        for id in ids {
+            let Some(s) = self.engine.tab_snapshot(id) else {
                 continue;
             };
-            if Some(tab.id) == active {
-                if let Some(y) = self
+            if Some(id) == active {
+                if let Some(y) = self.windows[w_idx]
                     .scroll
-                    .remove(&tab.id)
+                    .remove(&id)
                     .filter(|_| s.lifecycle == TabLifecycleState::Discarded)
                 {
-                    self.restore_scroll.insert(tab.id, y);
+                    self.windows[w_idx].restore_scroll.insert(id, y);
                 }
                 self.engine
-                    .set_lifecycle_state(tab.id, TabLifecycleState::Active)?;
-                self.hidden.remove(&tab.id);
+                    .set_lifecycle_state(id, TabLifecycleState::Active)?;
+                self.windows[w_idx].hidden.remove(&id);
             } else if s.lifecycle == TabLifecycleState::Active {
                 self.engine
-                    .set_lifecycle_state(tab.id, TabLifecycleState::BackgroundThrottled)?;
-                self.hidden.insert(tab.id, Instant::now());
+                    .set_lifecycle_state(id, TabLifecycleState::BackgroundThrottled)?;
+                self.windows[w_idx].hidden.insert(id, Instant::now());
                 self.trimmed = false;
             }
         }
         Ok(())
     }
-    fn toggle_shields(&mut self, active: TabId) -> Result<()> {
-        if self.filtered.contains(&active) {
+    fn toggle_shields_in(&mut self, w_idx: usize, active: TabId) -> Result<()> {
+        if self.windows[w_idx].filtered.contains(&active) {
             self.engine.set_resource_policy(active, None)?;
-            self.filtered.remove(&active);
+            self.windows[w_idx].filtered.remove(&active);
         } else {
             if self.shields.is_none() {
                 self.shields = Some(Rc::new(Shields::load(&self.profile)?));
@@ -264,96 +577,175 @@ impl Browser {
                 active,
                 self.shields.clone().map(|s| s as Rc<dyn ResourcePolicy>),
             )?;
-            self.filtered.insert(active);
+            self.windows[w_idx].filtered.insert(active);
         }
-        if self.filtered.is_empty() {
+        if self.windows.iter().all(|w| w.filtered.is_empty()) {
             self.shields = None;
         }
         Ok(())
     }
-    fn resize(&mut self) -> Result<()> {
-        let minimized = self.chrome.minimized();
-        if minimized != self.minimized {
-            self.minimized = minimized;
-            for t in self.tabs.tabs() {
-                self.engine
-                    .memory_target(t.id, minimized || self.hidden.contains_key(&t.id))?;
+    fn resize_in(&mut self, w_idx: usize) -> Result<()> {
+        let minimized = self.windows[w_idx].chrome.minimized();
+        if minimized != self.windows[w_idx].minimized {
+            self.windows[w_idx].minimized = minimized;
+            let ids: Vec<(TabId, bool)> = self.windows[w_idx]
+                .tabs
+                .tabs()
+                .iter()
+                .map(|t| {
+                    (
+                        t.id,
+                        minimized || self.windows[w_idx].hidden.contains_key(&t.id),
+                    )
+                })
+                .collect();
+            for (id, low_target) in ids {
+                self.engine.memory_target(id, low_target)?;
             }
             if minimized {
-                self.trim_idle()?;
+                self.trim_idle(w_idx)?;
             }
         }
-        self.chrome.resize()?;
-        self.engine.resize()?;
+        self.windows[w_idx].chrome.resize()?;
+        self.engine.resize_host(self.windows[w_idx].content_hwnd)?;
         Ok(())
     }
-    fn open_native_surface(
+    fn open_native_surface_in(
         &mut self,
+        w_idx: usize,
         active: TabId,
         target: NavigationTarget,
         title: &str,
     ) -> Result<()> {
         self.engine.navigate(active, target.clone())?;
-        if self.content_fullscreen_tab == Some(active) {
-            self.content_fullscreen_tab = None;
-            self.sync_fullscreen()?;
+        if self.windows[w_idx].content_fullscreen_tab == Some(active) {
+            self.windows[w_idx].content_fullscreen_tab = None;
+            self.sync_fullscreen(w_idx)?;
         }
-        self.update(active, Some(target), Some(title.into()))
+        self.update_in(w_idx, active, Some(target), Some(title.into()))
     }
-    fn toggle_fullscreen(&mut self) -> Result<()> {
-        if self.is_fullscreen() {
-            self.user_fullscreen = false;
-            if let Some(fs_tab) = self.content_fullscreen_tab.take() {
+    fn refresh_history(&mut self) -> Result<()> {
+        let _ = self.storage.flush(false);
+        self.history = self
+            .storage
+            .search_history(&self.history_query, 200)?
+            .into_iter()
+            .map(|h| HistoryViewItem {
+                title: h.title,
+                url: h.url,
+                visited_at_secs: h.visited_at_secs,
+            })
+            .collect();
+        Ok(())
+    }
+    fn open_history_tab_in(&mut self, w_idx: usize, active: TabId) -> Result<()> {
+        self.refresh_history()?;
+        if let Some(existing_id) = self.windows[w_idx]
+            .tabs
+            .tabs()
+            .iter()
+            .find(|t| t.target == NavigationTarget::NativeHistory)
+            .map(|t| t.id)
+        {
+            self.windows[w_idx].tabs.activate_tab(existing_id)?;
+            self.sync_visibility(w_idx)?;
+        } else if self.windows[w_idx]
+            .tabs
+            .get_tab(active)
+            .is_some_and(|t| t.target == NavigationTarget::NativeHome)
+        {
+            self.open_native_surface_in(w_idx, active, NavigationTarget::NativeHistory, "History")?;
+        } else {
+            let profile = self.windows[w_idx]
+                .tabs
+                .get_tab(active)
+                .map_or(ProfileMode::Normal, |t| t.profile);
+            let host_hwnd = self.windows[w_idx].content_hwnd;
+            let id = self.engine.create_tab_in_host(
+                host_hwnd,
+                CreateTabRequest {
+                    profile,
+                    initial_target: NavigationTarget::NativeHistory,
+                    pinned: false,
+                },
+            )?;
+            self.windows[w_idx].tabs.open_tab(
+                id,
+                profile,
+                NavigationTarget::NativeHistory,
+                "History",
+                false,
+            )?;
+            self.sync_visibility(w_idx)?;
+        }
+        self.windows[w_idx].focus_history_search_next = true;
+        Ok(())
+    }
+    fn toggle_fullscreen_in(&mut self, w_idx: usize) -> Result<()> {
+        if self.windows[w_idx].is_fullscreen() {
+            self.windows[w_idx].user_fullscreen = false;
+            if let Some(fs_tab) = self.windows[w_idx].content_fullscreen_tab.take() {
                 let _ = self.engine.exit_fullscreen(fs_tab);
             }
         } else {
-            self.user_fullscreen = true;
+            self.windows[w_idx].user_fullscreen = true;
         }
-        self.sync_fullscreen()
+        self.sync_fullscreen(w_idx)
     }
-    fn command(&mut self, cmd: UiCommand) -> Result<bool> {
-        let active = self.tabs.active_tab().ok_or("No active tab")?.id;
+    fn command_in(&mut self, w_idx: usize, cmd: UiCommand) -> Result<WindowStep> {
+        let active = self.windows[w_idx]
+            .tabs
+            .active_tab()
+            .ok_or("No active tab")?
+            .id;
+        let mut next_idx = w_idx;
         match cmd {
-            UiCommand::ToggleShields => self.toggle_shields(active)?,
-            UiCommand::ReclaimIdle => self.reclaim()?,
+            UiCommand::ToggleShields => self.toggle_shields_in(w_idx, active)?,
+            UiCommand::ReclaimIdle => self.reclaim(w_idx)?,
             UiCommand::ToggleKeepActive(id) => {
-                if !self.keep.remove(&id) {
-                    self.keep.insert(id);
+                if !self.windows[w_idx].keep.remove(&id) {
+                    self.windows[w_idx].keep.insert(id);
                 }
             }
-            UiCommand::CloseWindow => return Ok(true),
-            UiCommand::Resize => self.resize()?,
-            UiCommand::NewTab => self.new_tab(ProfileMode::Normal)?,
-            UiCommand::NewPrivateTab => self.new_tab(ProfileMode::Incognito)?,
-            UiCommand::SelectTab(id) => {
-                self.tabs.activate_tab(id)?;
-                self.sync_visibility()?;
+            UiCommand::CloseWindow => {
+                return Ok(if self.windows.len() <= 1 {
+                    WindowStep::ExitApp
+                } else {
+                    WindowStep::CloseCurrent
+                });
             }
-            UiCommand::ReorderTab { tab, index } => self.tabs.reorder_tab(tab, index)?,
+            UiCommand::MergeWindows => {
+                next_idx = self.merge_all_windows_into(w_idx)?;
+            }
+            UiCommand::MergeWindow(pick_idx) => {
+                if let Some(source_idx) = self.other_window_index(w_idx, pick_idx) {
+                    next_idx = self.merge_window_into(w_idx, source_idx)?;
+                }
+            }
+            UiCommand::Resize => self.resize_in(w_idx)?,
+            UiCommand::NewTab => self.new_tab_in(w_idx, ProfileMode::Normal)?,
+            UiCommand::NewPrivateTab => self.new_tab_in(w_idx, ProfileMode::Incognito)?,
+            UiCommand::SelectTab(id) => self.select_tab_in(w_idx, id)?,
+            UiCommand::ReorderTab { tab, index } => {
+                self.windows[w_idx].tabs.reorder_tab(tab, index)?;
+            }
             UiCommand::NextTab => {
-                if let Some(id) = self.tabs.next_tab() {
-                    self.tabs.activate_tab(id)?;
-                    self.sync_visibility()?;
+                if let Some(id) = self.windows[w_idx].tabs.next_tab() {
+                    self.select_tab_in(w_idx, id)?;
                 }
             }
             UiCommand::CloseTab(id) => {
-                if self.close_tab(id)? {
-                    return Ok(true);
+                if self.close_tab_in(w_idx, id)? {
+                    return Ok(if self.windows.len() <= 1 {
+                        WindowStep::ExitApp
+                    } else {
+                        WindowStep::CloseCurrent
+                    });
                 }
             }
-            UiCommand::ReopenClosedTab => {
-                if let Some(record) = self.tabs.recently_closed().last() {
-                    let id = self.engine.create_tab(CreateTabRequest {
-                        profile: ProfileMode::Normal,
-                        initial_target: record.target.clone(),
-                        pinned: record.pinned,
-                    })?;
-                    self.tabs.reopen_last_closed_tab(id)?;
-                    self.sync_visibility()?;
-                }
-            }
-            UiCommand::FocusAddressBar => self.chrome.focus_address(),
-            UiCommand::Navigate(input) => self.submit_address(active, &input)?,
+            UiCommand::ReopenClosedTab => self.reopen_closed_tab_in(w_idx)?,
+            UiCommand::FocusAddressBar => self.windows[w_idx].chrome.focus_address(),
+            UiCommand::Navigate(input) => self.submit_address_in(w_idx, active, &input)?,
             UiCommand::GoBack => {
                 self.engine.go_back(active)?;
             }
@@ -361,8 +753,11 @@ impl Browser {
                 self.engine.go_forward(active)?;
             }
             UiCommand::TogglePin(id) => {
-                let pinned = self.tabs.get_tab(id).is_some_and(|t| t.pinned);
-                self.tabs.set_pinned(id, !pinned)?;
+                let pinned = self.windows[w_idx]
+                    .tabs
+                    .get_tab(id)
+                    .is_some_and(|t| t.pinned);
+                self.windows[w_idx].tabs.set_pinned(id, !pinned)?;
             }
             UiCommand::ToggleMute(id) => self
                 .engine
@@ -384,46 +779,170 @@ impl Browser {
                 self.engine.focus_web_content(tab, reverse)?;
             }
             UiCommand::ToggleBookmarksBar => {
-                self.show_bookmarks_bar = !self.show_bookmarks_bar;
-                self.render()?;
-                self.engine.resize()?;
+                let show = !self.windows[w_idx].show_bookmarks_bar;
+                self.windows[w_idx].show_bookmarks_bar = show;
+                self.render_window(w_idx)?;
+                self.engine.resize_host(self.windows[w_idx].content_hwnd)?;
             }
-            UiCommand::ToggleFullscreen => self.toggle_fullscreen()?,
+            UiCommand::ToggleFullscreen => self.toggle_fullscreen_in(w_idx)?,
+            UiCommand::ToggleBookmark => self.toggle_bookmark_in(w_idx, active)?,
+            other => self.handle_surface_command_in(w_idx, active, other)?,
+        }
+        Ok(WindowStep::Continue(next_idx))
+    }
+    fn select_tab_in(&mut self, w_idx: usize, id: TabId) -> Result<()> {
+        self.windows[w_idx].tabs.activate_tab(id)?;
+        self.sync_visibility(w_idx)?;
+        if self.windows[w_idx]
+            .tabs
+            .get_tab(id)
+            .is_some_and(|t| t.target == NavigationTarget::NativeHistory)
+        {
+            let _ = self.refresh_history();
+        }
+        Ok(())
+    }
+    fn reopen_closed_tab_in(&mut self, w_idx: usize) -> Result<()> {
+        if let Some(record) = self.windows[w_idx].tabs.recently_closed().last().cloned() {
+            let host_hwnd = self.windows[w_idx].content_hwnd;
+            let id = self.engine.create_tab_in_host(
+                host_hwnd,
+                CreateTabRequest {
+                    profile: ProfileMode::Normal,
+                    initial_target: record.target,
+                    pinned: record.pinned,
+                },
+            )?;
+            self.windows[w_idx].tabs.reopen_last_closed_tab(id)?;
+            self.sync_visibility(w_idx)?;
+        }
+        Ok(())
+    }
+    fn handle_surface_command_in(
+        &mut self,
+        w_idx: usize,
+        active: TabId,
+        cmd: UiCommand,
+    ) -> Result<()> {
+        match cmd {
             UiCommand::OpenBookmarks => {
-                self.open_native_surface(active, NavigationTarget::NativeBookmarks, "Bookmarks")?;
+                self.open_native_surface_in(
+                    w_idx,
+                    active,
+                    NavigationTarget::NativeBookmarks,
+                    "Bookmarks",
+                )?;
             }
             UiCommand::OpenDownloads => {
-                self.open_native_surface(active, NavigationTarget::NativeDownloads, "Downloads")?;
+                self.open_native_surface_in(
+                    w_idx,
+                    active,
+                    NavigationTarget::NativeDownloads,
+                    "Downloads",
+                )?;
             }
-            UiCommand::OpenDownload(path) => {
-                if !path.is_empty() {
-                    let _ = std::process::Command::new("explorer.exe")
-                        .arg(&path)
-                        .spawn();
+            UiCommand::OpenHistory => self.open_history_tab_in(w_idx, active)?,
+            UiCommand::SearchHistory(query) => {
+                self.history_query = query;
+                self.refresh_history()?;
+            }
+            UiCommand::DeleteHistoryEntry(url) => {
+                self.storage
+                    .enqueue_write(StorageWriteOp::DeleteHistoryUrl { url })?;
+                self.refresh_history()?;
+            }
+            UiCommand::ClearHistory => {
+                self.storage.enqueue_write(StorageWriteOp::ClearHistory)?;
+                self.refresh_history()?;
+            }
+            UiCommand::OpenDownload(path) if !path.is_empty() => {
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(&path)
+                    .spawn();
+            }
+            UiCommand::OmniboxInputChanged {
+                query,
+                allow_inline,
+            } => self.update_omnibox_predictions_in(w_idx, &query, allow_inline),
+            UiCommand::SelectOmniboxSuggestion(item) => {
+                self.windows[w_idx].chrome.hide_omnibox_popup();
+                if let Some(query) = item.search_query
+                    && self.windows[w_idx]
+                        .tabs
+                        .get_tab(active)
+                        .is_none_or(|t| t.profile == ProfileMode::Normal)
+                {
+                    let _ = self
+                        .storage
+                        .enqueue_write(StorageWriteOp::RecordSearchQuery {
+                            query,
+                            searched_at_secs: timestamp(),
+                        });
                 }
+                let target = self.omnibox.query(&item.target_url, 0)?.primary_target;
+                self.navigate_to_target_in(w_idx, active, target)?;
             }
-            UiCommand::ToggleBookmark => self.toggle_bookmark(active)?,
+            UiCommand::OpenExternalUrl(url) => self.open_external_url_in(w_idx, &url)?,
+            UiCommand::NewWindow => {
+                self.open_new_window(&[])?;
+            }
+            UiCommand::NewWindowWithUrls(urls) => {
+                self.open_new_window(&urls)?;
+            }
+            UiCommand::SetDefaultBrowser => {
+                petal_ui::platform::win32::open_default_browser_settings()?;
+            }
             _ => {}
         }
-        Ok(false)
+        Ok(())
     }
-    fn submit_address(&mut self, active: TabId, input: &str) -> Result<()> {
-        let target = self.omnibox.query(input, 0)?.primary_target;
+    fn submit_address_in(&mut self, w_idx: usize, active: TabId, input: &str) -> Result<()> {
+        self.windows[w_idx].chrome.hide_omnibox_popup();
+        let resolution = self.omnibox.query(input, 1)?;
+        if resolution
+            .suggestions
+            .first()
+            .is_some_and(|s| s.kind == OmniboxSuggestionKind::DefaultSearch)
+            && self.windows[w_idx]
+                .tabs
+                .get_tab(active)
+                .is_none_or(|t| t.profile == ProfileMode::Normal)
+        {
+            let _ = self
+                .storage
+                .enqueue_write(StorageWriteOp::RecordSearchQuery {
+                    query: input.trim().to_owned(),
+                    searched_at_secs: timestamp(),
+                });
+        }
+        self.navigate_to_target_in(w_idx, active, resolution.primary_target)
+    }
+    fn navigate_to_target_in(
+        &mut self,
+        w_idx: usize,
+        active: TabId,
+        target: NavigationTarget,
+    ) -> Result<()> {
         if target.is_native_surface() {
             self.engine.navigate(active, target.clone())?;
-            self.loading.remove(&active);
-            if self.content_fullscreen_tab == Some(active) {
-                self.content_fullscreen_tab = None;
-                self.sync_fullscreen()?;
+            self.windows[w_idx].loading.remove(&active);
+            if self.windows[w_idx].content_fullscreen_tab == Some(active) {
+                self.windows[w_idx].content_fullscreen_tab = None;
+                self.sync_fullscreen(w_idx)?;
             }
             let title = match target {
                 NavigationTarget::NativeBookmarks => "Bookmarks",
                 NavigationTarget::NativeDownloads => "Downloads",
+                NavigationTarget::NativeHistory => {
+                    let _ = self.refresh_history();
+                    self.windows[w_idx].focus_history_search_next = true;
+                    "History"
+                }
                 _ => "New tab",
             };
-            return self.update(active, Some(target), Some(title.into()));
+            return self.update_in(w_idx, active, Some(target), Some(title.into()));
         }
-        if !self
+        if !self.windows[w_idx]
             .tabs
             .get_tab(active)
             .is_some_and(|tab| tab.target.is_native_surface())
@@ -432,37 +951,186 @@ impl Browser {
             return Ok(());
         }
 
-        self.loading.insert(active);
+        self.windows[w_idx].loading.insert(active);
         let result = self
-            .render()
+            .render_window(w_idx)
             .and_then(|()| Ok(self.engine.navigate(active, target)?));
         if result.is_err() {
-            self.loading.remove(&active);
+            self.windows[w_idx].loading.remove(&active);
         }
         result
     }
+    fn update_omnibox_predictions_in(&mut self, w_idx: usize, raw_query: &str, allow_inline: bool) {
+        let trimmed = raw_query.trim();
+        if trimmed.is_empty() {
+            self.windows[w_idx].chrome.hide_omnibox_popup();
+            return;
+        }
+        let _ = self.storage.flush(false);
+        let (items, inline_candidate, select_first) = self.build_omnibox_predictions(trimmed);
+        let inline = allow_inline.then_some(inline_candidate).flatten();
+        self.windows[w_idx].chrome.set_omnibox_predictions(
+            raw_query,
+            inline.as_deref(),
+            items,
+            select_first,
+        );
+    }
+    fn build_omnibox_predictions(
+        &self,
+        trimmed: &str,
+    ) -> (Vec<OmniboxPopupItem>, Option<String>, bool) {
+        let lower = trimmed.to_ascii_lowercase();
+        let (mut items, inline_site) = self.collect_site_predictions(trimmed, &lower);
+        if let Some(row) = self.search_engine_prediction(trimmed) {
+            items.push(row);
+        }
+        let inline_search = self.append_past_searches(trimmed, &lower, &mut items);
+        let select_first = inline_site.is_some();
+        (items, inline_site.or(inline_search), select_first)
+    }
+    fn collect_site_predictions(
+        &self,
+        trimmed: &str,
+        lower: &str,
+    ) -> (Vec<OmniboxPopupItem>, Option<String>) {
+        let mut items = Vec::new();
+        let mut inline_site: Option<String> = None;
+        if let Ok(sites) = self.storage.suggest_sites(trimmed, 4) {
+            for site in sites {
+                if items.len() >= 3 {
+                    break;
+                }
+                let host = clean_site_host(&site.url);
+                if inline_site.is_none() {
+                    inline_site = inline_url_candidate(trimmed, &site.url);
+                }
+                let primary = if site.title.trim().is_empty() {
+                    host.clone()
+                } else {
+                    site.title.clone()
+                };
+                items.push(OmniboxPopupItem {
+                    kind: OmniboxPopupKind::Site,
+                    primary_text: primary,
+                    secondary_text: host.clone(),
+                    edit_text: host,
+                    target_url: site.url,
+                    search_query: None,
+                });
+            }
+        }
+        for bm in &self.bookmarks {
+            if items.len() >= 3 {
+                break;
+            }
+            if items.iter().any(|i| i.target_url == bm.url) {
+                continue;
+            }
+            let host = clean_site_host(&bm.url);
+            if host.contains(lower) || bm.title.to_ascii_lowercase().contains(lower) {
+                if inline_site.is_none() {
+                    inline_site = inline_url_candidate(trimmed, &bm.url);
+                }
+                items.push(OmniboxPopupItem {
+                    kind: OmniboxPopupKind::Site,
+                    primary_text: if bm.title.trim().is_empty() {
+                        host.clone()
+                    } else {
+                        bm.title.clone()
+                    },
+                    secondary_text: host.clone(),
+                    edit_text: host,
+                    target_url: bm.url.clone(),
+                    search_query: None,
+                });
+            }
+        }
+        (items, inline_site)
+    }
+    fn search_engine_prediction(&self, trimmed: &str) -> Option<OmniboxPopupItem> {
+        let res = self.omnibox.query(trimmed, 1).ok()?;
+        let suggestion = res.suggestions.into_iter().next()?;
+        let is_default_search = matches!(suggestion.kind, OmniboxSuggestionKind::DefaultSearch);
+        Some(OmniboxPopupItem {
+            kind: OmniboxPopupKind::SearchEngine,
+            primary_text: trimmed.to_owned(),
+            secondary_text: match suggestion.kind {
+                OmniboxSuggestionKind::DirectUrl => "Open URL".to_owned(),
+                OmniboxSuggestionKind::BangSearch { name, .. } => name,
+                _ => "Google Search".to_owned(),
+            },
+            edit_text: trimmed.to_owned(),
+            target_url: suggestion.target_url,
+            search_query: is_default_search.then(|| trimmed.to_owned()),
+        })
+    }
+    fn append_past_searches(
+        &self,
+        trimmed: &str,
+        lower: &str,
+        items: &mut Vec<OmniboxPopupItem>,
+    ) -> Option<String> {
+        let mut inline_search = None;
+        let Ok(searches) = self.storage.suggest_searches(trimmed, 6) else {
+            return None;
+        };
+        for rec in searches {
+            if items.len() >= 7 {
+                break;
+            }
+            if rec.query.eq_ignore_ascii_case(trimmed) {
+                continue;
+            }
+            if inline_search.is_none() && rec.query.to_ascii_lowercase().starts_with(lower) {
+                inline_search = Some(rec.query.clone());
+            }
+            let resolved_url = self
+                .omnibox
+                .query(&rec.query, 0)
+                .ok()
+                .and_then(|r| match r.primary_target {
+                    NavigationTarget::Url(u) => Some(u),
+                    _ => None,
+                })
+                .unwrap_or_else(|| rec.query.clone());
+            items.push(OmniboxPopupItem {
+                kind: OmniboxPopupKind::PastSearch,
+                primary_text: rec.query.clone(),
+                secondary_text: String::new(),
+                edit_text: rec.query.clone(),
+                target_url: resolved_url,
+                search_query: Some(rec.query),
+            });
+        }
+        inline_search
+    }
 
-    fn close_tab(&mut self, id: TabId) -> Result<bool> {
+    fn close_tab_in(&mut self, w_idx: usize, id: TabId) -> Result<bool> {
         self.engine.destroy_tab(id)?;
-        self.tabs.close_tab(id, timestamp())?;
-        self.loading.remove(&id);
-        self.filtered.remove(&id);
-        if self.filtered.is_empty() {
+        let empty = {
+            let win = &mut self.windows[w_idx];
+            win.tabs.close_tab(id, timestamp())?;
+            win.loading.remove(&id);
+            win.filtered.remove(&id);
+            win.icons.remove(&id);
+            win.hidden.remove(&id);
+            win.keep.remove(&id);
+            win.scroll.remove(&id);
+            win.restore_scroll.remove(&id);
+            if win.content_fullscreen_tab == Some(id) {
+                win.content_fullscreen_tab = None;
+            }
+            win.tabs.tabs().is_empty()
+        };
+        if self.windows.iter().all(|w| w.filtered.is_empty()) {
             self.shields = None;
         }
-        self.icons.remove(&id);
-        self.hidden.remove(&id);
-        self.keep.remove(&id);
-        self.scroll.remove(&id);
-        self.restore_scroll.remove(&id);
-        if self.content_fullscreen_tab == Some(id) {
-            self.content_fullscreen_tab = None;
-        }
-        if self.tabs.tabs().is_empty() {
+        if empty {
             return Ok(true);
         }
-        self.sync_visibility()?;
-        self.sync_fullscreen()?;
+        self.sync_visibility(w_idx)?;
+        self.sync_fullscreen(w_idx)?;
         Ok(false)
     }
     fn record_download(&mut self, notice: DownloadNotice) -> Result<()> {
@@ -501,8 +1169,8 @@ impl Browser {
             self.downloads.truncate(200);
         }
         let is_normal_profile = self
-            .tabs
-            .get_tab(notice.tab)
+            .window_index_for_tab(notice.tab)
+            .and_then(|w| self.windows[w].tabs.get_tab(notice.tab))
             .is_none_or(|t| t.profile == ProfileMode::Normal);
         if is_normal_profile && !notice.target_path.is_empty() {
             let now = timestamp();
@@ -522,8 +1190,8 @@ impl Browser {
         }
         Ok(())
     }
-    fn toggle_bookmark(&mut self, active: TabId) -> Result<()> {
-        if let Some(tab) = self.tabs.get_tab(active)
+    fn toggle_bookmark_in(&mut self, w_idx: usize, active: TabId) -> Result<()> {
+        if let Some(tab) = self.windows[w_idx].tabs.get_tab(active)
             && let NavigationTarget::Url(url) = &tab.target
         {
             if self.bookmarks.iter().any(|b| b.url == *url) {
@@ -550,13 +1218,14 @@ impl Browser {
         }
         Ok(())
     }
-    fn update(
+    fn update_in(
         &mut self,
+        w_idx: usize,
         id: TabId,
         target: Option<NavigationTarget>,
         title: Option<String>,
     ) -> Result<()> {
-        let Some(tab) = self.tabs.get_tab(id) else {
+        let Some(tab) = self.windows[w_idx].tabs.get_tab(id) else {
             return Ok(());
         };
         let target = target.unwrap_or_else(|| tab.target.clone());
@@ -573,25 +1242,41 @@ impl Browser {
         } else if let Some(entry) = history.entries.get_mut(history.current_index) {
             entry.title.clone_from(&title);
         }
-        self.tabs
+        self.windows[w_idx]
+            .tabs
             .update_tab_navigation(id, target, title, history)?;
         Ok(())
     }
     fn page_event(&mut self, event: PageEvent) -> Result<()> {
         match event {
             PageEvent::Source(id, url) => {
-                self.update(id, Some(NavigationTarget::Url(url)), None)?;
+                if let Some(w_idx) = self.window_index_for_tab(id) {
+                    self.update_in(w_idx, id, Some(NavigationTarget::Url(url)), None)?;
+                }
             }
-            PageEvent::Title(id, title) => self.update(id, None, Some(title))?,
+            PageEvent::Title(id, title) => {
+                if let Some(w_idx) = self.window_index_for_tab(id) {
+                    self.update_in(w_idx, id, None, Some(title))?;
+                }
+            }
             PageEvent::Loading(id) => {
-                self.loading.insert(id);
+                if let Some(w_idx) = self.window_index_for_tab(id) {
+                    self.windows[w_idx].loading.insert(id);
+                }
             }
             PageEvent::Finished(id, success) => {
-                if let Some(y) = self.restore_scroll.remove(&id).filter(|_| success) {
+                let Some(w_idx) = self.window_index_for_tab(id) else {
+                    return Ok(());
+                };
+                if let Some(y) = self.windows[w_idx]
+                    .restore_scroll
+                    .remove(&id)
+                    .filter(|_| success)
+                {
                     self.engine.restore_scroll(id, y)?;
                 }
-                self.loading.remove(&id);
-                if let Some(tab) = self
+                self.windows[w_idx].loading.remove(&id);
+                if let Some(tab) = self.windows[w_idx]
                     .tabs
                     .get_tab(id)
                     .filter(|t| success && t.profile == ProfileMode::Normal)
@@ -609,30 +1294,37 @@ impl Browser {
             }
             PageEvent::History(_) => {}
             PageEvent::Fullscreen(id, fullscreen) => {
-                if fullscreen {
-                    if self.tabs.active_tab_id() == Some(id) {
-                        self.content_fullscreen_tab = Some(id);
+                if let Some(w_idx) = self.window_index_for_tab(id) {
+                    if fullscreen {
+                        if self.windows[w_idx].tabs.active_tab_id() == Some(id) {
+                            self.windows[w_idx].content_fullscreen_tab = Some(id);
+                        }
+                    } else if self.windows[w_idx].content_fullscreen_tab == Some(id) {
+                        self.windows[w_idx].content_fullscreen_tab = None;
                     }
-                } else if self.content_fullscreen_tab == Some(id) {
-                    self.content_fullscreen_tab = None;
+                    self.sync_fullscreen(w_idx)?;
                 }
-                self.sync_fullscreen()?;
             }
             PageEvent::Download(notice) => {
                 self.record_download(notice)?;
             }
             PageEvent::Favicon(id, icon) => {
-                self.filtered.remove(&id);
-                if self.filtered.is_empty() {
+                let Some(w_idx) = self.window_index_for_tab(id) else {
+                    return Ok(());
+                };
+                let win = &mut self.windows[w_idx];
+                win.filtered.remove(&id);
+                if self.windows.iter().all(|w| w.filtered.is_empty()) {
                     self.shields = None;
                 }
-                self.icons.remove(&id);
-                self.hidden.remove(&id);
-                self.keep.remove(&id);
-                self.scroll.remove(&id);
-                self.restore_scroll.remove(&id);
-                if let Some(pixels) = icon.filter(|_| self.tabs.get_tab(id).is_some()) {
-                    if let Some(tab) = self.tabs.get_tab(id)
+                let win = &mut self.windows[w_idx];
+                win.icons.remove(&id);
+                win.hidden.remove(&id);
+                win.keep.remove(&id);
+                win.scroll.remove(&id);
+                win.restore_scroll.remove(&id);
+                if let Some(pixels) = icon.filter(|_| win.tabs.get_tab(id).is_some()) {
+                    if let Some(tab) = win.tabs.get_tab(id)
                         && let NavigationTarget::Url(url) = &tab.target
                     {
                         self.site_favicons.insert(url.clone(), pixels.clone());
@@ -641,14 +1333,22 @@ impl Browser {
                             self.host_favicons.insert(host, pixels.clone());
                         }
                     }
-                    self.icons.insert(id, pixels);
+                    win.icons.insert(id, pixels);
                 }
             }
         }
         Ok(())
     }
-    fn render(&mut self) -> Result<()> {
-        let active = self.tabs.active_tab().ok_or("No active tab")?;
+    fn render_all(&mut self) -> Result<()> {
+        for w_idx in 0..self.windows.len() {
+            self.render_window(w_idx)?;
+        }
+        Ok(())
+    }
+    fn render_window(&mut self, w_idx: usize) -> Result<()> {
+        let mergeable_windows = self.mergeable_windows_for(w_idx);
+        let win = &self.windows[w_idx];
+        let active = win.tabs.active_tab().ok_or("No active tab")?;
         let state = self
             .engine
             .tab_snapshot(active.id)
@@ -657,9 +1357,10 @@ impl Browser {
             NavigationTarget::NativeHome => "",
             NavigationTarget::NativeBookmarks => "petal://bookmarks",
             NavigationTarget::NativeDownloads => "petal://downloads",
+            NavigationTarget::NativeHistory => "petal://history",
             NavigationTarget::Url(url) => url,
         };
-        let tabs = self
+        let tabs = win
             .tabs
             .tabs()
             .iter()
@@ -670,7 +1371,7 @@ impl Browser {
                 } else {
                     t.title.clone()
                 },
-                favicon_rgba_16x16: self.icons.get(&t.id).cloned(),
+                favicon_rgba_16x16: win.icons.get(&t.id).cloned(),
                 group_id: None,
                 is_pinned: t.pinned,
                 is_active: t.id == active.id,
@@ -680,18 +1381,19 @@ impl Browser {
                     .map_or(TabLifecycleState::Discarded, |s| s.lifecycle),
                 audio_state: if self.engine.is_audio_muted(t.id).unwrap_or(false) {
                     AudioState::Muted
+                } else if self.engine.is_audio_playing(t.id).unwrap_or(false) {
+                    AudioState::Playing
                 } else {
                     AudioState::Silent
                 },
-                is_keep_active: self.keep.contains(&t.id),
+                is_keep_active: win.keep.contains(&t.id),
             })
             .collect();
-        self.chrome.monitor_background(self.hidden.keys().any(|id| {
+        let monitor = win.hidden.keys().any(|id| {
             self.engine.tab_snapshot(*id).is_some_and(|s| {
                 !s.target.is_native_surface() && s.lifecycle != TabLifecycleState::Discarded
             })
-        }));
-        self.chrome.set_address(address);
+        });
         let current_url_bookmarked =
             !address.is_empty() && self.bookmarks.iter().any(|b| b.url == address);
         let mut native_home = NativeHomeModel::from_bookmarks(&self.bookmarks);
@@ -706,22 +1408,63 @@ impl Browser {
             matches!(active.target, NavigationTarget::NativeBookmarks);
         native_home.show_downloads_view =
             matches!(active.target, NavigationTarget::NativeDownloads);
+        native_home.show_history_view = matches!(active.target, NavigationTarget::NativeHistory);
+        if native_home.show_history_view {
+            native_home.search_query.clone_from(&self.history_query);
+            native_home.history.clone_from(&self.history);
+        }
         native_home.downloads.clone_from(&self.downloads);
-        self.chrome.window.render(&ChromeViewModel {
+        let model = ChromeViewModel {
             tabs,
             address_bar_text: address.into(),
             can_go_back: state.can_go_back,
             can_go_forward: state.can_go_forward,
-            is_loading: self.loading.contains(&active.id),
-            shields_active: self.filtered.contains(&active.id),
+            is_loading: win.loading.contains(&active.id),
+            shields_active: win.filtered.contains(&active.id),
             current_url_bookmarked,
-            show_bookmarks_bar: self.show_bookmarks_bar,
+            show_bookmarks_bar: win.show_bookmarks_bar,
             showing_native_home: active.target.is_native_surface(),
-            fullscreen: self.is_fullscreen(),
+            fullscreen: win.is_fullscreen(),
+            mergeable_windows,
             native_home,
             ..Default::default()
-        })?;
-        self.engine.resize()?;
+        };
+        let win = &mut self.windows[w_idx];
+        win.chrome.monitor_background(monitor);
+        win.chrome.set_address(&model.address_bar_text);
+        let focus_history_search = std::mem::take(&mut win.focus_history_search_next)
+            && model.native_home.show_history_view;
+        win.chrome.window.render(&model)?;
+        if focus_history_search {
+            win.chrome.focus_history_search();
+        }
+        self.engine.resize_host(win.content_hwnd)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clean_site_host, inline_url_candidate};
+
+    #[test]
+    fn inline_url_prediction_strips_scheme_and_www() {
+        assert_eq!(
+            clean_site_host("https://www.youtube.com/watch?v=abc"),
+            "youtube.com"
+        );
+        assert_eq!(
+            inline_url_candidate("y", "https://www.youtube.com/").as_deref(),
+            Some("youtube.com")
+        );
+        assert_eq!(
+            inline_url_candidate("youtube.com/wa", "https://www.youtube.com/watch?v=abc")
+                .as_deref(),
+            Some("youtube.com/watch?v=abc")
+        );
+        assert_eq!(
+            inline_url_candidate("youtube.com", "https://www.youtube.com/"),
+            None
+        );
     }
 }

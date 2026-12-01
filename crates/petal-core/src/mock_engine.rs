@@ -343,6 +343,7 @@ impl MockEngine {
             NavigationTarget::NativeHome => "Petal Home".to_owned(),
             NavigationTarget::NativeBookmarks => "Bookmarks".to_owned(),
             NavigationTarget::NativeDownloads => "Downloads".to_owned(),
+            NavigationTarget::NativeHistory => "History".to_owned(),
             NavigationTarget::Url(url) => url.clone(),
         }
     }
@@ -822,6 +823,7 @@ impl EngineAdapter for MockEngine {
             NavigationTarget::NativeHome => "petal://home",
             NavigationTarget::NativeBookmarks => "petal://bookmarks",
             NavigationTarget::NativeDownloads => "petal://downloads",
+            NavigationTarget::NativeHistory => "petal://history",
             NavigationTarget::Url(url) => url.as_str(),
         };
         let payload = format!(

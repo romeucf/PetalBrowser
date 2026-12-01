@@ -307,6 +307,7 @@ impl<P: OmniboxFtsProvider> OmniboxEngine<P> {
             "petal://home" => (NavigationTarget::NativeHome, "petal://home"),
             "petal://bookmarks" => (NavigationTarget::NativeBookmarks, "petal://bookmarks"),
             "petal://downloads" => (NavigationTarget::NativeDownloads, "petal://downloads"),
+            "petal://history" => (NavigationTarget::NativeHistory, "petal://history"),
             _ => return None,
         };
 
@@ -372,7 +373,11 @@ impl<P: OmniboxFtsProvider> OmniboxEngine<P> {
         lower: &str,
     ) -> (NavigationTarget, OmniboxSuggestion) {
         if !trimmed.contains(char::is_whitespace) {
-            if lower.starts_with("https://") || lower.starts_with("http://") {
+            if lower.starts_with("https://")
+                || lower.starts_with("http://")
+                || lower.starts_with("file://")
+                || (lower.starts_with("about:") && trimmed.len() > "about:".len())
+            {
                 return (
                     NavigationTarget::Url(trimmed.to_owned()),
                     OmniboxSuggestion {
@@ -636,6 +641,18 @@ mod tests {
             NavigationTarget::Url("https://example.com/docs?q=1".to_owned())
         );
         assert_eq!(domain.suggestions[0].kind, OmniboxSuggestionKind::DirectUrl);
+
+        let local_file = engine
+            .query("file:///C:/Users/Test/page.html", 2)
+            .expect("file url");
+        assert_eq!(
+            local_file.primary_target,
+            NavigationTarget::Url("file:///C:/Users/Test/page.html".to_owned())
+        );
+        assert_eq!(
+            local_file.suggestions[0].kind,
+            OmniboxSuggestionKind::DirectUrl
+        );
     }
 
     #[test]

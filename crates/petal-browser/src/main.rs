@@ -17,19 +17,52 @@ static GLOBAL_ALLOCATOR: PetalAllocator = PetalAllocator;
 fn main() -> ExitCode {
     let action = parse_args(std::env::args().skip(1));
     #[cfg(windows)]
-    if !matches!(action, Ok(CliAction::Browse)) {
+    if !matches!(action, Ok(CliAction::Browse { .. })) {
         petal_ui::platform::win32::attach_parent_console();
     }
 
     match action {
         #[cfg(windows)]
-        Ok(CliAction::Browse) => match desktop::run() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("petal-browser: {e}");
-                ExitCode::FAILURE
+        Ok(CliAction::Browse { urls, new_window }) => {
+            let forwarded = if new_window {
+                petal_ui::platform::win32::try_forward_new_window_to_running_instance(&urls)
+            } else {
+                petal_ui::platform::win32::try_forward_urls_to_running_instance(&urls)
+            };
+            if forwarded {
+                return ExitCode::SUCCESS;
             }
-        },
+            match desktop::run(&urls) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("petal-browser: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        #[cfg(windows)]
+        Ok(CliAction::RegisterDefaultBrowser) => {
+            match petal_ui::platform::win32::register_default_browser() {
+                Ok(()) => {
+                    println!("Petal Browser registered as an eligible Windows browser.");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("petal-browser default-browser registration error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        #[cfg(windows)]
+        Ok(CliAction::SetDefaultBrowser) => {
+            match petal_ui::platform::win32::open_default_browser_settings() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("petal-browser default-browser settings error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Ok(CliAction::PrintVersion) => {
             println!("{}", format_version_banner());
             ExitCode::SUCCESS

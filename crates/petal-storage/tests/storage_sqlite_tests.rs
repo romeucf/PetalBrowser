@@ -375,3 +375,101 @@ fn in_memory_storage_handle_applies_and_verifies_mandatory_pragmas() {
     );
     store.shutdown().expect("clean in-memory shutdown");
 }
+
+#[test]
+fn search_history_filters_by_title_and_url_and_supports_delete_and_clear() {
+    let store = StorageHandle::open_in_memory().expect("open in-memory SQLite storage actor");
+    store
+        .enqueue_write_batch(vec![
+            StorageWriteOp::RecordVisit(HistoryRecord {
+                url: "https://www.rust-lang.org/learn".to_owned(),
+                title: "Learn Rust".to_owned(),
+                visited_at_secs: 1_700_000_010,
+            }),
+            StorageWriteOp::RecordVisit(HistoryRecord {
+                url: "https://www.youtube.com/watch?v=abc".to_owned(),
+                title: "Rust Async Video".to_owned(),
+                visited_at_secs: 1_700_000_020,
+            }),
+            StorageWriteOp::RecordVisit(HistoryRecord {
+                url: "https://news.ycombinator.com/".to_owned(),
+                title: "Hacker News".to_owned(),
+                visited_at_secs: 1_700_000_030,
+            }),
+        ])
+        .expect("enqueue visits");
+    store.flush(true).expect("flush visits");
+
+    let all = store.search_history("", 20).expect("search empty");
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].url, "https://news.ycombinator.com/");
+
+    let rust = store.search_history("rust", 20).expect("search rust");
+    assert_eq!(rust.len(), 2);
+    assert_eq!(rust[0].title, "Rust Async Video");
+    assert_eq!(rust[1].title, "Learn Rust");
+
+    let multi = store
+        .search_history("youtube rust", 20)
+        .expect("search multi-term");
+    assert_eq!(multi.len(), 1);
+    assert_eq!(multi[0].url, "https://www.youtube.com/watch?v=abc");
+
+    store
+        .enqueue_write(StorageWriteOp::DeleteHistoryUrl {
+            url: "https://www.rust-lang.org/learn".to_owned(),
+        })
+        .expect("delete single url");
+    store.flush(true).expect("flush delete");
+    assert_eq!(
+        store
+            .search_history("rust", 20)
+            .expect("after delete")
+            .len(),
+        1
+    );
+
+    store
+        .enqueue_write(StorageWriteOp::ClearHistory)
+        .expect("clear history");
+    store.flush(true).expect("flush clear");
+    assert!(
+        store
+            .search_history("", 20)
+            .expect("after clear")
+            .is_empty()
+    );
+
+    store
+        .enqueue_write_batch(vec![
+            StorageWriteOp::RecordVisit(HistoryRecord {
+                url: "https://en.wikipedia.org/wiki/YouTube".to_owned(),
+                title: "YouTube - Wikipedia".to_owned(),
+                visited_at_secs: 1_700_000_050,
+            }),
+            StorageWriteOp::RecordVisit(HistoryRecord {
+                url: "https://www.youtube.com/".to_owned(),
+                title: "YouTube".to_owned(),
+                visited_at_secs: 1_700_000_060,
+            }),
+            StorageWriteOp::RecordSearchQuery {
+                query: "yung bia ds luqi".to_owned(),
+                searched_at_secs: 1_700_000_070,
+            },
+            StorageWriteOp::RecordSearchQuery {
+                query: "yosuke has dyed hair".to_owned(),
+                searched_at_secs: 1_700_000_065,
+            },
+        ])
+        .expect("enqueue omnibox candidates");
+    store.flush(true).expect("flush candidates");
+
+    let sites = store.suggest_sites("y", 5).expect("suggest sites");
+    assert_eq!(sites[0].url, "https://www.youtube.com/");
+
+    let searches = store.suggest_searches("y", 5).expect("suggest searches");
+    assert_eq!(searches.len(), 2);
+    assert_eq!(searches[0].query, "yung bia ds luqi");
+
+    store.shutdown().expect("clean shutdown");
+}

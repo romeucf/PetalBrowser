@@ -20,57 +20,60 @@ fn next_state(age: Duration, live: usize, pressure: bool) -> TabLifecycleState {
     }
 }
 impl Browser {
-    pub(super) fn reclaim(&mut self) -> Result<()> {
-        let pressure = self.chrome.low_memory();
+    pub(super) fn reclaim(&mut self, w_idx: usize) -> Result<()> {
+        let pressure = self.windows[w_idx].chrome.low_memory();
         let mut candidates = Vec::new();
         let mut live = 0;
         let now = Instant::now();
-        for t in self.tabs.tabs() {
-            let Some(s) = self.engine.tab_snapshot(t.id) else {
-                continue;
-            };
-            if s.target.is_native_surface() || s.lifecycle == TabLifecycleState::Discarded {
-                continue;
+        {
+            let win = &self.windows[w_idx];
+            for t in win.tabs.tabs() {
+                let Some(s) = self.engine.tab_snapshot(t.id) else {
+                    continue;
+                };
+                if s.target.is_native_surface() || s.lifecycle == TabLifecycleState::Discarded {
+                    continue;
+                }
+                live += 1;
+                let Some(hidden) = win.hidden.get(&t.id) else {
+                    continue;
+                };
+                if win.keep.contains(&t.id) || self.engine.reclaim_protected(t.id) {
+                    continue;
+                }
+                if now.duration_since(*hidden) >= Duration::from_secs(15) {
+                    self.engine.memory_target(t.id, true)?;
+                }
+                let tier = classify_discard_tier(&TabActivitySignals {
+                    pinned: t.pinned,
+                    devtools_open: s.devtools_open,
+                    is_duplicate_url: win
+                        .tabs
+                        .tabs()
+                        .iter()
+                        .any(|other| other.id != t.id && other.target == t.target),
+                    ..Default::default()
+                });
+                candidates.push(DiscardCandidate {
+                    tab_id: t.id,
+                    tier,
+                    last_active_at: LifecycleInstant::from_duration(
+                        hidden.duration_since(self.started),
+                    ),
+                    estimated_pss_bytes: 0,
+                });
             }
-            live += 1;
-            let Some(hidden) = self.hidden.get(&t.id) else {
-                continue;
-            };
-            if self.keep.contains(&t.id) || self.engine.reclaim_protected(t.id) {
-                continue;
-            }
-            if now.duration_since(*hidden) >= Duration::from_secs(15) {
-                self.engine.memory_target(t.id, true)?;
-            }
-            let tier = classify_discard_tier(&TabActivitySignals {
-                pinned: t.pinned,
-                devtools_open: s.devtools_open,
-                is_duplicate_url: self
-                    .tabs
-                    .tabs()
-                    .iter()
-                    .any(|other| other.id != t.id && other.target == t.target),
-                ..Default::default()
-            });
-            candidates.push(DiscardCandidate {
-                tab_id: t.id,
-                tier,
-                last_active_at: LifecycleInstant::from_duration(
-                    hidden.duration_since(self.started),
-                ),
-                estimated_pss_bytes: 0,
-            });
         }
         // Keep pinned tabs in the freeze pool; the core ranking excludes them from normal discards.
         for c in &candidates {
-            let age = now.duration_since(self.hidden[&c.tab_id]);
+            let age = now.duration_since(self.windows[w_idx].hidden[&c.tab_id]);
             if c.tier != petal_core::lifecycle::DiscardTier::Tier1Protected
                 && !c
                     .tier
                     .allows_auto_discard(pressure.then_some(MemoryPressureLevel::Critical))
                 && next_state(age, live, pressure) != TabLifecycleState::BackgroundThrottled
             {
-                self.freeze(c.tab_id)?;
+                self.freeze(w_idx, c.tab_id)?;
             }
         }
         for c in rank_discard_candidates(
@@ -78,13 +81,17 @@ impl Browser {
             pressure.then_some(MemoryPressureLevel::Critical),
         ) {
             let id = c.tab_id;
-            match next_state(now.duration_since(self.hidden[&id]), live, pressure) {
+            match next_state(
+                now.duration_since(self.windows[w_idx].hidden[&id]),
+                live,
+                pressure,
+            ) {
                 TabLifecycleState::Discarded => {
-                    self.freeze(id)?;
+                    self.freeze(w_idx, id)?;
                     if self.engine.reclaim_protected(id) {
                         continue;
                     }
-                    self.save_discard(id)?;
+                    self.save_discard(w_idx, id)?;
                     self.engine
                         .set_lifecycle_state(id, TabLifecycleState::Discarded)?;
                     if self
@@ -95,18 +102,18 @@ impl Browser {
                         live -= 1;
                     }
                 }
-                TabLifecycleState::Frozen => self.freeze(id)?,
+                TabLifecycleState::Frozen => self.freeze(w_idx, id)?,
                 _ => {}
             }
         }
         if !self.trimmed || pressure && !self.pressured {
-            self.trim_idle()?;
+            self.trim_idle(w_idx)?;
             self.trimmed = true;
         }
         self.pressured = pressure;
         Ok(())
     }
-    fn freeze(&mut self, id: TabId) -> Result<()> {
+    fn freeze(&mut self, w_idx: usize, id: TabId) -> Result<()> {
         if self
             .engine
             .tab_snapshot(id)
@@ -114,29 +121,30 @@ impl Browser {
         {
             return Ok(());
         }
-        if self
+        if self.windows[w_idx]
             .tabs
             .get_tab(id)
             .is_some_and(|t| t.profile == ProfileMode::Normal)
         {
-            self.scroll
+            self.windows[w_idx]
+                .scroll
                 .insert(id, self.engine.scroll_offset(id).unwrap_or_default());
         }
         self.engine
             .set_lifecycle_state(id, TabLifecycleState::Frozen)?;
         Ok(())
     }
-    fn save_discard(&mut self, id: TabId) -> Result<()> {
-        let t = self.tabs.get_tab(id).ok_or("unknown discard candidate")?;
+    fn save_discard(&mut self, w_idx: usize, id: TabId) -> Result<()> {
+        let win = &mut self.windows[w_idx];
+        let t = win.tabs.get_tab(id).ok_or("unknown discard candidate")?;
         if t.profile == ProfileMode::Incognito {
             let target = t.target.clone();
             let title = t.title.clone();
             let mut history = t.history.clone();
             history.entries.clear();
             history.current_index = 0;
-            self.tabs
-                .update_tab_navigation(id, target, title, history)?;
-            self.icons.remove(&id);
+            win.tabs.update_tab_navigation(id, target, title, history)?;
+            win.icons.remove(&id);
             return Ok(());
         }
         let NavigationTarget::Url(url) = &t.target else {
@@ -147,12 +155,12 @@ impl Browser {
             url: url.clone(),
             title: t.title.clone(),
             history: t.history.clone(),
-            scroll_y_px: self.scroll.get(&id).copied().unwrap_or_default(),
+            scroll_y_px: win.scroll.get(&id).copied().unwrap_or_default(),
             form_data: Vec::new(),
             discarded_at_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
         };
         let mut json = snapshot.to_session_json();
-        if let Some(icon) = self.icons.get(&id) {
+        if let Some(icon) = win.icons.get(&id) {
             json.pop();
             json.push_str(",\"favicon_rgba\":\"");
             for byte in icon.iter() {
@@ -168,10 +176,12 @@ impl Browser {
         self.storage.flush(false)?;
         Ok(())
     }
-    pub(super) fn trim_idle(&self) -> Result<()> {
+    pub(super) fn trim_idle(&self, w_idx: usize) -> Result<()> {
         self.storage.trim_idle()?;
         petal_browser::allocator::collect_idle();
-        self.chrome.trim_working_set();
+        if let Some(win) = self.windows.get(w_idx) {
+            win.chrome.trim_working_set();
+        }
         Ok(())
     }
 }

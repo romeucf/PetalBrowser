@@ -67,7 +67,8 @@ pub const TAB_PILL_VERTICAL_MARGIN_PX: u32 = 1;
 pub const TAB_PILL_RADIUS_PX: f32 = 14.0;
 
 /// Corner radius for the omnibox pill.
-pub const OMNIBOX_RADIUS_PX: f32 = 11.0;
+/// Corner radius for the pill-shaped omnibox (`height / 2` for full semicircular ends).
+pub const OMNIBOX_RADIUS_PX: f32 = 13.0;
 
 /// Corner radius for `32x32` icon hover pills.
 pub const ICON_BUTTON_RADIUS_PX: f32 = 6.0;
@@ -199,9 +200,9 @@ impl ChromeGeometry {
         let min_btn = RectPx::new(min_x1, 0, max_x1, TAB_STRIP_ROW_HEIGHT_PX);
         let tab_list_btn = RectPx::new(chev_x1, 2, chev_x2, TAB_STRIP_ROW_HEIGHT_PX - 2);
 
-        // Row 2 left navigation controls.
-        let btn_y1 = TAB_STRIP_ROW_HEIGHT_PX + 1;
-        let btn_y2 = btn_y1 + ICON_BTN_SIZE_PX;
+        // Row 2 left navigation controls (centered in `38..72` with equal 4 px top/bottom gaps).
+        let btn_y1 = TAB_STRIP_ROW_HEIGHT_PX + 4;
+        let btn_y2 = btn_y1 + 26;
         let nav_button = |column| {
             let x = 8 + column * (ICON_BTN_SIZE_PX + 4);
             RectPx::new(x, btn_y1, x + ICON_BTN_SIZE_PX, btn_y2)
@@ -220,19 +221,19 @@ impl ChromeGeometry {
         let menu_btn = RectPx::new(menu_x1, btn_y1, menu_x2, btn_y2);
         let downloads_btn = RectPx::new(dl_x1, btn_y1, dl_x2, btn_y2);
 
-        // Row 2 center omnibox (flex-grow between star and right utility cluster).
+        // Row 2 center omnibox (pill-shaped, flex-grow between star and right utility cluster).
         let omnibox_x1 = (bookmark_star_btn.x2 + 6).min(dl_x1.saturating_sub(68));
         let omnibox_x2 = dl_x1.saturating_sub(8).max(omnibox_x1.saturating_add(64));
         let omnibox_rect = RectPx::new(omnibox_x1, btn_y1, omnibox_x2, btn_y2);
         let omnibox_left_icon_rect = RectPx::new(
-            omnibox_x1.saturating_add(2),
+            omnibox_x1.saturating_add(4),
             btn_y1,
-            omnibox_x1.saturating_add(32).min(omnibox_x2),
+            omnibox_x1.saturating_add(34).min(omnibox_x2),
             btn_y2,
         );
         let edit_x1 = omnibox_left_icon_rect.x2.saturating_add(2);
-        let edit_x2 = omnibox_x2.saturating_sub(10);
-        let omnibox_edit_rect = RectPx::new(edit_x1, btn_y1 + 2, edit_x2, btn_y2 - 2);
+        let edit_x2 = omnibox_x2.saturating_sub(14);
+        let omnibox_edit_rect = RectPx::new(edit_x1, btn_y1 + 2, edit_x2, btn_y2 - 1);
 
         // Row 3 bookmarks bar controls.
         let bookmarks_apps_btn = RectPx::new(8, 73, 40, 105);

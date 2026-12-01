@@ -36,6 +36,17 @@ pub const MAX_WRITE_BATCH_OPS: usize = 256;
 /// Default maximum `omnibox_fts` pending rows applied per idle tick.
 pub const DEFAULT_IDLE_FTS_BATCH: usize = 256;
 
+/// Persisted omnibox search query frequency record stored offline in `SQLite`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchQueryRecord {
+    /// Original search text entered by the user.
+    pub query: String,
+    /// Number of times this query was executed.
+    pub use_count: u64,
+    /// Unix epoch seconds of the most recent search.
+    pub searched_at_secs: i64,
+}
+
 /// Mutating operation batched into the 500 ms `SQLite` WAL commit cadence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StorageWriteOp {
@@ -53,6 +64,20 @@ pub enum StorageWriteOp {
     },
     /// Record a history visit (increments `visit_count` on duplicate URL and queues FTS update).
     RecordVisit(HistoryRecord),
+    /// Delete a single browsing history entry by URL (also enqueues an `omnibox_fts` delete).
+    DeleteHistoryUrl {
+        /// Target URL to delete.
+        url: String,
+    },
+    /// Clear all browsing history entries and any associated `omnibox_fts` history rows.
+    ClearHistory,
+    /// Record an executed search query (normal profile only) for offline omnibox predictions.
+    RecordSearchQuery {
+        /// Search query text.
+        query: String,
+        /// Unix timestamp in seconds.
+        searched_at_secs: i64,
+    },
     /// Insert or update a local download history record (normal profile only).
     UpsertDownload(DownloadRecord),
     /// Persist a serialized session payload locally under `slot_key`.
@@ -87,6 +112,9 @@ enum StorageReadOp {
     TrimIdle,
     ListBookmarks,
     RecentHistory { limit: usize },
+    SearchHistory { query: String, limit: usize },
+    SuggestSites { query: String, limit: usize },
+    SuggestSearches { query: String, limit: usize },
     ListDownloads { limit: usize },
     SearchOmnibox { query: String, limit: usize },
     LoadSession { slot_key: String },
@@ -100,6 +128,7 @@ enum StorageReadResult {
     Pragmas(PragmaAuditReport),
     Bookmarks(Vec<BookmarkRecord>),
     History(Vec<HistoryRecord>),
+    SearchQueries(Vec<SearchQueryRecord>),
     Downloads(Vec<DownloadRecord>),
     Omnibox(Vec<OmniboxMatch>),
     OptionalString(Option<String>),
@@ -289,6 +318,56 @@ impl StorageHandle {
         match self.read(StorageReadOp::RecentHistory { limit })? {
             StorageReadResult::History(list) => Ok(list),
             _ => Err(StorageError::Io("unexpected history reply".to_owned())),
+        }
+    }
+
+    /// Searches persisted history records matching all whitespace-separated terms in URL or title,
+    /// ordered newest first.
+    pub fn search_history(
+        &self,
+        query: impl Into<String>,
+        limit: usize,
+    ) -> Result<Vec<HistoryRecord>, StorageError> {
+        match self.read(StorageReadOp::SearchHistory {
+            query: query.into(),
+            limit,
+        })? {
+            StorageReadResult::History(list) => Ok(list),
+            _ => Err(StorageError::Io(
+                "unexpected history search reply".to_owned(),
+            )),
+        }
+    }
+
+    /// Returns visited sites matching `query`, prioritizing host-prefix matches and visit count.
+    pub fn suggest_sites(
+        &self,
+        query: impl Into<String>,
+        limit: usize,
+    ) -> Result<Vec<HistoryRecord>, StorageError> {
+        match self.read(StorageReadOp::SuggestSites {
+            query: query.into(),
+            limit,
+        })? {
+            StorageReadResult::History(list) => Ok(list),
+            _ => Err(StorageError::Io("unexpected site suggest reply".to_owned())),
+        }
+    }
+
+    /// Returns past search queries matching `query`, prioritizing prefix matches and frequency.
+    pub fn suggest_searches(
+        &self,
+        query: impl Into<String>,
+        limit: usize,
+    ) -> Result<Vec<SearchQueryRecord>, StorageError> {
+        match self.read(StorageReadOp::SuggestSearches {
+            query: query.into(),
+            limit,
+        })? {
+            StorageReadResult::SearchQueries(list) => Ok(list),
+            _ => Err(StorageError::Io(
+                "unexpected search suggest reply".to_owned(),
+            )),
         }
     }
 
@@ -727,6 +806,12 @@ fn apply_write_op(tx: &rusqlite::Transaction<'_>, op: StorageWriteOp) -> Result<
                 .map_err(|err| StorageError::Io(format!("select history id failed: {err}")))?;
             queue_fts_pending(tx, "history", row_id, &record.url, &record.title, "", 0)?;
         }
+        StorageWriteOp::DeleteHistoryUrl { url } => delete_history_url(tx, &url)?,
+        StorageWriteOp::ClearHistory => clear_history(tx)?,
+        StorageWriteOp::RecordSearchQuery {
+            query,
+            searched_at_secs,
+        } => record_search_query(tx, &query, searched_at_secs)?,
         StorageWriteOp::SaveSession {
             slot_key,
             payload_json,
@@ -753,6 +838,58 @@ fn apply_write_op(tx: &rusqlite::Transaction<'_>, op: StorageWriteOp) -> Result<
         }
         StorageWriteOp::UpsertDownload(record) => upsert_download(tx, &record)?,
     }
+    Ok(())
+}
+
+fn delete_history_url(tx: &rusqlite::Transaction<'_>, url: &str) -> Result<(), StorageError> {
+    let maybe_id: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM history WHERE url = ?1;",
+            params![url],
+            |row| row.get(0),
+        )
+        .ok();
+    if let Some(row_id) = maybe_id {
+        tx.execute("DELETE FROM history WHERE id = ?1;", params![row_id])
+            .map_err(|err| StorageError::Io(format!("delete history failed: {err}")))?;
+        queue_fts_pending(tx, "history", row_id, url, "", "", 1)?;
+    }
+    Ok(())
+}
+
+fn clear_history(tx: &rusqlite::Transaction<'_>) -> Result<(), StorageError> {
+    tx.execute("DELETE FROM history;", [])
+        .map_err(|err| StorageError::Io(format!("clear history failed: {err}")))?;
+    tx.execute("DELETE FROM search_history;", [])
+        .map_err(|err| StorageError::Io(format!("clear search history failed: {err}")))?;
+    tx.execute(
+        "DELETE FROM omnibox_fts_pending WHERE source_kind = 'history';",
+        [],
+    )
+    .map_err(|err| StorageError::Io(format!("clear history FTS pending failed: {err}")))?;
+    tx.execute("DELETE FROM omnibox_fts WHERE source_kind = 'history';", [])
+        .map_err(|err| StorageError::Io(format!("clear history FTS failed: {err}")))?;
+    Ok(())
+}
+
+fn record_search_query(
+    tx: &rusqlite::Transaction<'_>,
+    query: &str,
+    searched_at_secs: i64,
+) -> Result<(), StorageError> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO search_history (query, use_count, searched_at_secs)
+         VALUES (?1, 1, ?2)
+         ON CONFLICT(query) DO UPDATE SET
+            use_count = search_history.use_count + 1,
+            searched_at_secs = excluded.searched_at_secs;",
+        params![trimmed, searched_at_secs],
+    )
+    .map_err(|err| StorageError::Io(format!("record search query failed: {err}")))?;
     Ok(())
 }
 
@@ -808,32 +945,17 @@ fn handle_read(conn: &Connection, op: StorageReadOp) -> Result<StorageReadResult
             Ok(StorageReadResult::Bookmarks(list))
         }
         StorageReadOp::RecentHistory { limit } => {
-            let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(100);
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT url, title, visited_at_secs
-                     FROM history
-                     ORDER BY visited_at_secs DESC
-                     LIMIT ?1;",
-                )
-                .map_err(|err| StorageError::Io(format!("recent history prepare failed: {err}")))?;
-            let rows = stmt
-                .query_map(params![limit_i64], |row| {
-                    Ok(HistoryRecord {
-                        url: row.get(0)?,
-                        title: row.get(1)?,
-                        visited_at_secs: row.get(2)?,
-                    })
-                })
-                .map_err(|err| StorageError::Io(format!("recent history query failed: {err}")))?;
-            let mut out = Vec::new();
-            for item in rows {
-                out.push(
-                    item.map_err(|err| StorageError::Io(format!("history row decode: {err}")))?,
-                );
-            }
-            Ok(StorageReadResult::History(out))
+            Ok(StorageReadResult::History(query_history(conn, "", limit)?))
         }
+        StorageReadOp::SearchHistory { query, limit } => Ok(StorageReadResult::History(
+            query_history(conn, &query, limit)?,
+        )),
+        StorageReadOp::SuggestSites { query, limit } => Ok(StorageReadResult::History(
+            suggest_sites(conn, &query, limit)?,
+        )),
+        StorageReadOp::SuggestSearches { query, limit } => Ok(StorageReadResult::SearchQueries(
+            suggest_searches(conn, &query, limit)?,
+        )),
         StorageReadOp::ListDownloads { limit } => {
             let out = query_recent_downloads(conn, limit)?;
             Ok(StorageReadResult::Downloads(out))
@@ -881,6 +1003,176 @@ fn handle_read(conn: &Connection, op: StorageReadOp) -> Result<StorageReadResult
             Ok(StorageReadResult::Text(export_bookmarks_json(&list)))
         }
     }
+}
+
+fn escape_like_prefix(term: &str) -> String {
+    let mut pattern = String::with_capacity(term.len() + 2);
+    for ch in term.to_ascii_lowercase().chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+    pattern
+}
+
+fn suggest_sites(
+    conn: &Connection,
+    raw_query: &str,
+    limit: usize,
+) -> Result<Vec<HistoryRecord>, StorageError> {
+    let trimmed = raw_query.trim();
+    if trimmed.is_empty() {
+        return query_history(conn, "", limit);
+    }
+    let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(10);
+    let prefix = escape_like_prefix(trimmed);
+    let contains = format!("%{prefix}");
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT url, title, visited_at_secs
+             FROM history
+             WHERE lower(url) LIKE ?2 ESCAPE '\\'
+                OR lower(title) LIKE ?2 ESCAPE '\\'
+             ORDER BY
+                (replace(replace(replace(lower(url), 'https://', ''), 'http://', ''), 'www.', '') LIKE ?1 ESCAPE '\\') DESC,
+                (lower(title) LIKE ?1 ESCAPE '\\') DESC,
+                visit_count DESC,
+                length(url) ASC,
+                visited_at_secs DESC
+             LIMIT ?3;",
+        )
+        .map_err(|err| StorageError::Io(format!("suggest sites prepare failed: {err}")))?;
+    collect_history_rows(&mut stmt, params![prefix, contains, limit_i64])
+}
+
+fn suggest_searches(
+    conn: &Connection,
+    raw_query: &str,
+    limit: usize,
+) -> Result<Vec<SearchQueryRecord>, StorageError> {
+    let trimmed = raw_query.trim();
+    let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(10);
+    let prefix = escape_like_prefix(trimmed);
+    let contains = format!("%{prefix}");
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT query, use_count, searched_at_secs
+             FROM search_history
+             WHERE lower(query) LIKE ?2 ESCAPE '\\'
+             ORDER BY
+                (lower(query) LIKE ?1 ESCAPE '\\') DESC,
+                use_count DESC,
+                searched_at_secs DESC
+             LIMIT ?3;",
+        )
+        .map_err(|err| StorageError::Io(format!("suggest searches prepare failed: {err}")))?;
+    let rows = stmt
+        .query_map(params![prefix, contains, limit_i64], |row| {
+            let count: i64 = row.get(1)?;
+            Ok(SearchQueryRecord {
+                query: row.get(0)?,
+                use_count: u64::try_from(count.max(0)).unwrap_or(1),
+                searched_at_secs: row.get(2)?,
+            })
+        })
+        .map_err(|err| StorageError::Io(format!("suggest searches query failed: {err}")))?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item.map_err(|err| StorageError::Io(format!("search query row decode: {err}")))?);
+    }
+    Ok(out)
+}
+
+fn escape_like_pattern(term: &str) -> String {
+    let mut pattern = String::with_capacity(term.len() + 4);
+    pattern.push('%');
+    for ch in term.to_ascii_lowercase().chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+    pattern
+}
+
+fn collect_history_rows(
+    stmt: &mut rusqlite::Statement<'_>,
+    params: impl rusqlite::Params,
+) -> Result<Vec<HistoryRecord>, StorageError> {
+    let rows = stmt
+        .query_map(params, |row| {
+            Ok(HistoryRecord {
+                url: row.get(0)?,
+                title: row.get(1)?,
+                visited_at_secs: row.get(2)?,
+            })
+        })
+        .map_err(|err| StorageError::Io(format!("history query failed: {err}")))?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item.map_err(|err| StorageError::Io(format!("history row decode: {err}")))?);
+    }
+    Ok(out)
+}
+
+fn query_history(
+    conn: &Connection,
+    raw_query: &str,
+    limit: usize,
+) -> Result<Vec<HistoryRecord>, StorageError> {
+    let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(200);
+    let terms: Vec<String> = raw_query
+        .split_whitespace()
+        .take(8)
+        .map(escape_like_pattern)
+        .collect();
+    if terms.is_empty() {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT url, title, visited_at_secs
+                 FROM history
+                 ORDER BY visited_at_secs DESC, id DESC
+                 LIMIT ?1;",
+            )
+            .map_err(|err| StorageError::Io(format!("recent history prepare failed: {err}")))?;
+        return collect_history_rows(&mut stmt, params![limit_i64]);
+    }
+
+    let mut sql = String::from(
+        "SELECT url, title, visited_at_secs
+         FROM history
+         WHERE ",
+    );
+    for idx in 0..terms.len() {
+        if idx > 0 {
+            sql.push_str(" AND ");
+        }
+        let param_idx = idx + 1;
+        let _ = std::fmt::Write::write_fmt(
+            &mut sql,
+            format_args!(
+                "(lower(url) LIKE ?{param_idx} ESCAPE '\\' OR lower(title) LIKE ?{param_idx} ESCAPE '\\')"
+            ),
+        );
+    }
+    let limit_param = terms.len() + 1;
+    let _ = std::fmt::Write::write_fmt(
+        &mut sql,
+        format_args!(" ORDER BY visited_at_secs DESC, id DESC LIMIT ?{limit_param};"),
+    );
+
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| StorageError::Io(format!("search history prepare failed: {err}")))?;
+    let mut values: Vec<rusqlite::types::Value> = terms
+        .into_iter()
+        .map(rusqlite::types::Value::Text)
+        .collect();
+    values.push(rusqlite::types::Value::Integer(limit_i64));
+    collect_history_rows(&mut stmt, rusqlite::params_from_iter(values))
 }
 
 fn query_recent_downloads(

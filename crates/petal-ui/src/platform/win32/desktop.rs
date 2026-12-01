@@ -1,10 +1,11 @@
+use super::omnibox_popup::{OmniboxPopup, omnibox_anchor_rect};
 use super::{
     DESKTOP_CHROME_SCALE_DPI, SharedWindowState, Win32ChromeWindow, chrome_logical_width,
-    scale_px_for_dpi, to_i32, translate_accelerator,
+    read_edit_text, scale_px_for_dpi, to_i32, translate_accelerator,
 };
 use crate::CHROME_STRIP_HEIGHT_PX;
 use crate::theme::ChromeGeometry;
-use crate::{NativeWindowChrome, UiCommand, UiError};
+use crate::{NativeWindowChrome, OmniboxPopupItem, UiCommand, UiError};
 use std::{
     cell::RefCell,
     ptr,
@@ -14,15 +15,15 @@ use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     UI::{
         Input::KeyboardAndMouse::{
-            GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_SHIFT,
+            GetFocus, GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE,
+            VK_MENU, VK_SHIFT, VK_UP,
         },
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
             CreateWindowExW, DispatchMessageW, ES_AUTOHSCROLL, GetClientRect, GetMessageW,
-            GetParent, GetWindowTextLengthW, GetWindowTextW, MSG, MoveWindow, PostMessageW,
-            SendMessageW, SetWindowTextW, TranslateMessage, WM_CAPTURECHANGED, WM_CHAR, WM_KEYDOWN,
-            WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_PASTE, WM_SETFONT, WM_SYSKEYDOWN,
-            WS_CHILD, WS_VISIBLE,
+            GetParent, MSG, MoveWindow, PostMessageW, SendMessageW, SetWindowTextW,
+            TranslateMessage, WM_CAPTURECHANGED, WM_CHAR, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
+            WM_LBUTTONUP, WM_PASTE, WM_SETFONT, WM_SYSKEYDOWN, WS_CHILD, WS_VISIBLE,
         },
     },
 };
@@ -56,11 +57,76 @@ fn address_bounds(width_px: u32) -> (i32, i32, i32, i32) {
     (x, y, scale(edit.x2) - x, scale(edit.y2) - y)
 }
 
+struct ChildEditSpec<'a> {
+    bounds: (i32, i32, i32, i32),
+    visible: bool,
+    font: windows_sys::Win32::Graphics::Gdi::HFONT,
+    cue: &'a str,
+    subclass_proc: windows_sys::Win32::UI::Shell::SUBCLASSPROC,
+    subclass_id: usize,
+    subclass_data: usize,
+}
+
+unsafe fn create_child_edit(parent: HWND, spec: &ChildEditSpec<'_>) -> Result<HWND, UiError> {
+    let style = (if spec.visible { WS_VISIBLE } else { 0 })
+        | WS_CHILD
+        | u32::try_from(ES_AUTOHSCROLL).unwrap_or(128);
+    // SAFETY: Caller supplies live parent HWND, optional UI font, and subclass callback on this UI thread.
+    let edit = unsafe {
+        CreateWindowExW(
+            0,
+            wide("EDIT").as_ptr(),
+            ptr::null(),
+            style,
+            spec.bounds.0,
+            spec.bounds.1,
+            spec.bounds.2,
+            spec.bounds.3,
+            parent,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null(),
+        )
+    };
+    if edit.is_null() {
+        return Err(UiError::WindowCreationFailed(
+            std::io::Error::last_os_error().to_string(),
+        ));
+    }
+    if !spec.font.is_null() {
+        unsafe { SendMessageW(edit, WM_SETFONT, spec.font as usize, 1) };
+    }
+    let cue_wide = wide(spec.cue);
+    unsafe { SendMessageW(edit, EM_SETCUEBANNER, 1, cue_wide.as_ptr() as isize) };
+    if unsafe {
+        SetWindowSubclass(
+            edit,
+            spec.subclass_proc,
+            spec.subclass_id,
+            spec.subclass_data,
+        )
+    } == 0
+    {
+        return Err(UiError::WindowCreationFailed(
+            std::io::Error::last_os_error().to_string(),
+        ));
+    }
+    Ok(edit)
+}
+
+struct AddressHookCtx {
+    state: Weak<RefCell<SharedWindowState>>,
+    popup: Weak<OmniboxPopup>,
+}
+
 /// Interactive Win32 window with a native single-line dark omnibox editor.
 pub struct DesktopChrome {
     /// CPU-rendered tabs and native child content surface.
     pub window: Win32ChromeWindow,
     edit: HWND,
+    history_edit: HWND,
+    popup: Rc<OmniboxPopup>,
+    hook_ctx: *mut AddressHookCtx,
     address: String,
     timer: usize,
     pressure: windows_sys::Win32::Foundation::HANDLE,
@@ -75,64 +141,63 @@ impl DesktopChrome {
             true,
             DESKTOP_CHROME_SCALE_DPI,
         )?;
-        let (edit_x, edit_y, edit_w, edit_h) = address_bounds(1100);
-
-        let edit = unsafe {
-            CreateWindowExW(
-                0,
-                wide("EDIT").as_ptr(),
-                ptr::null(),
-                WS_VISIBLE | WS_CHILD | u32::try_from(ES_AUTOHSCROLL).unwrap_or(128),
-                edit_x,
-                edit_y,
-                edit_w,
-                edit_h,
-                window.hwnd,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null(),
-            )
+        let font = {
+            let mut state = window.state.borrow_mut();
+            state.ensure_fonts_and_brushes();
+            state.ui_font
         };
-        if edit.is_null() {
-            return Err(UiError::WindowCreationFailed(
-                std::io::Error::last_os_error().to_string(),
-            ));
-        }
-
+        let popup = Rc::new(OmniboxPopup::new(
+            window.hwnd,
+            &window.state,
+            font,
+            DESKTOP_CHROME_SCALE_DPI,
+        )?);
+        let hook_ctx = Box::into_raw(Box::new(AddressHookCtx {
+            state: Rc::downgrade(&window.state),
+            popup: Rc::downgrade(&popup),
+        }));
+        // SAFETY: `window.hwnd` is live on this thread and `hook_ctx` outlives the subclass.
+        let edit = unsafe {
+            create_child_edit(
+                window.hwnd,
+                &ChildEditSpec {
+                    bounds: address_bounds(1100),
+                    visible: true,
+                    font,
+                    cue: "Search or enter address",
+                    subclass_proc: Some(address_proc),
+                    subclass_id: 1,
+                    subclass_data: hook_ctx as usize,
+                },
+            )?
+        };
+        // SAFETY: `window.hwnd` is live on the current thread.
+        let history_edit = unsafe {
+            create_child_edit(
+                window.hwnd,
+                &ChildEditSpec {
+                    bounds: (0, 0, 200, 22),
+                    visible: false,
+                    font,
+                    cue: "Search history by title or URL...",
+                    subclass_proc: Some(history_edit_proc),
+                    subclass_id: 2,
+                    subclass_data: 0,
+                },
+            )?
+        };
         {
             let mut state = window.state.borrow_mut();
             state.omnibox_hwnd = edit;
-            state.ensure_fonts_and_brushes();
-            let font = state.ui_font;
-            drop(state);
-            if !font.is_null() {
-                unsafe {
-                    SendMessageW(edit, WM_SETFONT, font as usize, 1);
-                }
-            }
+            state.history_search_hwnd = history_edit;
         }
-        let cue = wide("Search or enter address");
-        unsafe {
-            SendMessageW(edit, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
-        }
-
-        // The window owns the state for the entire lifetime of the child address editor.
-        if unsafe {
-            SetWindowSubclass(
-                edit,
-                Some(address_proc),
-                1,
-                Rc::as_ptr(&window.state) as usize,
-            )
-        } == 0
-        {
-            return Err(UiError::WindowCreationFailed(
-                std::io::Error::last_os_error().to_string(),
-            ));
-        }
+        super::default_browser::mark_interactive_window(window.hwnd);
         let desktop = Self {
             window,
             edit,
+            history_edit,
+            popup,
+            hook_ctx,
             address: String::new(),
             timer: 0,
             pressure: unsafe {
@@ -171,8 +236,19 @@ impl DesktopChrome {
             SendMessageW(self.edit, EM_SETSEL, 0, -1);
         }
     }
+    /// Moves focus to the History page search editor and selects its text.
+    pub fn focus_history_search(&self) {
+        if self.window.is_fullscreen() {
+            return;
+        }
+        unsafe {
+            SetFocus(self.history_edit);
+            SendMessageW(self.history_edit, EM_SETSEL, 0, -1);
+        }
+    }
     /// Toggles borderless full-screen mode on the underlying Win32 window.
     pub fn set_fullscreen(&mut self, fullscreen: bool) -> Result<(), UiError> {
+        self.popup.hide();
         self.window.set_fullscreen(fullscreen)?;
         if !fullscreen {
             self.resize()?;
@@ -186,11 +262,48 @@ impl DesktopChrome {
     /// Updates the editor only when the displayed navigation changes.
     pub fn set_address(&mut self, value: &str) {
         if self.address != value {
+            self.window.state.borrow_mut().omnibox_programmatic = true;
             unsafe {
                 SetWindowTextW(self.edit, wide(value).as_ptr());
             }
+            self.window.state.borrow_mut().omnibox_programmatic = false;
             self.address = value.into();
+            self.popup.hide();
         }
+    }
+    /// Applies inline autocomplete suffix (when appropriate) and updates the dropdown popup.
+    pub fn set_omnibox_predictions(
+        &self,
+        typed_query: &str,
+        inline_candidate: Option<&str>,
+        items: Vec<OmniboxPopupItem>,
+        select_first: bool,
+    ) {
+        let focused = unsafe { GetFocus() == self.edit };
+        if !focused || self.window.is_fullscreen() || typed_query.trim().is_empty() {
+            self.popup.hide();
+            return;
+        }
+        if let Some(candidate) = inline_candidate
+            && read_edit_text(self.edit) == typed_query
+            && let Some(suffix) = inline_suffix(typed_query, candidate)
+        {
+            let completed = format!("{typed_query}{suffix}");
+            let start = typed_query.encode_utf16().count();
+            apply_programmatic_edit(&self.window.state, self.edit, &completed, Some((start, -1)));
+        }
+        let logical_w = self.window.state.borrow().chrome_width();
+        let geom = ChromeGeometry::compute(logical_w, false);
+        let anchor = omnibox_anchor_rect(
+            self.window.hwnd,
+            geom.omnibox_rect,
+            DESKTOP_CHROME_SCALE_DPI,
+        );
+        self.popup.show(anchor, typed_query, items, select_first);
+    }
+    /// Hides the floating omnibox autocomplete popup.
+    pub fn hide_omnibox_popup(&self) {
+        self.popup.hide();
     }
     /// Arm a coarse timer only while background web controllers need maintenance.
     pub fn monitor_background(&mut self, enabled: bool) {
@@ -231,6 +344,7 @@ impl DesktopChrome {
     }
     /// Updates layout after a client-size change.
     pub fn resize(&mut self) -> Result<(), UiError> {
+        self.popup.hide();
         let mut r: RECT = unsafe { std::mem::zeroed() };
         unsafe {
             GetClientRect(self.window.hwnd, &raw mut r);
@@ -263,48 +377,80 @@ impl DesktopChrome {
         std::mem::take(&mut self.window.state.borrow_mut().address_edited)
     }
 
+    /// Restores and brings this top-level window to the foreground.
+    pub fn focus_window(&self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+        };
+        // SAFETY: `self.window.hwnd` is a live top-level window on the UI thread.
+        unsafe {
+            if IsIconic(self.window.hwnd) != 0 {
+                ShowWindow(self.window.hwnd, SW_RESTORE);
+            }
+            SetForegroundWindow(self.window.hwnd);
+        }
+    }
+
     /// Blocks for one message and translates native editor submissions into chrome commands.
     pub fn dispatch(&mut self) -> Result<bool, UiError> {
-        let mut msg: MSG = unsafe { std::mem::zeroed() };
-        unsafe {
-            match GetMessageW(&raw mut msg, ptr::null_mut(), 0, 0) {
-                -1 => {
-                    return Err(UiError::BackendUnavailable(
-                        std::io::Error::last_os_error().to_string(),
-                    ));
-                }
-                0 => return Ok(false),
-                _ => {}
+        dispatch_windows(&[self])
+    }
+}
+
+/// Blocks for one Win32 message across all open [`DesktopChrome`] windows on the UI thread.
+pub fn dispatch_windows(chromes: &[&DesktopChrome]) -> Result<bool, UiError> {
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    unsafe {
+        match GetMessageW(&raw mut msg, ptr::null_mut(), 0, 0) {
+            -1 => {
+                return Err(UiError::BackendUnavailable(
+                    std::io::Error::last_os_error().to_string(),
+                ));
             }
-            if self.timer != 0
-                && msg.hwnd == self.window.hwnd
+            0 => return Ok(false),
+            _ => {}
+        }
+        for chrome in chromes {
+            if chrome.timer != 0
+                && msg.hwnd == chrome.window.hwnd
                 && msg.message == windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER
-                && msg.wParam == self.timer
+                && msg.wParam == chrome.timer
             {
-                self.window
+                chrome
+                    .window
                     .state
                     .borrow_mut()
                     .commands
                     .push_back(UiCommand::ReclaimIdle);
                 return Ok(true);
             }
-            if msg.hwnd == self.edit
+            if (msg.hwnd == chrome.edit || msg.hwnd == chrome.history_edit)
                 && matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
-                && u16::try_from(msg.wParam).is_ok_and(self.shortcut_sink())
+                && u16::try_from(msg.wParam).is_ok_and(chrome.shortcut_sink())
             {
                 return Ok(true);
             }
-            TranslateMessage(&raw const msg);
-            DispatchMessageW(&raw const msg);
         }
-        Ok(true)
+        TranslateMessage(&raw const msg);
+        DispatchMessageW(&raw const msg);
     }
+    Ok(true)
 }
 impl Drop for DesktopChrome {
     fn drop(&mut self) {
-        self.window.state.borrow_mut().omnibox_hwnd = ptr::null_mut();
+        self.popup.hide();
+        {
+            let mut state = self.window.state.borrow_mut();
+            state.omnibox_hwnd = ptr::null_mut();
+            state.history_search_hwnd = ptr::null_mut();
+        }
         unsafe {
             RemoveWindowSubclass(self.edit, Some(address_proc), 1);
+            RemoveWindowSubclass(self.history_edit, Some(history_edit_proc), 2);
+            if !self.hook_ctx.is_null() {
+                drop(Box::from_raw(self.hook_ctx));
+                self.hook_ctx = ptr::null_mut();
+            }
         }
         self.monitor_background(false);
         if !self.pressure.is_null() {
@@ -314,6 +460,68 @@ impl Drop for DesktopChrome {
         }
     }
 }
+
+fn inline_suffix(typed: &str, candidate: &str) -> Option<String> {
+    if typed.is_empty() {
+        return None;
+    }
+    let mut typed_chars = typed.chars();
+    let mut cand_indices = candidate.char_indices();
+    loop {
+        match (typed_chars.next(), cand_indices.next()) {
+            (None, Some((byte_idx, _))) => return Some(candidate[byte_idx..].to_owned()),
+            (_, None) => return None,
+            (Some(t), Some((_, c))) => {
+                if !t.to_lowercase().eq(c.to_lowercase()) {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+fn apply_programmatic_edit(
+    state: &RefCell<SharedWindowState>,
+    edit: HWND,
+    text: &str,
+    selection: Option<(usize, isize)>,
+) {
+    state.borrow_mut().omnibox_programmatic = true;
+    // SAFETY: `edit` is a live EDIT control owned by this UI thread.
+    unsafe {
+        SetWindowTextW(edit, wide(text).as_ptr());
+        if let Some((start, end)) = selection {
+            SendMessageW(edit, EM_SETSEL, start, end);
+        }
+    }
+    state.borrow_mut().omnibox_programmatic = false;
+}
+
+fn submit_omnibox(edit: HWND, ctx: &AddressHookCtx) {
+    let Some(state) = ctx.state.upgrade() else {
+        return;
+    };
+    let active_item = ctx.popup.upgrade().and_then(|popup| {
+        let chosen = popup.active_item();
+        popup.hide();
+        chosen
+    });
+    let cmd = if let Some(item) = active_item {
+        UiCommand::SelectOmniboxSuggestion(item)
+    } else {
+        UiCommand::Navigate(read_edit_text(edit))
+    };
+    state.borrow_mut().commands.push_back(cmd);
+    // SAFETY: Blurs the omnibox to its live parent window and posts a wakeup message.
+    unsafe {
+        let parent = GetParent(edit);
+        if !parent.is_null() {
+            SetFocus(parent);
+        }
+        PostMessageW(edit, 0, 0, 0);
+    }
+}
+
 // This native message handler also runs when WebView2 pumps messages during a COM wait.
 unsafe extern "system" fn address_proc(
     edit: HWND,
@@ -321,55 +529,114 @@ unsafe extern "system" fn address_proc(
     key: WPARAM,
     flags: LPARAM,
     _: usize,
-    state_ptr: usize,
+    ctx_ptr: usize,
 ) -> LRESULT {
-    if message == WM_LBUTTONDOWN {
-        let was_focused = unsafe { GetFocus() == edit };
-        SELECT_ALL_ON_LBUTTONUP.set(!was_focused);
-        return unsafe { DefSubclassProc(edit, message, key, flags) };
-    }
-    if message == WM_LBUTTONUP {
-        let result = unsafe { DefSubclassProc(edit, message, key, flags) };
-        if SELECT_ALL_ON_LBUTTONUP.replace(false) {
-            let (mut start, mut end) = (0_u32, 0_u32);
-            unsafe {
-                SendMessageW(
-                    edit,
-                    EM_GETSEL,
-                    (&raw mut start) as usize,
-                    (&raw mut end) as isize,
-                );
-                if start == end {
-                    SendMessageW(edit, EM_SETSEL, 0, -1);
+    // SAFETY: `ctx_ptr` stays valid until after `RemoveWindowSubclass` in `DesktopChrome::drop`.
+    let ctx = unsafe { &*(ctx_ptr as *const AddressHookCtx) };
+    match message {
+        WM_LBUTTONDOWN => {
+            let was_focused = unsafe { GetFocus() == edit };
+            SELECT_ALL_ON_LBUTTONUP.set(!was_focused);
+            return unsafe { DefSubclassProc(edit, message, key, flags) };
+        }
+        WM_LBUTTONUP => {
+            let result = unsafe { DefSubclassProc(edit, message, key, flags) };
+            if SELECT_ALL_ON_LBUTTONUP.replace(false) {
+                let (mut start, mut end) = (0_u32, 0_u32);
+                unsafe {
+                    SendMessageW(
+                        edit,
+                        EM_GETSEL,
+                        (&raw mut start) as usize,
+                        (&raw mut end) as isize,
+                    );
+                    if start == end {
+                        SendMessageW(edit, EM_SETSEL, 0, -1);
+                    }
                 }
             }
+            return result;
         }
-        return result;
-    }
-    if matches!(message, WM_CAPTURECHANGED | WM_KILLFOCUS) {
-        SELECT_ALL_ON_LBUTTONUP.set(false);
-    }
-    if message == WM_KEYDOWN && key == 13 {
-        // SAFETY: The subclass is removed before the owning window releases this Rc.
-        unsafe {
-            let capacity = usize::try_from(GetWindowTextLengthW(edit)).unwrap_or_default() + 1;
-            let mut text = vec![0; capacity];
-            let len = GetWindowTextW(
-                edit,
-                text.as_mut_ptr(),
-                i32::try_from(capacity).unwrap_or(i32::MAX),
-            );
-            let state = &*(state_ptr as *const RefCell<SharedWindowState>);
-            state
-                .borrow_mut()
-                .commands
-                .push_back(UiCommand::Navigate(String::from_utf16_lossy(
-                    &text[..len.unsigned_abs() as usize],
-                )));
-            PostMessageW(edit, 0, 0, 0);
+        WM_CAPTURECHANGED => {
+            SELECT_ALL_ON_LBUTTONUP.set(false);
         }
-        return 0;
+        WM_KILLFOCUS => {
+            SELECT_ALL_ON_LBUTTONUP.set(false);
+            if let Some(popup) = ctx.popup.upgrade() {
+                popup.hide();
+            }
+        }
+        WM_KEYDOWN if key == usize::from(VK_BACK) || key == usize::from(VK_DELETE) => {
+            if let Some(state) = ctx.state.upgrade() {
+                state.borrow_mut().omnibox_allow_inline = false;
+            }
+        }
+        WM_KEYDOWN if key == usize::from(VK_UP) || key == usize::from(VK_DOWN) => {
+            if let (Some(popup), Some(state)) = (ctx.popup.upgrade(), ctx.state.upgrade())
+                && popup.is_visible()
+            {
+                let delta = if key == usize::from(VK_UP) { -1 } else { 1 };
+                if let Some(replacement) = popup.move_selection(delta) {
+                    let utf16_len = replacement.encode_utf16().count();
+                    let end = isize::try_from(utf16_len).unwrap_or(isize::MAX);
+                    apply_programmatic_edit(&state, edit, &replacement, Some((utf16_len, end)));
+                }
+                return 0;
+            }
+        }
+        WM_KEYDOWN if key == 13 => {
+            submit_omnibox(edit, ctx);
+            return 0;
+        }
+        WM_KEYDOWN
+            if key == usize::from(b'A') && unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0 =>
+        {
+            unsafe { SendMessageW(edit, EM_SETSEL, 0, -1) };
+            return 0;
+        }
+        WM_KEYDOWN if key == usize::from(VK_ESCAPE) => {
+            if let Some(popup) = ctx.popup.upgrade()
+                && popup.is_visible()
+            {
+                popup.hide();
+                return 0;
+            }
+            unsafe {
+                let parent = GetParent(edit);
+                if !parent.is_null() {
+                    SetFocus(parent);
+                }
+            }
+            return 0;
+        }
+        WM_CHAR if key == 13 => return 0,
+        WM_PASTE => {
+            if let Some(state) = ctx.state.upgrade() {
+                let mut st = state.borrow_mut();
+                st.address_edited = true;
+                st.omnibox_allow_inline = false;
+            }
+        }
+        WM_CHAR if key >= 0x20 => {
+            if let Some(state) = ctx.state.upgrade() {
+                let mut st = state.borrow_mut();
+                st.address_edited = true;
+                st.omnibox_allow_inline = true;
+            }
+        }
+        _ => {}
     }
+    unsafe { DefSubclassProc(edit, message, key, flags) }
+}
+
+unsafe extern "system" fn history_edit_proc(
+    edit: HWND,
+    message: u32,
+    key: WPARAM,
+    flags: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
     if message == WM_KEYDOWN
         && key == usize::from(b'A')
         && unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0
@@ -387,16 +654,6 @@ unsafe extern "system" fn address_proc(
             }
         }
         return 0;
-    }
-    if key == 13 && message == WM_CHAR {
-        return 0;
-    }
-    // SAFETY: The arguments are unchanged from the native subclass callback.
-    if message == WM_PASTE || (message == WM_CHAR && key >= 0x20) {
-        // SAFETY: The subclass is removed before the owning window releases this Rc.
-        unsafe { &*(state_ptr as *const RefCell<SharedWindowState>) }
-            .borrow_mut()
-            .address_edited = true;
     }
     unsafe { DefSubclassProc(edit, message, key, flags) }
 }
@@ -418,4 +675,27 @@ fn queue_shortcut(state: &Weak<RefCell<SharedWindowState>>, key: u16) -> bool {
     };
     state.commands.push_back(cmd);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inline_suffix;
+
+    #[test]
+    fn inline_suffix_matches_case_insensitively_across_utf8_boundaries() {
+        assert_eq!(
+            inline_suffix("y", "youtube.com").as_deref(),
+            Some("outube.com")
+        );
+        assert_eq!(
+            inline_suffix("YoU", "youtube.com").as_deref(),
+            Some("tube.com")
+        );
+        assert_eq!(inline_suffix("youtube.com", "youtube.com"), None);
+        assert_eq!(inline_suffix("x", "youtube.com"), None);
+        assert_eq!(
+            inline_suffix("caf", "Café Review").as_deref(),
+            Some("é Review")
+        );
+    }
 }

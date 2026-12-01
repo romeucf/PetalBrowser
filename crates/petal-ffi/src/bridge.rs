@@ -83,6 +83,8 @@ pub mod ffi {
         WebUrl = 2,
         /// Native CPU-rendered Downloads surface (0 Blink renderers).
         NativeDownloads = 3,
+        /// Native CPU-rendered Browsing history surface (0 Blink renderers).
+        NativeHistory = 4,
     }
 
     /// Result returned from Rust to `ContentBrowserClient::CreateURLLoaderThrottles`.

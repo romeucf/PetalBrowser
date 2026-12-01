@@ -20,7 +20,8 @@ use webview2_com::{
     ContainsFullScreenElementChangedEventHandler, CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler,
     FaviconChangedEventHandler, FindStartCompletedHandler, GetFaviconCompletedHandler,
-    HistoryChangedEventHandler,
+    HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
+    IsMutedChangedEventHandler,
     Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND,
         COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
@@ -133,6 +134,10 @@ pub enum PageEvent {
     History(TabId),
     /// Web content entered or exited HTML5 full-screen mode.
     Fullscreen(TabId, bool),
+    /// Document audio playback state changed (`IsDocumentPlayingAudio`).
+    AudioPlaying(TabId, bool),
+    /// Tab mute state changed (`IsMuted`).
+    AudioMuted(TabId, bool),
     /// A download started, progressed, completed, or was interrupted.
     Download(DownloadNotice),
 }
@@ -155,10 +160,12 @@ impl Drop for View {
 struct Tab {
     policy: Option<Rc<dyn ResourcePolicy>>,
     state: TabSnapshot,
+    audio_playing: bool,
     view: Option<View>,
 }
 
 type EnvironmentResult = windows::core::Result<ICoreWebView2Environment>;
+type ShortcutHandler = Rc<dyn Fn(u16) -> bool>;
 
 /// Browser controllers and profiles owned by one UI apartment.
 pub struct WebView2EngineAdapter {
@@ -167,10 +174,12 @@ pub struct WebView2EngineAdapter {
     environments: [Option<ICoreWebView2Environment>; 2],
     pending_environments: [Option<mpsc::Receiver<EnvironmentResult>>; 2],
     tabs: BTreeMap<TabId, Tab>,
+    tab_hosts: Rc<RefCell<BTreeMap<TabId, HWND>>>,
+    host_shortcuts: Rc<RefCell<BTreeMap<isize, ShortcutHandler>>>,
     next: u64,
     events: Rc<RefCell<Vec<PageEvent>>>,
     callback: Option<EngineEventCallback>,
-    shortcut: Rc<dyn Fn(u16) -> bool>,
+    shortcut: ShortcutHandler,
     processes: crate::shutdown::Processes,
     stopped: bool,
     _sta: Apartment,
@@ -202,12 +211,16 @@ impl WebView2EngineAdapter {
         shortcut: Rc<dyn Fn(u16) -> bool>,
         sta: Apartment,
     ) -> Self {
+        let mut host_shortcuts = BTreeMap::new();
+        host_shortcuts.insert(hwnd, shortcut.clone());
         Self {
             hwnd: HWND(hwnd as *mut _),
             profile,
             environments: [None, None],
             pending_environments: [None, None],
             tabs: BTreeMap::new(),
+            tab_hosts: Rc::default(),
+            host_shortcuts: Rc::new(RefCell::new(host_shortcuts)),
             next: 1,
             events: Rc::default(),
             callback: None,
@@ -216,6 +229,55 @@ impl WebView2EngineAdapter {
             stopped: false,
             _sta: sta,
         }
+    }
+    /// Registers an additional host child HWND and shortcut handler for multi-window mode.
+    pub fn register_host(&mut self, hwnd: isize, shortcut: impl Fn(u16) -> bool + 'static) {
+        self.host_shortcuts
+            .borrow_mut()
+            .insert(hwnd, Rc::new(shortcut));
+    }
+    /// Unregisters a host child HWND after its window closes or merges into another window.
+    pub fn unregister_host(&mut self, hwnd: isize) {
+        if hwnd != self.hwnd.0 as isize {
+            self.host_shortcuts.borrow_mut().remove(&hwnd);
+        }
+    }
+    fn host_hwnd(&self, id: TabId) -> HWND {
+        self.tab_hosts
+            .borrow()
+            .get(&id)
+            .copied()
+            .unwrap_or(self.hwnd)
+    }
+    /// Returns whether the tab's document is currently playing audio.
+    pub fn is_audio_playing(&self, id: TabId) -> Result<bool> {
+        Ok(self.tab(id)?.audio_playing)
+    }
+    /// Sets cached audio-playing state for tests or external updates.
+    #[cfg(test)]
+    fn set_audio_playing_for_test(&mut self, id: TabId, playing: bool) -> Result<()> {
+        self.tabs
+            .get_mut(&id)
+            .ok_or(EngineError::TabNotFound(id))?
+            .audio_playing = playing;
+        Ok(())
+    }
+    /// Creates a tab bound to a specific host child HWND instead of the primary adapter HWND.
+    pub fn create_tab_in_host(&mut self, hwnd: isize, r: CreateTabRequest) -> Result<TabId> {
+        self.create_tab_with_host(HWND(hwnd as *mut _), r)
+    }
+    /// Moves an existing tab (including its live `WebView2` controller, if any) to another host HWND.
+    pub fn set_tab_host(&mut self, id: TabId, hwnd: isize) -> Result<()> {
+        if !self.tabs.contains_key(&id) {
+            return Err(EngineError::TabNotFound(id));
+        }
+        let target = HWND(hwnd as *mut _);
+        self.tab_hosts.borrow_mut().insert(id, target);
+        if let Some(view) = self.tabs.get(&id).and_then(|t| t.view.as_ref()) {
+            unsafe { view.controller.SetParentWindow(target) }.map_err(error)?;
+            self.size_view(id, view)?;
+        }
+        Ok(())
     }
     /// Starts loading the local environment metadata for an address the user is editing.
     /// A `WebView2` controller and its processes are created only on navigation.
@@ -281,14 +343,15 @@ impl WebView2EngineAdapter {
                 Ok(())
             },
         ));
+        let host_hwnd = self.host_hwnd(id);
         unsafe {
             if private {
                 let ext: ICoreWebView2Environment10 = env.cast().map_err(error)?;
                 let options = ext.CreateCoreWebView2ControllerOptions().map_err(error)?;
                 options.SetIsInPrivateModeEnabled(true).map_err(error)?;
-                ext.CreateCoreWebView2ControllerWithOptions(self.hwnd, &options, &done)
+                ext.CreateCoreWebView2ControllerWithOptions(host_hwnd, &options, &done)
             } else {
-                env.CreateCoreWebView2Controller(self.hwnd, &done)
+                env.CreateCoreWebView2Controller(host_hwnd, &done)
             }
         }
         .map_err(error)?;
@@ -315,7 +378,7 @@ impl WebView2EngineAdapter {
         let active = self.tab(id)?.state.lifecycle == TabLifecycleState::Active;
         unsafe { view.controller.SetIsVisible(active) }.map_err(error)?;
         self.bind_events(id, &view, env).map_err(error)?;
-        self.size_view(&view)?;
+        self.size_view(id, &view)?;
         view.activity.finish_observing(observing);
         Ok(view)
     }
@@ -417,8 +480,47 @@ impl WebView2EngineAdapter {
                 )),
                 &raw mut token,
             )?;
+            self.bind_audio(id, v)?;
             self.bind_favicon(id, v)?;
-            self.bind_shortcuts(v, &mut token)?;
+            self.bind_shortcuts(id, v, &mut token)?;
+        }
+        Ok(())
+    }
+    fn bind_audio(&self, id: TabId, v: &View) -> windows::core::Result<()> {
+        let Ok(audio) = v.web.cast::<ICoreWebView2_8>() else {
+            return Ok(());
+        };
+        let mut token = 0;
+        unsafe {
+            let inbox = self.events.clone();
+            audio.add_IsDocumentPlayingAudioChanged(
+                &IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |sender, _| {
+                    let mut playing = BOOL::default();
+                    if let Some(web) = sender {
+                        web.cast::<ICoreWebView2_8>()?
+                            .IsDocumentPlayingAudio(&raw mut playing)?;
+                    }
+                    inbox
+                        .borrow_mut()
+                        .push(PageEvent::AudioPlaying(id, playing.as_bool()));
+                    Ok(())
+                })),
+                &raw mut token,
+            )?;
+            let inbox = self.events.clone();
+            audio.add_IsMutedChanged(
+                &IsMutedChangedEventHandler::create(Box::new(move |sender, _| {
+                    let mut muted = BOOL::default();
+                    if let Some(web) = sender {
+                        web.cast::<ICoreWebView2_8>()?.IsMuted(&raw mut muted)?;
+                    }
+                    inbox
+                        .borrow_mut()
+                        .push(PageEvent::AudioMuted(id, muted.as_bool()));
+                    Ok(())
+                })),
+                &raw mut token,
+            )?;
         }
         Ok(())
     }
@@ -458,8 +560,11 @@ impl WebView2EngineAdapter {
         }
         Ok(())
     }
-    fn bind_shortcuts(&self, v: &View, token: &mut i64) -> windows::core::Result<()> {
+    fn bind_shortcuts(&self, id: TabId, v: &View, token: &mut i64) -> windows::core::Result<()> {
         unsafe {
+            let tab_hosts = self.tab_hosts.clone();
+            let host_shortcuts = self.host_shortcuts.clone();
+            let default_hwnd = self.hwnd;
             let shortcut = self.shortcut.clone();
             v.controller.add_AcceleratorKeyPressed(
                 &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
@@ -468,11 +573,22 @@ impl WebView2EngineAdapter {
                         let mut key = 0;
                         args.KeyEventKind(&raw mut kind)?;
                         args.VirtualKey(&raw mut key)?;
+                        let host = tab_hosts
+                            .borrow()
+                            .get(&id)
+                            .copied()
+                            .unwrap_or(default_hwnd)
+                            .0 as isize;
+                        let handler = host_shortcuts
+                            .borrow()
+                            .get(&host)
+                            .cloned()
+                            .unwrap_or_else(|| shortcut.clone());
                         if matches!(
                             kind,
                             COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
                                 | COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
-                        ) && u16::try_from(key).is_ok_and(|key| shortcut(key))
+                        ) && u16::try_from(key).is_ok_and(|key| handler(key))
                         {
                             args.SetHandled(true)?;
                         }
@@ -484,17 +600,32 @@ impl WebView2EngineAdapter {
         }
         Ok(())
     }
-    fn size_view(&self, v: &View) -> Result<()> {
+    fn size_view(&self, id: TabId, v: &View) -> Result<()> {
         let mut bounds = RECT::default();
+        let host_hwnd = self.host_hwnd(id);
         unsafe {
-            GetClientRect(self.hwnd, &raw mut bounds).and_then(|()| v.controller.SetBounds(bounds))
+            GetClientRect(host_hwnd, &raw mut bounds).and_then(|()| v.controller.SetBounds(bounds))
         }
         .map_err(error)
     }
     /// Updates controller bounds after the child window has been laid out.
     pub fn resize(&self) -> Result<()> {
-        for view in self.tabs.values().filter_map(|t| t.view.as_ref()) {
-            self.size_view(view)?;
+        for (&id, tab) in &self.tabs {
+            if let Some(view) = tab.view.as_ref() {
+                self.size_view(id, view)?;
+            }
+        }
+        Ok(())
+    }
+    /// Updates controller bounds for tabs hosted inside a specific child HWND.
+    pub fn resize_host(&self, hwnd: isize) -> Result<()> {
+        let target = HWND(hwnd as *mut _);
+        for (&id, tab) in &self.tabs {
+            if self.host_hwnd(id) == target
+                && let Some(view) = tab.view.as_ref()
+            {
+                self.size_view(id, view)?;
+            }
         }
         Ok(())
     }
@@ -509,7 +640,9 @@ impl WebView2EngineAdapter {
                 | PageEvent::Loading(id)
                 | PageEvent::History(id)
                 | PageEvent::Finished(id, _)
-                | PageEvent::Fullscreen(id, _) => id,
+                | PageEvent::Fullscreen(id, _)
+                | PageEvent::AudioPlaying(id, _)
+                | PageEvent::AudioMuted(id, _) => id,
                 PageEvent::Download(d) => &d.tab,
             };
             self.tabs.get(id).is_some_and(|tab| tab.view.is_some())
@@ -545,6 +678,16 @@ impl WebView2EngineAdapter {
                             tab: *id,
                             fullscreen: *fullscreen,
                         });
+                    }
+                }
+                PageEvent::AudioPlaying(id, playing) => {
+                    if let Some(t) = self.tabs.get_mut(id) {
+                        t.audio_playing = *playing;
+                    }
+                }
+                PageEvent::AudioMuted(id, muted) => {
+                    if let Some(t) = self.tabs.get_mut(id) {
+                        t.state.audio_muted = *muted;
                     }
                 }
                 _ => {}
@@ -629,8 +772,8 @@ impl WebView2EngineAdapter {
         .map_err(error)
     }
 }
-impl EngineAdapter for WebView2EngineAdapter {
-    fn create_tab(&mut self, r: CreateTabRequest) -> Result<TabId> {
+impl WebView2EngineAdapter {
+    fn create_tab_with_host(&mut self, host: HWND, r: CreateTabRequest) -> Result<TabId> {
         if self.stopped {
             return Err(EngineError::EngineShutDown);
         }
@@ -651,16 +794,19 @@ impl EngineAdapter for WebView2EngineAdapter {
             simulated_uss_bytes: 0,
             simulated_pss_bytes: 0,
         };
+        self.tab_hosts.borrow_mut().insert(id, host);
         self.tabs.insert(
             id,
             Tab {
                 state,
+                audio_playing: false,
                 view: None,
                 policy: None,
             },
         );
         if let Err(e) = self.navigate(id, r.initial_target) {
             self.tabs.remove(&id);
+            self.tab_hosts.borrow_mut().remove(&id);
             return Err(e);
         }
         if let Some(cb) = &mut self.callback {
@@ -671,8 +817,14 @@ impl EngineAdapter for WebView2EngineAdapter {
         }
         Ok(id)
     }
+}
+impl EngineAdapter for WebView2EngineAdapter {
+    fn create_tab(&mut self, r: CreateTabRequest) -> Result<TabId> {
+        self.create_tab_with_host(self.hwnd, r)
+    }
     fn destroy_tab(&mut self, id: TabId) -> Result<()> {
         let removed = self.tabs.remove(&id).ok_or(EngineError::TabNotFound(id))?;
+        self.tab_hosts.borrow_mut().remove(&id);
         let private = removed.state.profile == ProfileMode::Incognito;
         drop(removed);
         if private
@@ -711,10 +863,9 @@ impl EngineAdapter for WebView2EngineAdapter {
             let view = self.view(id)?;
             unsafe { view.web.Navigate(&HSTRING::from(url)) }.map_err(error)?;
         } else {
-            self.tabs
-                .get_mut(&id)
-                .ok_or(EngineError::TabNotFound(id))?
-                .view = None;
+            let tab = self.tabs.get_mut(&id).ok_or(EngineError::TabNotFound(id))?;
+            tab.view = None;
+            tab.audio_playing = false;
         }
         self.tabs
             .get_mut(&id)
@@ -817,6 +968,7 @@ impl EngineAdapter for WebView2EngineAdapter {
                 }
                 TabLifecycleState::Discarded => {
                     tab.view = None;
+                    tab.audio_playing = false;
                 }
             }
         }
@@ -1241,5 +1393,43 @@ mod tests {
             engine.create_tab(CreateTabRequest::normal(NavigationTarget::NativeHome)),
             Err(EngineError::EngineShutDown)
         ));
+    }
+
+    #[test]
+    fn multi_host_tab_creation_and_migration_updates_host_routing() {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+                .ok()
+                .expect("STA");
+        };
+        let host_a = 101_isize;
+        let host_b = 202_isize;
+        let mut engine = WebView2EngineAdapter::in_apartment(
+            host_a,
+            PathBuf::new(),
+            Rc::new(|_| false),
+            Apartment,
+        );
+        engine.register_host(host_b, |_| true);
+        let tab_in_a = engine
+            .create_tab(CreateTabRequest::normal(NavigationTarget::NativeHome))
+            .expect("tab a");
+        let tab_in_b = engine
+            .create_tab_in_host(
+                host_b,
+                CreateTabRequest::normal(NavigationTarget::NativeHome),
+            )
+            .expect("tab b");
+        assert_eq!(engine.host_hwnd(tab_in_a).0 as isize, host_a);
+        assert_eq!(engine.host_hwnd(tab_in_b).0 as isize, host_b);
+
+        engine.set_tab_host(tab_in_b, host_a).expect("move to a");
+        assert_eq!(engine.host_hwnd(tab_in_b).0 as isize, host_a);
+        engine.unregister_host(host_b);
+        assert!(engine.set_tab_host(TabId::new(9999), host_a).is_err());
+
+        engine.destroy_tab(tab_in_b).expect("destroy moved");
+        assert!(!engine.tab_hosts.borrow().contains_key(&tab_in_b));
+        engine.shutdown().expect("shutdown");
     }
 }

@@ -88,10 +88,10 @@ pub fn draw_close(
     );
 }
 
-/// Draws a thin-stroke `+` icon for the New Tab button.
+/// Draws a rounded-cap `+` icon for the New Tab button.
 pub fn draw_plus(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, half_extent: f32, color: RgbHex) {
-    canvas.draw_line_aa(cx - half_extent, cy, cx + half_extent, cy, 1.3, color, 255);
-    canvas.draw_line_aa(cx, cy - half_extent, cx, cy + half_extent, 1.3, color, 255);
+    canvas.draw_line_aa(cx - half_extent, cy, cx + half_extent, cy, 2.0, color, 255);
+    canvas.draw_line_aa(cx, cy - half_extent, cx, cy + half_extent, 2.0, color, 255);
 }
 
 /// Draws the window Minimize (`—`) stroke.

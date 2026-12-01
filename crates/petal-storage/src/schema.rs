@@ -27,6 +27,15 @@ CREATE TABLE IF NOT EXISTS history (
 
 CREATE INDEX IF NOT EXISTS idx_history_visited_at ON history(visited_at_secs DESC);
 
+CREATE TABLE IF NOT EXISTS search_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    query TEXT NOT NULL UNIQUE,
+    use_count INTEGER NOT NULL DEFAULT 1,
+    searched_at_secs INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_search_history_at ON search_history(searched_at_secs DESC);
+
 CREATE TABLE IF NOT EXISTS sessions (
     slot_key TEXT PRIMARY KEY,
     payload_json TEXT NOT NULL,
