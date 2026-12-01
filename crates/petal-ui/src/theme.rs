@@ -171,8 +171,6 @@ pub struct ChromeGeometry {
     pub omnibox_left_icon_rect: RectPx,
     /// Inner text `EDIT` control bounds inside the omnibox.
     pub omnibox_edit_rect: RectPx,
-    /// Toolbar Import Passwords & Logins button.
-    pub import_passwords_btn: RectPx,
     /// Toolbar Downloads / Tasks button.
     pub downloads_btn: RectPx,
     /// Toolbar Hamburger menu (`≡`) button.
@@ -221,21 +219,13 @@ impl ChromeGeometry {
         let menu_x1 = menu_x2.saturating_sub(ICON_BTN_SIZE_PX);
         let dl_x2 = menu_x1.saturating_sub(4);
         let dl_x1 = dl_x2.saturating_sub(ICON_BTN_SIZE_PX);
-        let import_w = if width_px >= 560 {
-            84
-        } else {
-            ICON_BTN_SIZE_PX
-        };
-        let imp_x2 = dl_x1.saturating_sub(4);
-        let imp_x1 = imp_x2.saturating_sub(import_w);
 
         let menu_btn = RectPx::new(menu_x1, btn_y1, menu_x2, btn_y2);
         let downloads_btn = RectPx::new(dl_x1, btn_y1, dl_x2, btn_y2);
-        let import_passwords_btn = RectPx::new(imp_x1, btn_y1, imp_x2, btn_y2);
 
         // Row 2 center omnibox (pill-shaped, flex-grow between star and right utility cluster).
-        let omnibox_x1 = (bookmark_star_btn.x2 + 6).min(imp_x1.saturating_sub(68));
-        let omnibox_x2 = imp_x1.saturating_sub(8).max(omnibox_x1.saturating_add(64));
+        let omnibox_x1 = (bookmark_star_btn.x2 + 6).min(dl_x1.saturating_sub(68));
+        let omnibox_x2 = dl_x1.saturating_sub(8).max(omnibox_x1.saturating_add(64));
         let omnibox_height = u32::from(OMNIBOX_HEIGHT_PX);
         let pill_top = TAB_STRIP_ROW_HEIGHT_PX + (TOOLBAR_ROW_HEIGHT_PX - omnibox_height) / 2;
         let pill_bottom = pill_top + omnibox_height;
@@ -274,7 +264,6 @@ impl ChromeGeometry {
             omnibox_rect,
             omnibox_left_icon_rect,
             omnibox_edit_rect,
-            import_passwords_btn,
             downloads_btn,
             menu_btn,
             bookmarks_apps_btn,

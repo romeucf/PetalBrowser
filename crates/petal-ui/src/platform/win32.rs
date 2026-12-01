@@ -149,7 +149,6 @@ enum ChromeHover {
     ForwardButton,
     ReloadButton,
     BookmarkStarButton,
-    ImportPasswordsButton,
     DownloadsButton,
     MenuButton,
     BookmarksAppsButton,
@@ -538,28 +537,6 @@ fn paint_chrome_text(
             to_i32(r.x2).unwrap_or(0),
             to_i32(r.y2).unwrap_or(0),
             color_from_u32(fg),
-        );
-    }
-
-    if geom.import_passwords_btn.width() >= 64 {
-        if !small_font.is_null() {
-            // SAFETY: Selecting cached `small_font` into `dc`.
-            unsafe { SelectObject(dc, small_font.cast()) };
-        }
-        let import_active =
-            model.showing_native_home && model.native_home.show_import_passwords_view;
-        draw(
-            dc,
-            "Import",
-            to_i32(geom.import_passwords_btn.x1.saturating_add(28)).unwrap_or(0),
-            to_i32(geom.import_passwords_btn.y1).unwrap_or(0),
-            to_i32(geom.import_passwords_btn.x2.saturating_sub(8)).unwrap_or(0),
-            to_i32(geom.import_passwords_btn.y2).unwrap_or(0),
-            color_from_u32(if import_active {
-                colors::WHITE
-            } else {
-                colors::TEXT_PRIMARY
-            }),
         );
     }
 
@@ -1878,9 +1855,6 @@ fn hit_test_chrome(state: &SharedWindowState, x: u32, y: u32) -> Option<ChromeHo
         if geom.bookmark_star_btn.contains(x, y) {
             return Some(ChromeHover::BookmarkStarButton);
         }
-        if geom.import_passwords_btn.contains(x, y) {
-            return Some(ChromeHover::ImportPasswordsButton);
-        }
         if geom.downloads_btn.contains(x, y) {
             return Some(ChromeHover::DownloadsButton);
         }
@@ -2156,8 +2130,6 @@ fn handle_row2_click(
         } else {
             return ClickAction::FocusEdit(state.omnibox_hwnd);
         }
-    } else if geom.import_passwords_btn.contains(x, y) {
-        state.commands.push_back(UiCommand::OpenImportPasswords);
     } else if geom.downloads_btn.contains(x, y) {
         return ClickAction::DownloadsMenu(geom.downloads_btn.x2, geom.downloads_btn.y2);
     } else if geom.menu_btn.contains(x, y) {
@@ -3343,7 +3315,7 @@ fn paint_toolbar_row(
 ) {
     paint_toolbar_nav_and_star(canvas, geom, model, hovered);
     paint_toolbar_omnibox(canvas, geom, model, omnibox_focused);
-    paint_toolbar_utility_cluster(canvas, geom, model, hovered);
+    paint_toolbar_utility_cluster(canvas, geom, hovered);
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -3483,68 +3455,8 @@ fn paint_toolbar_omnibox(
 fn paint_toolbar_utility_cluster(
     canvas: &mut PixelCanvas<'_>,
     geom: &ChromeGeometry,
-    model: &ChromeViewModel,
     hovered: Option<ChromeHover>,
 ) {
-    let import_active = model.showing_native_home && model.native_home.show_import_passwords_view;
-    let import_hovered = hovered == Some(ChromeHover::ImportPasswordsButton);
-    let show_import_label = geom.import_passwords_btn.width() >= 64;
-    if show_import_label {
-        let r = geom.import_passwords_btn;
-        let (fill_rgb, fill_alpha, border_alpha) = if import_active {
-            (colors::ACCENT_INDIGO, 64_u8, 220_u8)
-        } else if import_hovered {
-            (colors::ACCENT_INDIGO, 42, 170)
-        } else {
-            (colors::ACCENT_INDIGO, 22, 110)
-        };
-        canvas.fill_rounded_rect(
-            r.x1 as f32,
-            r.y1 as f32,
-            r.x2 as f32,
-            r.y2 as f32,
-            ICON_BUTTON_RADIUS_PX,
-            fill_rgb,
-            fill_alpha,
-        );
-        canvas.stroke_rounded_rect(
-            r.x1 as f32,
-            r.y1 as f32,
-            r.x2 as f32,
-            r.y2 as f32,
-            ICON_BUTTON_RADIUS_PX,
-            1.0,
-            colors::ACCENT_INDIGO,
-            border_alpha,
-        );
-        icons::draw_key_import(
-            canvas,
-            (r.x1 + 15) as f32,
-            r.center_y() as f32,
-            if import_active {
-                colors::WHITE
-            } else {
-                colors::ACCENT_INDIGO
-            },
-        );
-    } else {
-        paint_hover_pill(
-            canvas,
-            geom.import_passwords_btn,
-            import_active || import_hovered,
-        );
-        icons::draw_key_import(
-            canvas,
-            geom.import_passwords_btn.center_x() as f32,
-            geom.import_passwords_btn.center_y() as f32,
-            if import_active {
-                colors::ACCENT_INDIGO
-            } else {
-                colors::TEXT_SECONDARY
-            },
-        );
-    }
-
     paint_hover_pill(
         canvas,
         geom.downloads_btn,
@@ -4677,10 +4589,6 @@ mod tests {
             geom.bookmark_star_btn.center_y(),
         );
         click(
-            geom.import_passwords_btn.center_x(),
-            geom.import_passwords_btn.center_y(),
-        );
-        click(
             geom.bookmarks_apps_btn.center_x(),
             geom.bookmarks_apps_btn.center_y(),
         );
@@ -4695,7 +4603,6 @@ mod tests {
                 UiCommand::GoForward,
                 UiCommand::Reload(ReloadMode::Normal),
                 UiCommand::ToggleBookmark,
-                UiCommand::OpenImportPasswords,
                 UiCommand::OpenBookmarks,
                 UiCommand::Navigate("https://petal.invalid/docs".to_owned()),
             ]
