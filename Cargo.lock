@@ -3412,6 +3412,8 @@ dependencies = [
  "petal-engine-webview2",
  "petal-storage",
  "petal-ui",
+ "rusqlite",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

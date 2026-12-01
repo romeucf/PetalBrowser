@@ -381,6 +381,9 @@ pub fn resolve_omnibox_input(raw: &str) -> Result<NavigationTarget, FeatureError
     if lower == "petal://history" {
         return Ok(NavigationTarget::NativeHistory);
     }
+    if lower == "petal://import" || lower == "petal://passwords" {
+        return Ok(NavigationTarget::NativeImportPasswords);
+    }
     if lower.starts_with("chrome://") || lower.starts_with("chrome-extension://") {
         return Err(FeatureError::InvalidArgument(format!(
             "forbidden chrome scheme in omnibox input: {trimmed}"

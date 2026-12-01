@@ -31,6 +31,15 @@ petal-storage = { path = "../petal-storage" }
 [target.'cfg(windows)'.dependencies]
 petal-ui = { path = "../petal-ui" }
 petal-engine-webview2 = { path = "../petal-engine-webview2" }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+rusqlite = { version = "0.32", default-features = false, features = ["modern_sqlite"] }
 
 [lints]
 workspace = true

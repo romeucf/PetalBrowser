@@ -547,6 +547,7 @@ impl TabManager {
                     NavigationTarget::NativeBookmarks => "petal://bookmarks".contains(&needle),
                     NavigationTarget::NativeDownloads => "petal://downloads".contains(&needle),
                     NavigationTarget::NativeHistory => "petal://history".contains(&needle),
+                    NavigationTarget::NativeImportPasswords => "petal://import".contains(&needle),
                 };
                 title_matches || url_matches
             })

@@ -16,7 +16,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use petal_core::{
-    BookmarkRecord, DownloadRecord, HistoryRecord, StorageBackend, StorageError,
+    BookmarkRecord, DownloadRecord, HistoryRecord, PasswordRecord, StorageBackend, StorageError,
     ThreadAffinityGuard,
 };
 use rusqlite::{Connection, OpenFlags, params};
@@ -80,6 +80,15 @@ pub enum StorageWriteOp {
     },
     /// Insert or update a local download history record (normal profile only).
     UpsertDownload(DownloadRecord),
+    /// Insert or update an imported/saved password login record.
+    UpsertPassword(PasswordRecord),
+    /// Delete a saved password record by row ID.
+    DeletePassword {
+        /// Row ID to delete.
+        id: i64,
+    },
+    /// Clear all saved password entries.
+    ClearPasswords,
     /// Persist a serialized session payload locally under `slot_key`.
     SaveSession {
         /// Stable slot identifier (e.g., `"last_session"`).
@@ -116,6 +125,7 @@ enum StorageReadOp {
     SuggestSites { query: String, limit: usize },
     SuggestSearches { query: String, limit: usize },
     ListDownloads { limit: usize },
+    ListPasswords,
     SearchOmnibox { query: String, limit: usize },
     LoadSession { slot_key: String },
     GetMetadata { key: String },
@@ -130,6 +140,7 @@ enum StorageReadResult {
     History(Vec<HistoryRecord>),
     SearchQueries(Vec<SearchQueryRecord>),
     Downloads(Vec<DownloadRecord>),
+    Passwords(Vec<PasswordRecord>),
     Omnibox(Vec<OmniboxMatch>),
     OptionalString(Option<String>),
     Count(usize),
@@ -377,6 +388,26 @@ impl StorageHandle {
             StorageReadResult::Downloads(list) => Ok(list),
             _ => Err(StorageError::Io("unexpected downloads reply".to_owned())),
         }
+    }
+
+    /// Returns all saved/imported password records ordered newest first.
+    pub fn list_passwords(&self) -> Result<Vec<PasswordRecord>, StorageError> {
+        match self.read(StorageReadOp::ListPasswords)? {
+            StorageReadResult::Passwords(list) => Ok(list),
+            _ => Err(StorageError::Io("unexpected passwords reply".to_owned())),
+        }
+    }
+
+    /// Imports password records atomically and flushes them to WAL storage.
+    pub fn import_passwords(&self, records: Vec<PasswordRecord>) -> Result<usize, StorageError> {
+        let count = records.len();
+        let ops = records
+            .into_iter()
+            .map(StorageWriteOp::UpsertPassword)
+            .collect();
+        self.enqueue_write_batch(ops)?;
+        let _ = self.flush(false)?;
+        Ok(count)
     }
 
     /// Executes an offline FTS5 prefix search across `omnibox_fts` (URL, title, bookmark tags).
@@ -837,7 +868,22 @@ fn apply_write_op(tx: &rusqlite::Transaction<'_>, op: StorageWriteOp) -> Result<
             .map_err(|err| StorageError::Io(format!("set metadata failed: {err}")))?;
         }
         StorageWriteOp::UpsertDownload(record) => upsert_download(tx, &record)?,
+        StorageWriteOp::UpsertPassword(record) => upsert_password(tx, &record)?,
+        StorageWriteOp::DeletePassword { id } => delete_password_by_id(tx, id)?,
+        StorageWriteOp::ClearPasswords => clear_all_passwords(tx)?,
     }
+    Ok(())
+}
+
+fn delete_password_by_id(tx: &rusqlite::Transaction<'_>, id: i64) -> Result<(), StorageError> {
+    tx.execute("DELETE FROM passwords WHERE id = ?1;", params![id])
+        .map_err(|err| StorageError::Io(format!("delete password failed: {err}")))?;
+    Ok(())
+}
+
+fn clear_all_passwords(tx: &rusqlite::Transaction<'_>) -> Result<(), StorageError> {
+    tx.execute("DELETE FROM passwords;", [])
+        .map_err(|err| StorageError::Io(format!("clear passwords failed: {err}")))?;
     Ok(())
 }
 
@@ -931,6 +977,29 @@ fn upsert_download(
     Ok(())
 }
 
+fn upsert_password(
+    tx: &rusqlite::Transaction<'_>,
+    record: &PasswordRecord,
+) -> Result<(), StorageError> {
+    tx.execute(
+        "INSERT INTO passwords (origin_url, username, password, source_browser, created_at_secs)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(origin_url, username) DO UPDATE SET
+            password = excluded.password,
+            source_browser = excluded.source_browser,
+            created_at_secs = excluded.created_at_secs;",
+        params![
+            record.origin_url,
+            record.username,
+            record.password,
+            record.source_browser,
+            record.created_at_secs,
+        ],
+    )
+    .map_err(|err| StorageError::Io(format!("upsert password failed: {err}")))?;
+    Ok(())
+}
+
 fn handle_read(conn: &Connection, op: StorageReadOp) -> Result<StorageReadResult, StorageError> {
     match op {
         StorageReadOp::TrimIdle => {
@@ -959,6 +1028,10 @@ fn handle_read(conn: &Connection, op: StorageReadOp) -> Result<StorageReadResult
         StorageReadOp::ListDownloads { limit } => {
             let out = query_recent_downloads(conn, limit)?;
             Ok(StorageReadResult::Downloads(out))
+        }
+        StorageReadOp::ListPasswords => {
+            let out = query_all_passwords(conn)?;
+            Ok(StorageReadResult::Passwords(out))
         }
         StorageReadOp::SearchOmnibox { query, limit } => {
             let matches = query_omnibox_prefix(conn, &query, limit)?;
@@ -1212,6 +1285,33 @@ fn query_recent_downloads(
     let mut out = Vec::new();
     for item in rows {
         out.push(item.map_err(|err| StorageError::Io(format!("download row decode: {err}")))?);
+    }
+    Ok(out)
+}
+
+fn query_all_passwords(conn: &Connection) -> Result<Vec<PasswordRecord>, StorageError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT id, origin_url, username, password, source_browser, created_at_secs
+             FROM passwords
+             ORDER BY created_at_secs DESC, id DESC;",
+        )
+        .map_err(|err| StorageError::Io(format!("list passwords prepare failed: {err}")))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(PasswordRecord {
+                id: row.get(0)?,
+                origin_url: row.get(1)?,
+                username: row.get(2)?,
+                password: row.get(3)?,
+                source_browser: row.get(4)?,
+                created_at_secs: row.get(5)?,
+            })
+        })
+        .map_err(|err| StorageError::Io(format!("list passwords query failed: {err}")))?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item.map_err(|err| StorageError::Io(format!("password row decode: {err}")))?);
     }
     Ok(out)
 }

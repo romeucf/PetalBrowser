@@ -70,9 +70,107 @@ pub struct HistoryViewItem {
     pub visited_at_secs: i64,
 }
 
-/// View model for Petal's native CPU-rendered Home, Bookmarks, History, and Downloads surfaces.
+/// Supported external browser family for icon/badge rendering in the Password Importer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserKind {
+    /// Google Chrome.
+    Chrome,
+    /// Microsoft Edge.
+    Edge,
+    /// Brave Browser.
+    Brave,
+    /// Mozilla Firefox (or Gecko fork).
+    Firefox,
+    /// Opera / Opera GX.
+    Opera,
+    /// Vivaldi.
+    Vivaldi,
+    /// Arc.
+    Arc,
+    /// Chromium or other compatible browser.
+    Other,
+}
+
+impl BrowserKind {
+    /// Short badge monogram rendered inside the browser card icon circle.
+    pub const fn badge_letter(self) -> &'static str {
+        match self {
+            Self::Chrome => "C",
+            Self::Edge => "E",
+            Self::Brave => "B",
+            Self::Firefox => "F",
+            Self::Opera => "O",
+            Self::Vivaldi => "V",
+            Self::Arc => "A",
+            Self::Other => "W",
+        }
+    }
+}
+
+/// Detected external browser installation/profile available to import passwords from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedBrowserItem {
+    /// Stable identifier (e.g., `"chrome:Default"`).
+    pub id: String,
+    /// User-friendly browser name (e.g., `"Google Chrome"`).
+    pub name: String,
+    /// Profile display label (e.g., `"Personal"` or `"Default"`).
+    pub profile_label: String,
+    /// Browser brand family for badge icon & accent styling.
+    pub kind: BrowserKind,
+    /// Packed `0xRRGGBB` brand accent color.
+    pub accent_rgb: u32,
+    /// Number of saved login entries detected before decryption, if readable.
+    pub detected_logins_hint: Option<usize>,
+    /// Whether this browser profile has importable login storage present.
+    pub has_data: bool,
+    /// Friendly single-line status summary (e.g., `"24 logins ready to import"`).
+    pub status_hint: String,
+}
+
+/// Saved or imported login credential displayed in the Import Passwords & Logins view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedPasswordViewItem {
+    /// Database row ID.
+    pub id: i64,
+    /// Site origin URL or host.
+    pub origin_url: String,
+    /// Account username or email.
+    pub username: String,
+    /// Decrypted password (masked in UI unless `reveal_passwords` is enabled).
+    pub password: String,
+    /// Source browser or CSV label.
+    pub source_browser: String,
+}
+
+/// Visual tone for an import result feedback banner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportStatusTone {
+    /// Informational prompt.
+    Info,
+    /// Import succeeded.
+    Success,
+    /// Partial import or browser-protected entries (e.g., Chrome App-Bound `v20` / Primary Password).
+    Warning,
+    /// Error reading browser data.
+    Error,
+}
+
+/// Friendly status banner displayed after scanning or importing passwords.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportFeedback {
+    /// Banner tone.
+    pub tone: ImportStatusTone,
+    /// Concise headline.
+    pub title: String,
+    /// Helpful detail or guidance text.
+    pub detail: String,
+}
+
+/// View model for Petal's native CPU-rendered Home, Bookmarks, History, Downloads, and Import surfaces.
 ///
 /// Renders with strictly `0` Blink renderer processes and `0` network requests.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NativeHomeModel {
     /// Active filter query entered in the Home/Bookmarks/History search box.
@@ -87,10 +185,22 @@ pub struct NativeHomeModel {
     pub show_downloads_view: bool,
     /// Whether the native Browsing history search view (`Ctrl+H`) is currently active.
     pub show_history_view: bool,
+    /// Whether the native Import Passwords & Logins view (`petal://import`) is currently active.
+    pub show_import_passwords_view: bool,
     /// Recent and persisted downloads ordered newest first.
     pub downloads: Vec<DownloadViewItem>,
     /// Recent or search-filtered browsing history items ordered newest first.
     pub history: Vec<HistoryViewItem>,
+    /// Installed browsers detected on this computer.
+    pub detected_browsers: Vec<DetectedBrowserItem>,
+    /// Currently selected browser index in [`Self::detected_browsers`].
+    pub selected_browser_index: Option<usize>,
+    /// Friendly feedback banner from the most recent scan or import.
+    pub import_feedback: Option<ImportFeedback>,
+    /// Saved and imported password entries persisted locally in `SQLite`.
+    pub saved_passwords: Vec<SavedPasswordViewItem>,
+    /// Whether saved passwords are shown unmasked in the UI.
+    pub reveal_passwords: bool,
 }
 
 impl NativeHomeModel {
@@ -134,8 +244,14 @@ impl NativeHomeModel {
             show_bookmarks_view: false,
             show_downloads_view: false,
             show_history_view: false,
+            show_import_passwords_view: false,
             downloads: Vec::new(),
             history: Vec::new(),
+            detected_browsers: Vec::new(),
+            selected_browser_index: None,
+            import_feedback: None,
+            saved_passwords: Vec::new(),
+            reveal_passwords: false,
         }
     }
 

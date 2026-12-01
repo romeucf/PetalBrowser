@@ -56,6 +56,10 @@ const ITEMS: &[MenuRow] = &[
     MenuRow::Item("Bookmarks\tCtrl+Shift+O", UiCommand::OpenBookmarks),
     MenuRow::Item("History\tCtrl+H", UiCommand::OpenHistory),
     MenuRow::Item("Downloads\tCtrl+J", UiCommand::OpenDownloads),
+    MenuRow::Item(
+        "Import Passwords & Logins...",
+        UiCommand::OpenImportPasswords,
+    ),
     MenuRow::Item("Petal Shields\tCtrl+Shift+B", UiCommand::ToggleShields),
     MenuRow::Divider,
     MenuRow::Item("Find in Page\tCtrl+F", UiCommand::OpenFindInPage),
@@ -502,6 +506,11 @@ mod tests {
             ITEMS
                 .iter()
                 .any(|r| matches!(r, MenuRow::Item(_, UiCommand::MergeWindows)))
+        );
+        assert!(
+            ITEMS
+                .iter()
+                .any(|r| matches!(r, MenuRow::Item(_, UiCommand::OpenImportPasswords)))
         );
     }
 }

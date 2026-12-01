@@ -85,6 +85,8 @@ pub mod ffi {
         NativeDownloads = 3,
         /// Native CPU-rendered Browsing history surface (0 Blink renderers).
         NativeHistory = 4,
+        /// Native CPU-rendered Password Importer surface (0 Blink renderers).
+        NativeImportPasswords = 5,
     }
 
     /// Result returned from Rust to `ContentBrowserClient::CreateURLLoaderThrottles`.

@@ -54,6 +54,23 @@ pub struct DownloadRecord {
     pub completed_at_secs: Option<i64>,
 }
 
+/// Saved login credential persisted locally in unified `SQLite` storage (never cloud-synced).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasswordRecord {
+    /// Stable database row ID (0 for unsaved records).
+    pub id: i64,
+    /// Origin or sign-in URL (e.g., `"https://github.com"`).
+    pub origin_url: String,
+    /// Account username or email address.
+    pub username: String,
+    /// Decrypted login password stored locally.
+    pub password: String,
+    /// Source browser or import method label (e.g., `"Google Chrome"`, `"CSV Import"`).
+    pub source_browser: String,
+    /// Unix timestamp in seconds when the credential was imported or saved.
+    pub created_at_secs: i64,
+}
+
 /// Errors produced by a [`StorageBackend`] implementation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StorageError {

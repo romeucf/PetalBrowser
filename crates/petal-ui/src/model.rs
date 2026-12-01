@@ -294,6 +294,22 @@ pub enum UiCommand {
     ClearHistory,
     /// Open a downloaded file at the given local path.
     OpenDownload(String),
+    /// Open the native zero-renderer Import Passwords & Logins surface.
+    OpenImportPasswords,
+    /// Rescan the machine for installed browsers and saved login profiles.
+    RefreshDetectedBrowsers,
+    /// Select a detected browser card by index in [`crate::NativeHomeModel::detected_browsers`].
+    SelectImportBrowser(usize),
+    /// Import saved passwords and logins from the detected browser at the given index.
+    ImportPasswordsFromBrowser(usize),
+    /// Open an OS file picker to import passwords from a local CSV export file.
+    ImportPasswordsFromCsv,
+    /// Delete a saved password entry by database row ID.
+    DeleteSavedPassword(i64),
+    /// Clear all saved/imported password entries.
+    ClearSavedPasswords,
+    /// Toggle plaintext/masked password visibility in the Import Passwords view.
+    ToggleShowPasswords,
     /// Trigger page translation for the active tab.
     TranslatePage,
 }

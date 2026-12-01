@@ -70,7 +70,7 @@ pub use thread_affinity::{
 };
 pub use traits::{
     BookmarkRecord, ChromeSurface, ChromeView, DownloadRecord, FilterAction, FilterEngine,
-    FilterRequest, HistoryRecord, StorageBackend, StorageError,
+    FilterRequest, HistoryRecord, PasswordRecord, StorageBackend, StorageError,
 };
 pub use updater::{
     DELTA_PATCH_MAGIC, DELTA_PATCH_VERSION, SignedDeltaUpdater, SignedUpdateManifest,

@@ -1432,4 +1432,28 @@ mod tests {
         assert!(!engine.tab_hosts.borrow().contains_key(&tab_in_b));
         engine.shutdown().expect("shutdown");
     }
+
+    #[test]
+    fn audio_playing_state_defaults_false_and_resets_on_native_navigation() {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+                .ok()
+                .expect("STA");
+        };
+        let mut engine =
+            WebView2EngineAdapter::in_apartment(0, PathBuf::new(), Rc::new(|_| false), Apartment);
+        let id = engine
+            .create_tab(CreateTabRequest::normal(NavigationTarget::NativeHome))
+            .expect("home");
+        assert!(!engine.is_audio_playing(id).unwrap());
+
+        engine.set_audio_playing_for_test(id, true).unwrap();
+        assert!(engine.is_audio_playing(id).unwrap());
+
+        engine
+            .navigate(id, NavigationTarget::NativeBookmarks)
+            .unwrap();
+        assert!(!engine.is_audio_playing(id).unwrap());
+        engine.shutdown().expect("shutdown");
+    }
 }

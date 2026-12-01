@@ -211,3 +211,52 @@ pub fn draw_audio_badge(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, muted: b
         canvas.draw_arc_aa(cx + 2.0, cy, 2.8, -50.0, 50.0, 1.15, color);
     }
 }
+
+/// Draws a minimalist key icon for the Import Passwords & Logins button in the toolbar.
+pub fn draw_key_import(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, color: RgbHex) {
+    // Key bow (ring) on the left + shaft + two teeth on the right.
+    canvas.stroke_circle(cx - 3.6, cy, 3.6, 1.5, color, 255);
+    canvas.draw_line_aa(cx, cy, cx + 7.2, cy, 1.5, color, 255);
+    canvas.draw_line_aa(cx + 4.4, cy, cx + 4.4, cy + 3.0, 1.5, color, 255);
+    canvas.draw_line_aa(cx + 7.0, cy, cx + 7.0, cy + 3.6, 1.5, color, 255);
+}
+
+/// Draws a crisp anti-aliased checkmark centered at `(cx, cy)`.
+pub fn draw_check(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, scale: f32, color: RgbHex) {
+    canvas.draw_line_aa(
+        cx - 3.6 * scale,
+        cy + 0.2 * scale,
+        cx - 0.8 * scale,
+        cy + 3.0 * scale,
+        1.7 * scale.clamp(0.8, 1.4),
+        color,
+        255,
+    );
+    canvas.draw_line_aa(
+        cx - 0.8 * scale,
+        cy + 3.0 * scale,
+        cx + 4.2 * scale,
+        cy - 2.6 * scale,
+        1.7 * scale.clamp(0.8, 1.4),
+        color,
+        255,
+    );
+}
+
+/// Draws a compact document/upload icon for the CSV import button.
+pub fn draw_upload_file(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, color: RgbHex) {
+    canvas.draw_line_aa(cx, cy + 4.5, cx, cy - 4.5, 1.5, color, 255);
+    canvas.draw_line_aa(cx - 3.6, cy - 1.2, cx, cy - 4.8, 1.5, color, 255);
+    canvas.draw_line_aa(cx + 3.6, cy - 1.2, cx, cy - 4.8, 1.5, color, 255);
+    canvas.draw_line_aa(cx - 5.5, cy + 6.0, cx + 5.5, cy + 6.0, 1.5, color, 255);
+}
+
+/// Draws a compact eye icon for toggling password visibility.
+pub fn draw_eye(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, revealed: bool, color: RgbHex) {
+    canvas.draw_arc_aa(cx, cy + 3.2, 6.4, 225.0, 315.0, 1.35, color);
+    canvas.draw_arc_aa(cx, cy - 3.2, 6.4, 45.0, 135.0, 1.35, color);
+    canvas.fill_circle(cx, cy, 1.9, color, 255);
+    if !revealed {
+        canvas.draw_line_aa(cx - 5.2, cy + 4.2, cx + 5.2, cy - 4.2, 1.4, color, 255);
+    }
+}

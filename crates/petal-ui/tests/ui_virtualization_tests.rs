@@ -636,7 +636,7 @@ fn windows_11_win32_smoke_validation() {
         .find(|slot| !slot.is_pinned)
         .expect("normal tab slot present");
     assert_eq!(
-        win.handle_click_at(normal_slot.x_px + 10, 16),
+        win.handle_click_at(normal_slot.x_px + 36, 16),
         Some(TabStripHit::MuteToggle(TabId::new(2)))
     );
     assert_eq!(

@@ -70,6 +70,18 @@ CREATE TABLE IF NOT EXISTS downloads (
 
 CREATE INDEX IF NOT EXISTS idx_downloads_started_at ON downloads(started_at_secs DESC, id DESC);
 
+CREATE TABLE IF NOT EXISTS passwords (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    origin_url TEXT NOT NULL,
+    username TEXT NOT NULL,
+    password TEXT NOT NULL,
+    source_browser TEXT NOT NULL DEFAULT '',
+    created_at_secs INTEGER NOT NULL,
+    UNIQUE(origin_url, username)
+);
+
+CREATE INDEX IF NOT EXISTS idx_passwords_origin ON passwords(origin_url);
+
 -- Staging queue enabling incremental omnibox_fts updates during idle ticks so
 -- active browsing writes remain O(1) inside the 500 ms WAL transaction batch.
 CREATE TABLE IF NOT EXISTS omnibox_fts_pending (

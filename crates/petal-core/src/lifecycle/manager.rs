@@ -134,6 +134,7 @@ impl TrackedTab {
             NavigationTarget::NativeBookmarks => "petal://bookmarks".to_owned(),
             NavigationTarget::NativeDownloads => "petal://downloads".to_owned(),
             NavigationTarget::NativeHistory => "petal://history".to_owned(),
+            NavigationTarget::NativeImportPasswords => "petal://import".to_owned(),
             NavigationTarget::Url(url) => url.clone(),
         }
     }

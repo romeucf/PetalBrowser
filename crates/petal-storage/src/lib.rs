@@ -9,6 +9,7 @@
 pub mod actor;
 pub mod export;
 pub mod fts;
+pub mod passwords_import;
 pub mod pragma;
 pub mod schema;
 pub mod site_permissions;
@@ -25,6 +26,14 @@ pub use actor::{
 pub use export::{export_bookmarks_html, export_bookmarks_json, import_bookmarks_json};
 pub use fts::{
     OmniboxMatch, build_fts5_prefix_query, maintain_omnibox_fts_incremental, query_omnibox_prefix,
+};
+pub use passwords_import::{
+    ChromiumLocalStateInfo, FirefoxKey4Material, FirefoxLoginCiphertext, FirefoxPbeParams,
+    FirefoxProfileEntry, RawChromiumLogin, RawFirefoxLogin, count_chromium_login_rows,
+    count_firefox_logins_json, decode_base64, decode_csv_bytes, extract_chromium_local_state,
+    parse_firefox_login_blob, parse_firefox_logins_json, parse_firefox_pbe_blob,
+    parse_firefox_profiles_ini, parse_passwords_csv, read_chromium_login_rows,
+    read_firefox_key4_material,
 };
 pub use pragma::{
     PragmaAuditReport, SQLITE_CACHE_SIZE_KIB, SQLITE_HARD_HEAP_LIMIT_BYTES, SQLITE_MMAP_SIZE_BYTES,

@@ -308,6 +308,9 @@ impl<P: OmniboxFtsProvider> OmniboxEngine<P> {
             "petal://bookmarks" => (NavigationTarget::NativeBookmarks, "petal://bookmarks"),
             "petal://downloads" => (NavigationTarget::NativeDownloads, "petal://downloads"),
             "petal://history" => (NavigationTarget::NativeHistory, "petal://history"),
+            "petal://import" | "petal://passwords" => {
+                (NavigationTarget::NativeImportPasswords, "petal://import")
+            }
             _ => return None,
         };
 

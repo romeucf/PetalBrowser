@@ -473,3 +473,66 @@ fn search_history_filters_by_title_and_url_and_supports_delete_and_clear() {
 
     store.shutdown().expect("clean shutdown");
 }
+
+#[test]
+fn passwords_import_deduplicates_persists_deletes_and_clears() {
+    use petal_core::PasswordRecord;
+
+    let temp = TempDbGuard::new("passwords");
+    let store = StorageHandle::open_file(&temp.db_path).expect("open passwords db");
+
+    let count = store
+        .import_passwords(vec![
+            PasswordRecord {
+                id: 0,
+                origin_url: "https://github.com".to_owned(),
+                username: "octocat".to_owned(),
+                password: "old-password".to_owned(),
+                source_browser: "Google Chrome".to_owned(),
+                created_at_secs: 1_700_000_001,
+            },
+            PasswordRecord {
+                id: 0,
+                origin_url: "https://github.com".to_owned(),
+                username: "octocat".to_owned(),
+                password: "new-password".to_owned(),
+                source_browser: "Microsoft Edge".to_owned(),
+                created_at_secs: 1_700_000_002,
+            },
+            PasswordRecord {
+                id: 0,
+                origin_url: "https://news.ycombinator.com".to_owned(),
+                username: "pg".to_owned(),
+                password: "ycombinator".to_owned(),
+                source_browser: "CSV Import".to_owned(),
+                created_at_secs: 1_700_000_003,
+            },
+        ])
+        .expect("import passwords");
+    assert_eq!(count, 3);
+    store.shutdown().expect("shutdown passwords db");
+
+    let reopened = StorageHandle::open_file(&temp.db_path).expect("reopen passwords db");
+    let list = reopened.list_passwords().expect("list passwords");
+    assert_eq!(list.len(), 2);
+    let github = list
+        .iter()
+        .find(|p| p.origin_url == "https://github.com")
+        .expect("github entry");
+    assert_eq!(github.password, "new-password");
+    assert_eq!(github.source_browser, "Microsoft Edge");
+
+    reopened
+        .enqueue_write(StorageWriteOp::DeletePassword { id: github.id })
+        .expect("delete password");
+    reopened.flush(false).expect("flush delete");
+    assert_eq!(reopened.list_passwords().expect("after delete").len(), 1);
+
+    reopened
+        .enqueue_write(StorageWriteOp::ClearPasswords)
+        .expect("clear passwords");
+    reopened.flush(false).expect("flush clear");
+    assert!(reopened.list_passwords().expect("after clear").is_empty());
+
+    reopened.shutdown().expect("clean shutdown");
+}

@@ -7,6 +7,7 @@
 mod branding;
 mod default_browser;
 mod desktop;
+mod import_passwords_view;
 mod main_menu;
 mod omnibox_popup;
 mod tab_motion;
@@ -15,6 +16,7 @@ pub use default_browser::{
     try_forward_new_window_to_running_instance, try_forward_urls_to_running_instance,
 };
 pub use desktop::{DesktopChrome, attach_parent_console, dispatch_windows};
+pub use import_passwords_view::pick_password_csv_file;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -148,6 +150,7 @@ enum ChromeHover {
     ForwardButton,
     ReloadButton,
     BookmarkStarButton,
+    ImportPasswordsButton,
     DownloadsButton,
     MenuButton,
     BookmarksAppsButton,
@@ -210,8 +213,16 @@ struct SharedWindowState {
     native_home_show_bookmarks: bool,
     native_home_show_downloads: bool,
     native_home_show_history: bool,
+    native_home_show_import_passwords: bool,
     downloads: Vec<crate::DownloadViewItem>,
     history: Vec<crate::HistoryViewItem>,
+    detected_browsers: Vec<crate::DetectedBrowserItem>,
+    selected_browser_index: Option<usize>,
+    import_feedback: Option<crate::ImportFeedback>,
+    saved_passwords: Vec<crate::SavedPasswordViewItem>,
+    reveal_passwords: bool,
+    import_scroll_y: u32,
+    import_hovered: Option<crate::import_layout::ImportPageHit>,
 }
 
 impl SharedWindowState {
@@ -262,8 +273,16 @@ impl SharedWindowState {
             native_home_show_bookmarks: false,
             native_home_show_downloads: false,
             native_home_show_history: false,
+            native_home_show_import_passwords: false,
             downloads: Vec::new(),
             history: Vec::new(),
+            detected_browsers: Vec::new(),
+            selected_browser_index: None,
+            import_feedback: None,
+            saved_passwords: Vec::new(),
+            reveal_passwords: false,
+            import_scroll_y: 0,
+            import_hovered: None,
         }
     }
 
@@ -511,6 +530,28 @@ fn paint_chrome_text(
             to_i32(r.x2).unwrap_or(0),
             to_i32(r.y2).unwrap_or(0),
             color_from_u32(fg),
+        );
+    }
+
+    if geom.import_passwords_btn.width() >= 64 {
+        if !small_font.is_null() {
+            // SAFETY: Selecting cached `small_font` into `dc`.
+            unsafe { SelectObject(dc, small_font.cast()) };
+        }
+        let import_active =
+            model.showing_native_home && model.native_home.show_import_passwords_view;
+        draw(
+            dc,
+            "Import",
+            to_i32(geom.import_passwords_btn.x1.saturating_add(28)).unwrap_or(0),
+            to_i32(geom.import_passwords_btn.y1).unwrap_or(0),
+            to_i32(geom.import_passwords_btn.x2.saturating_sub(8)).unwrap_or(0),
+            to_i32(geom.import_passwords_btn.y2).unwrap_or(0),
+            color_from_u32(if import_active {
+                colors::WHITE
+            } else {
+                colors::TEXT_PRIMARY
+            }),
         );
     }
 
@@ -1130,6 +1171,7 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn render(&mut self, model: &ChromeViewModel) -> Result<TabStripLayout, UiError> {
         self.guard.assert_same_thread();
         let strip_h = model.chrome_height_px();
@@ -1189,8 +1231,39 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
             state.native_home_show_bookmarks = model.native_home.show_bookmarks_view;
             state.native_home_show_downloads = model.native_home.show_downloads_view;
             state.native_home_show_history = model.native_home.show_history_view;
+            state.native_home_show_import_passwords = model.native_home.show_import_passwords_view;
             state.downloads.clone_from(&model.native_home.downloads);
             state.history.clone_from(&model.native_home.history);
+            state
+                .detected_browsers
+                .clone_from(&model.native_home.detected_browsers);
+            state.selected_browser_index = model.native_home.selected_browser_index;
+            state
+                .import_feedback
+                .clone_from(&model.native_home.import_feedback);
+            state
+                .saved_passwords
+                .clone_from(&model.native_home.saved_passwords);
+            state.reveal_passwords = model.native_home.reveal_passwords;
+            if model.native_home.show_import_passwords_view {
+                let chrome_top = if state.is_fullscreen {
+                    0
+                } else {
+                    model.chrome_height_px()
+                };
+                let import_layout = crate::import_layout::ImportPageLayout::compute(
+                    state.chrome_width(),
+                    0,
+                    &model.native_home,
+                );
+                let view_h = chrome_logical_px(state.client_height_px, state.chrome_scale_dpi)
+                    .saturating_sub(chrome_top);
+                let max_scroll = import_layout.total_content_height.saturating_sub(view_h);
+                state.import_scroll_y = state.import_scroll_y.min(max_scroll);
+            } else {
+                state.import_scroll_y = 0;
+                state.import_hovered = None;
+            }
             state.focus.configure(
                 model.show_bookmarks_bar,
                 active_tab.is_some() && !model.showing_native_home,
@@ -1797,6 +1870,9 @@ fn hit_test_chrome(state: &SharedWindowState, x: u32, y: u32) -> Option<ChromeHo
         if geom.bookmark_star_btn.contains(x, y) {
             return Some(ChromeHover::BookmarkStarButton);
         }
+        if geom.import_passwords_btn.contains(x, y) {
+            return Some(ChromeHover::ImportPasswordsButton);
+        }
         if geom.downloads_btn.contains(x, y) {
             return Some(ChromeHover::DownloadsButton);
         }
@@ -2072,6 +2148,8 @@ fn handle_row2_click(
         } else {
             return ClickAction::FocusEdit(state.omnibox_hwnd);
         }
+    } else if geom.import_passwords_btn.contains(x, y) {
+        state.commands.push_back(UiCommand::OpenImportPasswords);
     } else if geom.downloads_btn.contains(x, y) {
         return ClickAction::DownloadsMenu(geom.downloads_btn.x2, geom.downloads_btn.y2);
     } else if geom.menu_btn.contains(x, y) {
@@ -2116,6 +2194,9 @@ fn queue_click(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, x: u32, y: u
             ClickAction::None
         } else if state.showing_native_home && state.native_home_show_history {
             handle_history_page_click(&mut state, x, y, geom.total_height_px, geom.width_px)
+        } else if state.showing_native_home && state.native_home_show_import_passwords {
+            import_passwords_view::handle_import_page_click(&mut state, x, y, geom.total_height_px);
+            ClickAction::None
         } else {
             ClickAction::None
         }
@@ -2512,16 +2593,33 @@ unsafe fn handle_wm_mousemove(hwnd: HWND, state_cell: &RefCell<SharedWindowState
     let (needs_repaint, need_track) = {
         let mut state = state_cell.borrow_mut();
         let next_hover = hit_test_chrome(&state, x, y);
-        let changed = next_hover != state.hovered;
-        if changed {
+        let chrome_changed = next_hover != state.hovered;
+        if chrome_changed {
             state.hovered = next_hover;
             state.repaint_from_cached();
+        }
+        let next_import_hover = if state.showing_native_home
+            && state.native_home_show_import_passwords
+            && !state.is_fullscreen
+        {
+            let lx = chrome_logical_px(x, state.chrome_scale_dpi);
+            let ly = chrome_logical_px(y, state.chrome_scale_dpi);
+            let chrome_top =
+                ChromeGeometry::compute(state.chrome_width(), state.show_bookmarks_bar)
+                    .total_height_px;
+            import_passwords_view::hit_test_import_page(&state, lx, ly, chrome_top)
+        } else {
+            None
+        };
+        let import_changed = next_import_hover != state.import_hovered;
+        if import_changed {
+            state.import_hovered = next_import_hover;
         }
         let track = !state.tracking_mouse;
         if track {
             state.tracking_mouse = true;
         }
-        (changed, track)
+        (chrome_changed || import_changed, track)
     };
     if need_track {
         let mut tme = TRACKMOUSEEVENT {
@@ -2751,12 +2849,12 @@ unsafe fn handle_wm_mouseleave(hwnd: HWND, state_cell: &RefCell<SharedWindowStat
     let needs_repaint = {
         let mut state = state_cell.borrow_mut();
         state.tracking_mouse = false;
-        if state.hovered.take().is_some() {
+        let chrome_cleared = state.hovered.take().is_some();
+        let import_cleared = state.import_hovered.take().is_some();
+        if chrome_cleared {
             state.repaint_from_cached();
-            true
-        } else {
-            false
         }
+        chrome_cleared || import_cleared
     };
     if needs_repaint {
         // SAFETY: `hwnd` is live on this thread.
@@ -2843,6 +2941,7 @@ unsafe fn handle_state_submessage(
     None
 }
 
+#[allow(clippy::too_many_lines)]
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -2923,6 +3022,49 @@ unsafe extern "system" fn wnd_proc(
             unsafe { handle_wm_mouseleave(hwnd, &*state_ptr) };
             0
         }
+        0x020A if !state_ptr.is_null() => {
+            // WM_MOUSEWHEEL: scroll the native Import Passwords view cleanly.
+            #[allow(clippy::cast_possible_wrap)]
+            let delta = i32::from(u16::try_from((wparam >> 16) & 0xFFFF).unwrap_or(0) as i16);
+            let scrolled = {
+                let mut state = unsafe { (*state_ptr).borrow_mut() };
+                if state.showing_native_home && state.native_home_show_import_passwords {
+                    let model = import_passwords_view::build_import_home_model(&state);
+                    let chrome_top = if state.is_fullscreen {
+                        0
+                    } else {
+                        ChromeGeometry::compute(state.chrome_width(), state.show_bookmarks_bar)
+                            .total_height_px
+                    };
+                    let layout = crate::import_layout::ImportPageLayout::compute(
+                        state.chrome_width(),
+                        0,
+                        &model,
+                    );
+                    let view_h = chrome_logical_px(state.client_height_px, state.chrome_scale_dpi)
+                        .saturating_sub(chrome_top);
+                    let max_scroll = layout.total_content_height.saturating_sub(view_h);
+                    let step = (delta.abs() / 3).max(32).unsigned_abs();
+                    let next = if delta < 0 {
+                        state.import_scroll_y.saturating_add(step).min(max_scroll)
+                    } else {
+                        state.import_scroll_y.saturating_sub(step)
+                    };
+                    if next == state.import_scroll_y {
+                        false
+                    } else {
+                        state.import_scroll_y = next;
+                        true
+                    }
+                } else {
+                    false
+                }
+            };
+            if scrolled {
+                unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+            }
+            0
+        }
         WM_PAINT => {
             // SAFETY: `state_ptr` is valid when non-null.
             unsafe { handle_wm_paint(hwnd, state_ptr) };
@@ -2981,6 +3123,7 @@ fn paint_chrome_pixels(
 
     paint_tab_strip_row(canvas, geom, model, tabs, hovered, is_maximized);
     paint_toolbar_row(canvas, geom, model, hovered, omnibox_focused);
+
     if model.show_bookmarks_bar {
         paint_bookmarks_row(canvas, geom, model, chips, hovered);
     }
@@ -3265,7 +3408,7 @@ fn paint_toolbar_row(
 ) {
     paint_toolbar_nav_and_star(canvas, geom, model, hovered);
     paint_toolbar_omnibox(canvas, geom, model, omnibox_focused);
-    paint_toolbar_utility_cluster(canvas, geom, hovered);
+    paint_toolbar_utility_cluster(canvas, geom, model, hovered);
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -3405,8 +3548,68 @@ fn paint_toolbar_omnibox(
 fn paint_toolbar_utility_cluster(
     canvas: &mut PixelCanvas<'_>,
     geom: &ChromeGeometry,
+    model: &ChromeViewModel,
     hovered: Option<ChromeHover>,
 ) {
+    let import_active = model.showing_native_home && model.native_home.show_import_passwords_view;
+    let import_hovered = hovered == Some(ChromeHover::ImportPasswordsButton);
+    let show_import_label = geom.import_passwords_btn.width() >= 64;
+    if show_import_label {
+        let r = geom.import_passwords_btn;
+        let (fill_rgb, fill_alpha, border_alpha) = if import_active {
+            (colors::ACCENT_INDIGO, 64_u8, 220_u8)
+        } else if import_hovered {
+            (colors::ACCENT_INDIGO, 42, 170)
+        } else {
+            (colors::ACCENT_INDIGO, 22, 110)
+        };
+        canvas.fill_rounded_rect(
+            r.x1 as f32,
+            r.y1 as f32,
+            r.x2 as f32,
+            r.y2 as f32,
+            ICON_BUTTON_RADIUS_PX,
+            fill_rgb,
+            fill_alpha,
+        );
+        canvas.stroke_rounded_rect(
+            r.x1 as f32,
+            r.y1 as f32,
+            r.x2 as f32,
+            r.y2 as f32,
+            ICON_BUTTON_RADIUS_PX,
+            1.0,
+            colors::ACCENT_INDIGO,
+            border_alpha,
+        );
+        icons::draw_key_import(
+            canvas,
+            (r.x1 + 15) as f32,
+            r.center_y() as f32,
+            if import_active {
+                colors::WHITE
+            } else {
+                colors::ACCENT_INDIGO
+            },
+        );
+    } else {
+        paint_hover_pill(
+            canvas,
+            geom.import_passwords_btn,
+            import_active || import_hovered,
+        );
+        icons::draw_key_import(
+            canvas,
+            geom.import_passwords_btn.center_x() as f32,
+            geom.import_passwords_btn.center_y() as f32,
+            if import_active {
+                colors::ACCENT_INDIGO
+            } else {
+                colors::TEXT_SECONDARY
+            },
+        );
+    }
+
     paint_hover_pill(
         canvas,
         geom.downloads_btn,
@@ -3514,6 +3717,11 @@ fn paint_native_home_cpu(hdc: HDC, state: &SharedWindowState) {
     let w = to_i32(state.client_width_px).unwrap_or(800);
     let h = to_i32(state.client_height_px).unwrap_or(600);
     if h <= top {
+        return;
+    }
+
+    if state.native_home_show_import_passwords {
+        import_passwords_view::paint_native_import_passwords_cpu(hdc, state, top, w, h);
         return;
     }
 
@@ -4529,6 +4737,10 @@ mod tests {
             geom.bookmark_star_btn.center_y(),
         );
         click(
+            geom.import_passwords_btn.center_x(),
+            geom.import_passwords_btn.center_y(),
+        );
+        click(
             geom.bookmarks_apps_btn.center_x(),
             geom.bookmarks_apps_btn.center_y(),
         );
@@ -4543,6 +4755,7 @@ mod tests {
                 UiCommand::GoForward,
                 UiCommand::Reload(ReloadMode::Normal),
                 UiCommand::ToggleBookmark,
+                UiCommand::OpenImportPasswords,
                 UiCommand::OpenBookmarks,
                 UiCommand::Navigate("https://petal.invalid/docs".to_owned()),
             ]
@@ -4617,6 +4830,144 @@ mod tests {
         // Click "Clear History" in the header -> ClearHistory.
         queue_click(win.hwnd, &win.state, 960 - 60, 72 + 36);
         assert_eq!(win.drain_commands(), vec![UiCommand::ClearHistory]);
+    }
+
+    #[test]
+    fn import_passwords_page_renders_and_dispatches_selection_import_csv_reveal_and_delete() {
+        let mut win = Win32ChromeWindow::new("Petal Import Passwords Test", 1000, 720, false)
+            .expect("hidden Win32ChromeWindow should create cleanly");
+        let mut model = sample_model(false, true);
+        model.native_home.show_import_passwords_view = true;
+        model.native_home.detected_browsers = vec![
+            crate::DetectedBrowserItem {
+                id: "chrome:Default".to_owned(),
+                name: "Google Chrome".to_owned(),
+                profile_label: "Default".to_owned(),
+                kind: crate::BrowserKind::Chrome,
+                accent_rgb: 0x42_85_F4,
+                detected_logins_hint: Some(8),
+                has_data: true,
+                status_hint: "8 logins ready".to_owned(),
+            },
+            crate::DetectedBrowserItem {
+                id: "firefox:default-release".to_owned(),
+                name: "Mozilla Firefox".to_owned(),
+                profile_label: "default-release".to_owned(),
+                kind: crate::BrowserKind::Firefox,
+                accent_rgb: 0xFF_71_39,
+                detected_logins_hint: Some(3),
+                has_data: true,
+                status_hint: "3 logins ready".to_owned(),
+            },
+        ];
+        model.native_home.selected_browser_index = Some(0);
+        model.native_home.saved_passwords = vec![crate::SavedPasswordViewItem {
+            id: 42,
+            origin_url: "https://github.com".to_owned(),
+            username: "octocat".to_owned(),
+            password: "secret".to_owned(),
+            source_browser: "Google Chrome".to_owned(),
+        }];
+        win.render(&model).expect("render import passwords view");
+        win.drain_commands();
+
+        let layout = crate::import_layout::ImportPageLayout::compute(1000, 72, &model.native_home);
+        // Select second browser card -> SelectImportBrowser(1).
+        let card1 = layout.browser_cards[1].1;
+        queue_click(win.hwnd, &win.state, card1.center_x(), card1.center_y());
+        // Click primary CTA -> ImportPasswordsFromBrowser(1).
+        queue_click(
+            win.hwnd,
+            &win.state,
+            layout.import_btn.center_x(),
+            layout.import_btn.center_y(),
+        );
+        // Click CSV button -> ImportPasswordsFromCsv.
+        queue_click(
+            win.hwnd,
+            &win.state,
+            layout.csv_btn.center_x(),
+            layout.csv_btn.center_y(),
+        );
+        // Click Rescan -> RefreshDetectedBrowsers.
+        queue_click(
+            win.hwnd,
+            &win.state,
+            layout.rescan_btn.center_x(),
+            layout.rescan_btn.center_y(),
+        );
+        // Click Show Passwords -> ToggleShowPasswords.
+        queue_click(
+            win.hwnd,
+            &win.state,
+            layout.toggle_reveal_btn.center_x(),
+            layout.toggle_reveal_btn.center_y(),
+        );
+        // Click Delete on saved password -> DeleteSavedPassword(42).
+        let del = layout.password_rows[0].2;
+        queue_click(win.hwnd, &win.state, del.center_x(), del.center_y());
+        // Click Clear All -> ClearSavedPasswords.
+        let clear = layout.clear_btn.expect("clear button visible");
+        queue_click(win.hwnd, &win.state, clear.center_x(), clear.center_y());
+
+        assert_eq!(
+            win.drain_commands(),
+            vec![
+                UiCommand::SelectImportBrowser(1),
+                UiCommand::ImportPasswordsFromBrowser(1),
+                UiCommand::ImportPasswordsFromCsv,
+                UiCommand::RefreshDetectedBrowsers,
+                UiCommand::ToggleShowPasswords,
+                UiCommand::DeleteSavedPassword(42),
+                UiCommand::ClearSavedPasswords,
+            ]
+        );
+    }
+
+    #[test]
+    fn import_passwords_page_scrolls_and_hit_tests_cleanly() {
+        let mut win =
+            Win32ChromeWindow::new("Petal Import Passwords Scroll Test", 1000, 720, false)
+                .expect("hidden Win32ChromeWindow should create cleanly");
+        let mut model = sample_model(false, true);
+        model.native_home.show_import_passwords_view = true;
+        model.native_home.saved_passwords = (1..=20)
+            .map(|i| crate::SavedPasswordViewItem {
+                id: i,
+                origin_url: format!("https://site{i}.example"),
+                username: format!("user{i}"),
+                password: "pw".to_owned(),
+                source_browser: "Chrome".to_owned(),
+            })
+            .collect();
+        win.render(&model)
+            .expect("render scrollable passwords list");
+        win.drain_commands();
+
+        let wheel_down = usize::from((-120_i16).cast_unsigned()) << 16;
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                win.hwnd, 0x020A, wheel_down, 0,
+            );
+        }
+        let scrolled_y = win.state.borrow().import_scroll_y;
+        assert!(scrolled_y > 0, "WM_MOUSEWHEEL must advance import_scroll_y");
+        unsafe {
+            windows_sys::Win32::Graphics::Gdi::UpdateWindow(win.hwnd);
+        }
+        let scrolled_layout =
+            crate::import_layout::ImportPageLayout::compute(1000, 72, &model.native_home);
+        let row2 = scrolled_layout.password_rows[1];
+        queue_click(
+            win.hwnd,
+            &win.state,
+            row2.2.center_x(),
+            row2.2.center_y() - scrolled_y,
+        );
+        assert_eq!(
+            win.drain_commands(),
+            vec![UiCommand::DeleteSavedPassword(2)]
+        );
     }
 
     #[test]

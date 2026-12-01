@@ -344,6 +344,7 @@ impl MockEngine {
             NavigationTarget::NativeBookmarks => "Bookmarks".to_owned(),
             NavigationTarget::NativeDownloads => "Downloads".to_owned(),
             NavigationTarget::NativeHistory => "History".to_owned(),
+            NavigationTarget::NativeImportPasswords => "Import Passwords".to_owned(),
             NavigationTarget::Url(url) => url.clone(),
         }
     }
@@ -824,6 +825,7 @@ impl EngineAdapter for MockEngine {
             NavigationTarget::NativeBookmarks => "petal://bookmarks",
             NavigationTarget::NativeDownloads => "petal://downloads",
             NavigationTarget::NativeHistory => "petal://history",
+            NavigationTarget::NativeImportPasswords => "petal://import",
             NavigationTarget::Url(url) => url.as_str(),
         };
         let payload = format!(

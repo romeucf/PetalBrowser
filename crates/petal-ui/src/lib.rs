@@ -7,6 +7,7 @@ pub mod accessibility;
 pub mod canvas;
 pub mod focus;
 pub mod icons;
+pub mod import_layout;
 pub mod model;
 pub mod native_home;
 pub mod platform;
@@ -25,7 +26,8 @@ pub use model::{
     TabGroupMeta, TabStripItem, UiCommand, UiError,
 };
 pub use native_home::{
-    BookmarkTile, BookmarkTreeNode, DownloadViewItem, HistoryViewItem, NativeHomeModel,
+    BookmarkTile, BookmarkTreeNode, BrowserKind, DetectedBrowserItem, DownloadViewItem,
+    HistoryViewItem, ImportFeedback, ImportStatusTone, NativeHomeModel, SavedPasswordViewItem,
 };
 pub use tab_strip::{
     TabStripHit, TabStripLayout, VirtualizedTabStrip, VisibleGroupPill, VisibleTabSlot,
