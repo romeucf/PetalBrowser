@@ -36,16 +36,16 @@ impl Shields {
     }
 }
 use petal_core::{
-    BookmarkRecord, CreateTabRequest, EngineAdapter, FindInPageOptions, HistoryEntry,
-    HistoryRecord, NavigationTarget, ProfileMode, TabId, TabLifecycleState,
+    BookmarkRecord, CreateTabRequest, DownloadRecord, EngineAdapter, FindInPageOptions,
+    HistoryEntry, HistoryRecord, NavigationTarget, ProfileMode, TabId, TabLifecycleState,
     essentials::omnibox::{InMemoryOmniboxFtsIndex, OmniboxEngine},
-    features::TabManager,
+    features::{DownloadState, TabManager},
 };
-use petal_engine_webview2::{PageEvent, WebView2EngineAdapter};
+use petal_engine_webview2::{DownloadNotice, PageEvent, WebView2EngineAdapter};
 use petal_storage::{StorageHandle, StorageWriteOp};
 use petal_ui::{
-    AudioState, ChromeViewModel, NativeHomeModel, NativeSurfaceHandle, NativeWindowChrome,
-    TabStripItem, UiCommand, platform::win32::DesktopChrome,
+    AudioState, ChromeViewModel, DownloadViewItem, NativeHomeModel, NativeSurfaceHandle,
+    NativeWindowChrome, TabStripItem, UiCommand, platform::win32::DesktopChrome,
 };
 use std::time::Instant;
 use std::{
@@ -83,9 +83,14 @@ struct Browser {
     pressured: bool,
     loading: BTreeSet<TabId>,
     icons: BTreeMap<TabId, Box<[u8; 1024]>>,
+    site_favicons: BTreeMap<String, Box<[u8; 1024]>>,
+    host_favicons: BTreeMap<String, Box<[u8; 1024]>>,
     omnibox: OmniboxEngine,
     bookmarks: Vec<BookmarkRecord>,
+    downloads: Vec<DownloadViewItem>,
     show_bookmarks_bar: bool,
+    user_fullscreen: bool,
+    content_fullscreen_tab: Option<TabId>,
 }
 pub(super) fn run() -> Result<()> {
     let profile =
@@ -100,6 +105,26 @@ pub(super) fn run() -> Result<()> {
         WebView2EngineAdapter::new(hwnd, profile.join("WebView2"), chrome.shortcut_sink())?;
     let storage = StorageHandle::open_file(profile.join("petal.sqlite3"))?;
     let bookmarks = storage.list_bookmarks().unwrap_or_default();
+    let downloads = storage
+        .list_downloads(200)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|d| DownloadViewItem {
+            filename: d.filename,
+            url: d.url,
+            target_path: d.target_path,
+            bytes_received: d.bytes_received,
+            total_bytes: d.total_bytes,
+            is_completed: d.state == "completed",
+            status_label: match d.state.as_str() {
+                "completed" => "Completed".to_owned(),
+                "cancelled" => "Cancelled".to_owned(),
+                "paused" => "Paused".to_owned(),
+                "failed" => "Failed".to_owned(),
+                _ => "In progress".to_owned(),
+            },
+        })
+        .collect();
     let mut browser = Browser {
         engine,
         chrome,
@@ -118,9 +143,14 @@ pub(super) fn run() -> Result<()> {
         pressured: false,
         loading: BTreeSet::new(),
         icons: BTreeMap::new(),
+        site_favicons: BTreeMap::new(),
+        host_favicons: BTreeMap::new(),
         omnibox: OmniboxEngine::new(InMemoryOmniboxFtsIndex::new()),
         bookmarks,
+        downloads,
         show_bookmarks_bar: true,
+        user_fullscreen: false,
+        content_fullscreen_tab: None,
     };
     browser.new_tab(ProfileMode::Normal)?;
     browser.chrome.resize()?;
@@ -178,8 +208,26 @@ impl Browser {
         self.chrome.focus_address();
         Ok(())
     }
+    fn is_fullscreen(&self) -> bool {
+        self.user_fullscreen || self.content_fullscreen_tab.is_some()
+    }
+    fn sync_fullscreen(&mut self) -> Result<()> {
+        let target = self.is_fullscreen();
+        if target != self.chrome.is_fullscreen() {
+            self.chrome.set_fullscreen(target)?;
+            self.engine.resize()?;
+        }
+        Ok(())
+    }
     fn sync_visibility(&mut self) -> Result<()> {
         let active = self.tabs.active_tab_id();
+        if let Some(fs_tab) = self.content_fullscreen_tab
+            && Some(fs_tab) != active
+        {
+            self.content_fullscreen_tab = None;
+            let _ = self.engine.exit_fullscreen(fs_tab);
+            self.sync_fullscreen()?;
+        }
         for tab in self.tabs.tabs() {
             let Some(s) = self.engine.tab_snapshot(tab.id) else {
                 continue;
@@ -238,6 +286,30 @@ impl Browser {
         self.chrome.resize()?;
         self.engine.resize()?;
         Ok(())
+    }
+    fn open_native_surface(
+        &mut self,
+        active: TabId,
+        target: NavigationTarget,
+        title: &str,
+    ) -> Result<()> {
+        self.engine.navigate(active, target.clone())?;
+        if self.content_fullscreen_tab == Some(active) {
+            self.content_fullscreen_tab = None;
+            self.sync_fullscreen()?;
+        }
+        self.update(active, Some(target), Some(title.into()))
+    }
+    fn toggle_fullscreen(&mut self) -> Result<()> {
+        if self.is_fullscreen() {
+            self.user_fullscreen = false;
+            if let Some(fs_tab) = self.content_fullscreen_tab.take() {
+                let _ = self.engine.exit_fullscreen(fs_tab);
+            }
+        } else {
+            self.user_fullscreen = true;
+        }
+        self.sync_fullscreen()
     }
     fn command(&mut self, cmd: UiCommand) -> Result<bool> {
         let active = self.tabs.active_tab().ok_or("No active tab")?.id;
@@ -316,10 +388,19 @@ impl Browser {
                 self.render()?;
                 self.engine.resize()?;
             }
+            UiCommand::ToggleFullscreen => self.toggle_fullscreen()?,
             UiCommand::OpenBookmarks => {
-                let target = NavigationTarget::NativeBookmarks;
-                self.engine.navigate(active, target.clone())?;
-                self.update(active, Some(target), Some("Bookmarks".into()))?;
+                self.open_native_surface(active, NavigationTarget::NativeBookmarks, "Bookmarks")?;
+            }
+            UiCommand::OpenDownloads => {
+                self.open_native_surface(active, NavigationTarget::NativeDownloads, "Downloads")?;
+            }
+            UiCommand::OpenDownload(path) => {
+                if !path.is_empty() {
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg(&path)
+                        .spawn();
+                }
             }
             UiCommand::ToggleBookmark => self.toggle_bookmark(active)?,
             _ => {}
@@ -331,7 +412,16 @@ impl Browser {
         if target.is_native_surface() {
             self.engine.navigate(active, target.clone())?;
             self.loading.remove(&active);
-            return self.update(active, Some(target), Some("New tab".into()));
+            if self.content_fullscreen_tab == Some(active) {
+                self.content_fullscreen_tab = None;
+                self.sync_fullscreen()?;
+            }
+            let title = match target {
+                NavigationTarget::NativeBookmarks => "Bookmarks",
+                NavigationTarget::NativeDownloads => "Downloads",
+                _ => "New tab",
+            };
+            return self.update(active, Some(target), Some(title.into()));
         }
         if !self
             .tabs
@@ -365,11 +455,72 @@ impl Browser {
         self.keep.remove(&id);
         self.scroll.remove(&id);
         self.restore_scroll.remove(&id);
+        if self.content_fullscreen_tab == Some(id) {
+            self.content_fullscreen_tab = None;
+        }
         if self.tabs.tabs().is_empty() {
             return Ok(true);
         }
         self.sync_visibility()?;
+        self.sync_fullscreen()?;
         Ok(false)
+    }
+    fn record_download(&mut self, notice: DownloadNotice) -> Result<()> {
+        let filename = std::path::Path::new(&notice.target_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("download")
+            .to_owned();
+        let (state_key, status_label, is_completed) = match notice.state {
+            DownloadState::Completed => ("completed", "Completed", true),
+            DownloadState::Cancelled => ("cancelled", "Cancelled", false),
+            DownloadState::Paused => ("paused", "Paused", false),
+            DownloadState::Failed(_) => ("failed", "Failed", false),
+            DownloadState::Queued | DownloadState::InProgress => {
+                ("in_progress", "In progress", false)
+            }
+        };
+        let view_item = DownloadViewItem {
+            filename: filename.clone(),
+            url: notice.url.clone(),
+            target_path: notice.target_path.clone(),
+            bytes_received: notice.bytes_received,
+            total_bytes: notice.total_bytes,
+            status_label: status_label.to_owned(),
+            is_completed,
+        };
+        if let Some(pos) = self
+            .downloads
+            .iter()
+            .position(|d| d.target_path == notice.target_path)
+        {
+            self.downloads[pos] = view_item;
+        } else {
+            self.downloads.insert(0, view_item);
+            self.downloads.truncate(200);
+        }
+        let is_normal_profile = self
+            .tabs
+            .get_tab(notice.tab)
+            .is_none_or(|t| t.profile == ProfileMode::Normal);
+        if is_normal_profile && !notice.target_path.is_empty() {
+            let now = timestamp();
+            self.storage
+                .enqueue_write(StorageWriteOp::UpsertDownload(DownloadRecord {
+                    id: 0,
+                    url: notice.url,
+                    filename,
+                    target_path: notice.target_path,
+                    mime_type: notice.mime_type,
+                    bytes_received: notice.bytes_received,
+                    total_bytes: notice.total_bytes,
+                    state: state_key.to_owned(),
+                    started_at_secs: now,
+                    completed_at_secs: is_completed.then_some(now),
+                }))?;
+        }
+        Ok(())
     }
     fn toggle_bookmark(&mut self, active: TabId) -> Result<()> {
         if let Some(tab) = self.tabs.get_tab(active)
@@ -457,6 +608,19 @@ impl Browser {
                 }
             }
             PageEvent::History(_) => {}
+            PageEvent::Fullscreen(id, fullscreen) => {
+                if fullscreen {
+                    if self.tabs.active_tab_id() == Some(id) {
+                        self.content_fullscreen_tab = Some(id);
+                    }
+                } else if self.content_fullscreen_tab == Some(id) {
+                    self.content_fullscreen_tab = None;
+                }
+                self.sync_fullscreen()?;
+            }
+            PageEvent::Download(notice) => {
+                self.record_download(notice)?;
+            }
             PageEvent::Favicon(id, icon) => {
                 self.filtered.remove(&id);
                 if self.filtered.is_empty() {
@@ -468,6 +632,15 @@ impl Browser {
                 self.scroll.remove(&id);
                 self.restore_scroll.remove(&id);
                 if let Some(pixels) = icon.filter(|_| self.tabs.get_tab(id).is_some()) {
+                    if let Some(tab) = self.tabs.get_tab(id)
+                        && let NavigationTarget::Url(url) = &tab.target
+                    {
+                        self.site_favicons.insert(url.clone(), pixels.clone());
+                        let host = petal_core::extract_host_from_url(url);
+                        if !host.is_empty() {
+                            self.host_favicons.insert(host, pixels.clone());
+                        }
+                    }
                     self.icons.insert(id, pixels);
                 }
             }
@@ -483,6 +656,7 @@ impl Browser {
         let address = match &active.target {
             NavigationTarget::NativeHome => "",
             NavigationTarget::NativeBookmarks => "petal://bookmarks",
+            NavigationTarget::NativeDownloads => "petal://downloads",
             NavigationTarget::Url(url) => url,
         };
         let tabs = self
@@ -521,8 +695,18 @@ impl Browser {
         let current_url_bookmarked =
             !address.is_empty() && self.bookmarks.iter().any(|b| b.url == address);
         let mut native_home = NativeHomeModel::from_bookmarks(&self.bookmarks);
+        for tile in &mut native_home.pinned_tiles {
+            tile.favicon_rgba_16x16 = self.site_favicons.get(&tile.url).cloned().or_else(|| {
+                self.host_favicons
+                    .get(&petal_core::extract_host_from_url(&tile.url))
+                    .cloned()
+            });
+        }
         native_home.show_bookmarks_view =
             matches!(active.target, NavigationTarget::NativeBookmarks);
+        native_home.show_downloads_view =
+            matches!(active.target, NavigationTarget::NativeDownloads);
+        native_home.downloads.clone_from(&self.downloads);
         self.chrome.window.render(&ChromeViewModel {
             tabs,
             address_bar_text: address.into(),
@@ -533,6 +717,7 @@ impl Browser {
             current_url_bookmarked,
             show_bookmarks_bar: self.show_bookmarks_bar,
             showing_native_home: active.target.is_native_surface(),
+            fullscreen: self.is_fullscreen(),
             native_home,
             ..Default::default()
         })?;

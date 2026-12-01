@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 
 use petal_core::BookmarkRecord;
 
+use crate::model::FAVICON_RGBA_BYTES;
+
 /// Accent palette cycled deterministically for pinned Home tiles.
 const TILE_ACCENTS_RGB: [u32; 6] = [
     0x3B_82_F6, 0x10_B9_81, 0xF5_9E_0B, 0xEF_44_44, 0x8B_5C_F6, 0xEC_48_99,
@@ -25,6 +27,8 @@ pub struct BookmarkTile {
     pub url: String,
     /// Packed `0xRRGGBB` tile accent color.
     pub accent_rgb: u32,
+    /// Optional 16x16 `RGBA8` site favicon (`1024` bytes) for pinned bookmark chips.
+    pub favicon_rgba_16x16: Option<Box<[u8; FAVICON_RGBA_BYTES]>>,
 }
 
 /// Folder grouping of bookmarks for the native Bookmarks tree surface.
@@ -36,7 +40,26 @@ pub struct BookmarkTreeNode {
     pub items: Vec<BookmarkRecord>,
 }
 
-/// View model for Petal's native CPU-rendered Home and Bookmarks surfaces.
+/// Lightweight download entry rendered in the recent downloads popup and native Downloads page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadViewItem {
+    /// Display filename.
+    pub filename: String,
+    /// Source URL.
+    pub url: String,
+    /// Local target path on disk.
+    pub target_path: String,
+    /// Bytes received so far.
+    pub bytes_received: u64,
+    /// Total expected bytes, if known.
+    pub total_bytes: Option<u64>,
+    /// Human-readable status label (`"Completed"`, `"In progress"`, `"Cancelled"`, etc.).
+    pub status_label: String,
+    /// Whether the download completed and can be opened directly.
+    pub is_completed: bool,
+}
+
+/// View model for Petal's native CPU-rendered Home, Bookmarks, and Downloads surfaces.
 ///
 /// Renders with strictly `0` Blink renderer processes and `0` network requests.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -49,6 +72,10 @@ pub struct NativeHomeModel {
     pub recent_tree: Vec<BookmarkTreeNode>,
     /// Whether the full Bookmarks tree view is currently active.
     pub show_bookmarks_view: bool,
+    /// Whether the native Downloads history view (`Ctrl+J`) is currently active.
+    pub show_downloads_view: bool,
+    /// Recent and persisted downloads ordered newest first.
+    pub downloads: Vec<DownloadViewItem>,
 }
 
 impl NativeHomeModel {
@@ -68,6 +95,7 @@ impl NativeHomeModel {
                 title: record.title.clone(),
                 url: record.url.clone(),
                 accent_rgb: TILE_ACCENTS_RGB[idx % TILE_ACCENTS_RGB.len()],
+                favicon_rgba_16x16: None,
             })
             .collect();
 
@@ -89,6 +117,8 @@ impl NativeHomeModel {
             pinned_tiles,
             recent_tree,
             show_bookmarks_view: false,
+            show_downloads_view: false,
+            downloads: Vec::new(),
         }
     }
 

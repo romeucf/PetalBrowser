@@ -17,9 +17,10 @@ use std::{
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, CallDevToolsProtocolMethodCompletedHandler, CoTaskMemPWSTR,
-    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    DocumentTitleChangedEventHandler, FaviconChangedEventHandler, FindStartCompletedHandler,
-    GetFaviconCompletedHandler, HistoryChangedEventHandler,
+    ContainsFullScreenElementChangedEventHandler, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler,
+    FaviconChangedEventHandler, FindStartCompletedHandler, GetFaviconCompletedHandler,
+    HistoryChangedEventHandler,
     Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND,
         COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
@@ -36,9 +37,9 @@ use windows::{
     Win32::{
         Foundation::{HWND, RECT},
         Graphics::Imaging::{
-            CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICImagingFactory,
-            WICBitmapDitherTypeNone, WICBitmapInterpolationModeLinear, WICBitmapPaletteTypeCustom,
-            WICDecodeMetadataCacheOnDemand,
+            CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPRGBA, GUID_WICPixelFormat32bppRGBA,
+            IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
+            WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
         },
         System::Com::{
             CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -62,13 +63,17 @@ fn decode_icon(stream: &IStream) -> windows::core::Result<Box<[u8; 1024]>> {
             std::ptr::null(),
             WICDecodeMetadataCacheOnDemand,
         )?;
-        let scaler = factory.CreateBitmapScaler()?;
-        scaler.Initialize(
+        let pre_converter = factory.CreateFormatConverter()?;
+        pre_converter.Initialize(
             &decoder.GetFrame(0)?,
-            16,
-            16,
-            WICBitmapInterpolationModeLinear,
+            &GUID_WICPixelFormat32bppPRGBA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
         )?;
+        let scaler = factory.CreateBitmapScaler()?;
+        scaler.Initialize(&pre_converter, 16, 16, WICBitmapInterpolationModeFant)?;
         let converter = factory.CreateFormatConverter()?;
         converter.Initialize(
             &scaler,
@@ -90,6 +95,27 @@ impl Drop for Apartment {
     }
 }
 
+/// Snapshot of a `WebView2` download operation delivered via [`PageEvent::Download`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadNotice {
+    /// Originating tab ID.
+    pub tab: TabId,
+    /// Monotonic session-local download ID.
+    pub download_id: u64,
+    /// Source URL.
+    pub url: String,
+    /// Local destination path on disk.
+    pub target_path: String,
+    /// Reported MIME type.
+    pub mime_type: String,
+    /// Bytes received so far.
+    pub bytes_received: u64,
+    /// Total expected bytes, if known.
+    pub total_bytes: Option<u64>,
+    /// Current download lifecycle state.
+    pub state: petal_core::features::DownloadState,
+}
+
 /// Page notifications delivered on the owner thread after Windows dispatch.
 #[derive(Debug)]
 pub enum PageEvent {
@@ -105,6 +131,10 @@ pub enum PageEvent {
     Finished(TabId, bool),
     /// Back/forward availability changed.
     History(TabId),
+    /// Web content entered or exited HTML5 full-screen mode.
+    Fullscreen(TabId, bool),
+    /// A download started, progressed, completed, or was interrupted.
+    Download(DownloadNotice),
 }
 
 struct View {
@@ -264,7 +294,7 @@ impl WebView2EngineAdapter {
         .map_err(error)?;
         let controller = wait_with_pump(rx).map_err(error)?.map_err(error)?;
         let web = unsafe { controller.CoreWebView2() }.map_err(error)?;
-        let (activity, observing) = memory::Activity::observe(&web);
+        let (activity, observing) = memory::Activity::observe(&web, id, self.events.clone());
         let mut pid = 0;
         unsafe { web.BrowserProcessId(&raw mut pid) }.map_err(error)?;
         self.processes.track(pid);
@@ -371,6 +401,22 @@ impl WebView2EngineAdapter {
                 })),
                 &raw mut token,
             )?;
+            let inbox = self.events.clone();
+            v.web.add_ContainsFullScreenElementChanged(
+                &ContainsFullScreenElementChangedEventHandler::create(Box::new(
+                    move |sender, _| {
+                        let mut fullscreen = BOOL::default();
+                        if let Some(web) = sender {
+                            web.ContainsFullScreenElement(&raw mut fullscreen)?;
+                        }
+                        inbox
+                            .borrow_mut()
+                            .push(PageEvent::Fullscreen(id, fullscreen.as_bool()));
+                        Ok(())
+                    },
+                )),
+                &raw mut token,
+            )?;
             self.bind_favicon(id, v)?;
             self.bind_shortcuts(v, &mut token)?;
         }
@@ -462,7 +508,9 @@ impl WebView2EngineAdapter {
                 | PageEvent::Title(id, _)
                 | PageEvent::Loading(id)
                 | PageEvent::History(id)
-                | PageEvent::Finished(id, _) => id,
+                | PageEvent::Finished(id, _)
+                | PageEvent::Fullscreen(id, _) => id,
+                PageEvent::Download(d) => &d.tab,
             };
             self.tabs.get(id).is_some_and(|tab| tab.view.is_some())
         });
@@ -489,6 +537,14 @@ impl WebView2EngineAdapter {
                         }
                         t.state.can_go_back = back.as_bool();
                         t.state.can_go_forward = forward.as_bool();
+                    }
+                }
+                PageEvent::Fullscreen(id, fullscreen) => {
+                    if let Some(cb) = self.callback.as_mut() {
+                        cb(EngineEvent::FullscreenChanged {
+                            tab: *id,
+                            fullscreen: *fullscreen,
+                        });
                     }
                 }
                 _ => {}
@@ -553,6 +609,24 @@ impl WebView2EngineAdapter {
     /// Cancels the active navigation.
     pub fn stop(&self, id: TabId) -> Result<()> {
         unsafe { self.view(id)?.web.Stop() }.map_err(error)
+    }
+    /// Exits HTML5 DOM full-screen mode on a live web view, if active.
+    pub fn exit_fullscreen(&self, id: TabId) -> Result<()> {
+        let Some(view) = &self.tab(id)?.view else {
+            return Ok(());
+        };
+        let mut fs = BOOL::default();
+        unsafe { view.web.ContainsFullScreenElement(&raw mut fs) }.map_err(error)?;
+        if !fs.as_bool() {
+            return Ok(());
+        }
+        unsafe {
+            view.web.ExecuteScript(
+                w!("if (document.fullscreenElement) { document.exitFullscreen(); }"),
+                &webview2_com::ExecuteScriptCompletedHandler::create(Box::new(|s, _| s)),
+            )
+        }
+        .map_err(error)
     }
 }
 impl EngineAdapter for WebView2EngineAdapter {

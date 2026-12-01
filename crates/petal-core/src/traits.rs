@@ -29,6 +29,31 @@ pub struct HistoryRecord {
     pub visited_at_secs: i64,
 }
 
+/// Download history entry persisted in unified `SQLite` storage (normal profile only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadRecord {
+    /// Stable database row ID (0 for unsaved records).
+    pub id: i64,
+    /// Source URL of the download.
+    pub url: String,
+    /// Sanitized filename displayed in UI.
+    pub filename: String,
+    /// Local target path on disk.
+    pub target_path: String,
+    /// Reported MIME type.
+    pub mime_type: String,
+    /// Bytes received so far.
+    pub bytes_received: u64,
+    /// Total expected bytes, if known.
+    pub total_bytes: Option<u64>,
+    /// Lifecycle status label (`"in_progress"`, `"completed"`, `"cancelled"`, `"failed"`, `"paused"`).
+    pub state: String,
+    /// Unix timestamp in seconds when the download started.
+    pub started_at_secs: i64,
+    /// Unix timestamp in seconds when the download completed, if finished.
+    pub completed_at_secs: Option<i64>,
+}
+
 /// Errors produced by a [`StorageBackend`] implementation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StorageError {

@@ -479,7 +479,8 @@ fn verify_win32_accelerators(win: &mut petal_ui::platform::win32::Win32ChromeWin
     use petal_core::ReloadMode;
     use petal_ui::UiCommand;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        VK_ADD, VK_ESCAPE, VK_F5, VK_F12, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_SUBTRACT,
+        VK_ADD, VK_ESCAPE, VK_F5, VK_F11, VK_F12, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS,
+        VK_SUBTRACT,
     };
 
     let expected_accelerators = [
@@ -492,6 +493,7 @@ fn verify_win32_accelerators(win: &mut petal_ui::platform::win32::Win32ChromeWin
         ),
         (u16::from(b'T'), true, true, UiCommand::ReopenClosedTab),
         (u16::from(b'L'), true, false, UiCommand::FocusAddressBar),
+        (u16::from(b'J'), true, false, UiCommand::OpenDownloads),
         (u16::from(b'F'), true, false, UiCommand::OpenFindInPage),
         (u16::from(b'P'), true, false, UiCommand::PrintToPdf),
         (u16::from(b'S'), true, false, UiCommand::SavePage),
@@ -514,6 +516,7 @@ fn verify_win32_accelerators(win: &mut petal_ui::platform::win32::Win32ChromeWin
         (u16::from(b'0'), true, false, UiCommand::ZoomReset),
         (VK_NUMPAD0, true, false, UiCommand::ZoomReset),
         (VK_F5, false, false, UiCommand::Reload(ReloadMode::Normal)),
+        (VK_F11, false, false, UiCommand::ToggleFullscreen),
         (VK_F12, false, false, UiCommand::ToggleDevTools),
         (VK_ESCAPE, false, true, UiCommand::OpenTaskManager),
     ];
@@ -604,7 +607,7 @@ fn windows_11_win32_smoke_validation() {
     win.set_viewport_size(1280, 720)
         .expect("Win32 viewport resize to 1280x720");
     assert_eq!(win.content_bounds_px(false), (0, 72, 1280, 648));
-    assert_eq!(win.content_bounds_px(true), (0, 98, 1280, 622));
+    assert_eq!(win.content_bounds_px(true), (0, 106, 1280, 614));
     win.set_viewport_size(1920, 1080)
         .expect("Win32 viewport resize back to 1920x1080");
 
@@ -662,8 +665,26 @@ fn windows_11_win32_smoke_validation() {
     );
 
     model.show_bookmarks_bar = true;
-    win.render(&model).expect("render 98px Win32 strip");
-    assert_eq!(win.framebuffer_bytes(), 1920 * 98 * 4);
+    win.render(&model).expect("render 106px Win32 strip");
+    assert_eq!(win.framebuffer_bytes(), 1920 * 106 * 4);
 
     verify_win32_accelerators(&mut win);
+}
+
+#[test]
+fn headless_mock_chrome_fullscreen_bounds_expand_and_restore() {
+    let mut chrome = HeadlessMockChrome::new(1, 1280, 720).expect("create headless chrome");
+    assert!(!chrome.is_fullscreen());
+    assert_eq!(chrome.content_bounds_px(false), (0, 72, 1280, 648));
+    assert_eq!(chrome.content_bounds_px(true), (0, 106, 1280, 614));
+
+    chrome.set_fullscreen(true).expect("enter fullscreen");
+    assert!(chrome.is_fullscreen());
+    assert_eq!(chrome.content_bounds_px(false), (0, 0, 1280, 720));
+    assert_eq!(chrome.content_bounds_px(true), (0, 0, 1280, 720));
+
+    chrome.set_fullscreen(false).expect("exit fullscreen");
+    assert!(!chrome.is_fullscreen());
+    assert_eq!(chrome.content_bounds_px(false), (0, 72, 1280, 648));
+    assert_eq!(chrome.content_bounds_px(true), (0, 106, 1280, 614));
 }

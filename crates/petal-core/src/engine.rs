@@ -71,6 +71,8 @@ pub enum NavigationTarget {
     NativeHome,
     /// Native CPU-rendered Bookmarks surface (0 Blink renderers, 0 network requests).
     NativeBookmarks,
+    /// Native CPU-rendered Downloads history surface (0 Blink renderers, 0 network requests).
+    NativeDownloads,
     /// Web URL routed through `//content` and `CreateURLLoaderThrottles`.
     Url(String),
 }
@@ -78,7 +80,10 @@ pub enum NavigationTarget {
 impl NavigationTarget {
     /// Returns `true` when this target renders natively in `petal-chrome` with 0 Blink renderers.
     pub const fn is_native_surface(&self) -> bool {
-        matches!(self, Self::NativeHome | Self::NativeBookmarks)
+        matches!(
+            self,
+            Self::NativeHome | Self::NativeBookmarks | Self::NativeDownloads
+        )
     }
 
     /// Extracts a normalized host key for `HostZoomMap` lookups.
@@ -86,6 +91,7 @@ impl NavigationTarget {
         match self {
             Self::NativeHome => "petal://home".to_owned(),
             Self::NativeBookmarks => "petal://bookmarks".to_owned(),
+            Self::NativeDownloads => "petal://downloads".to_owned(),
             Self::Url(url) => extract_host_from_url(url),
         }
     }
@@ -349,6 +355,13 @@ pub enum EngineEvent {
         tab: TabId,
         /// `true` if `DevTools` is now open.
         open: bool,
+    },
+    /// A tab requested entry into or exit from HTML5 full-screen mode.
+    FullscreenChanged {
+        /// Affected tab.
+        tab: TabId,
+        /// `true` when full-screen mode is active.
+        fullscreen: bool,
     },
     /// A memory pressure purge completed.
     MemoryPurged {

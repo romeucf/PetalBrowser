@@ -61,6 +61,7 @@ impl DiscardedTabSnapshot {
             let (kind, url_str) = match &entry.target {
                 NavigationTarget::NativeHome => ("native_home", ""),
                 NavigationTarget::NativeBookmarks => ("native_bookmarks", ""),
+                NavigationTarget::NativeDownloads => ("native_downloads", ""),
                 NavigationTarget::Url(u) => ("url", u.as_str()),
             };
             let _ = write!(
@@ -121,6 +122,8 @@ impl IncognitoDiscardedTabStub {
             NavigationTarget::NativeHome
         } else if self.url == "petal://bookmarks" {
             NavigationTarget::NativeBookmarks
+        } else if self.url == "petal://downloads" {
+            NavigationTarget::NativeDownloads
         } else {
             NavigationTarget::Url(self.url.clone())
         };
@@ -630,6 +633,7 @@ impl<'a> JsonCursor<'a> {
         let target = match kind.as_str() {
             "native_home" => NavigationTarget::NativeHome,
             "native_bookmarks" => NavigationTarget::NativeBookmarks,
+            "native_downloads" => NavigationTarget::NativeDownloads,
             "url" => NavigationTarget::Url(url),
             other => {
                 return Err(StorageError::FormatError(format!(

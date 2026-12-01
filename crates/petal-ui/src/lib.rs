@@ -24,7 +24,7 @@ pub use model::{
     NativeSurfaceHandle, PINNED_TAB_WIDTH_PX, TabGroupId, TabGroupMeta, TabStripItem, UiCommand,
     UiError,
 };
-pub use native_home::{BookmarkTile, BookmarkTreeNode, NativeHomeModel};
+pub use native_home::{BookmarkTile, BookmarkTreeNode, DownloadViewItem, NativeHomeModel};
 pub use tab_strip::{
     TabStripHit, TabStripLayout, VirtualizedTabStrip, VisibleGroupPill, VisibleTabSlot,
 };
@@ -62,8 +62,18 @@ pub trait NativeWindowChrome {
     fn handle_web_focus_request(&mut self, _tab: petal_core::TabId, _reverse: Option<bool>) {}
 
     /// Returns `(x, y, width, height)` in pixels for the child Chromium `WebContents` embedder
-    /// container positioned directly below the 72 px or 98 px chrome strip.
+    /// container positioned directly below the 72 px or 98 px chrome strip (or `(0, 0, width, height)` in full-screen mode).
     fn content_bounds_px(&self, show_bookmarks_bar: bool) -> (u32, u32, u32, u32);
+
+    /// Sets whether the window is in borderless full-screen mode (hiding browser chrome).
+    fn set_fullscreen(&mut self, _fullscreen: bool) -> Result<(), UiError> {
+        Ok(())
+    }
+
+    /// Returns `true` when the window is currently in full-screen mode.
+    fn is_fullscreen(&self) -> bool {
+        false
+    }
 
     /// Returns the backing CPU framebuffer size in bytes for the top chrome strip.
     fn framebuffer_bytes(&self) -> usize;
@@ -77,6 +87,7 @@ pub struct HeadlessMockChrome {
     surface_id: u64,
     width_px: u32,
     height_px: u32,
+    is_fullscreen: bool,
     strip_framebuffer: Vec<u8>,
     commands: VecDeque<UiCommand>,
     last_layout: Option<TabStripLayout>,
@@ -97,6 +108,7 @@ impl HeadlessMockChrome {
             surface_id,
             width_px,
             height_px,
+            is_fullscreen: false,
             strip_framebuffer: vec![0_u8; strip_bytes],
             commands: VecDeque::new(),
             last_layout: None,
@@ -164,6 +176,9 @@ impl NativeWindowChrome for HeadlessMockChrome {
 
     fn content_bounds_px(&self, show_bookmarks_bar: bool) -> (u32, u32, u32, u32) {
         self.guard.assert_same_thread();
+        if self.is_fullscreen {
+            return (0, 0, self.width_px, self.height_px);
+        }
         let chrome_h = if show_bookmarks_bar {
             CHROME_WITH_BOOKMARKS_HEIGHT_PX
         } else {
@@ -175,6 +190,17 @@ impl NativeWindowChrome for HeadlessMockChrome {
             self.width_px,
             self.height_px.saturating_sub(chrome_h),
         )
+    }
+
+    fn set_fullscreen(&mut self, fullscreen: bool) -> Result<(), UiError> {
+        self.guard.assert_same_thread();
+        self.is_fullscreen = fullscreen;
+        Ok(())
+    }
+
+    fn is_fullscreen(&self) -> bool {
+        self.guard.assert_same_thread();
+        self.is_fullscreen
     }
 
     fn framebuffer_bytes(&self) -> usize {

@@ -26,32 +26,35 @@ use windows_sys::Win32::Graphics::Gdi::{
     CLIP_DEFAULT_PRECIS, ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreateFontW,
     CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DeleteDC, DeleteObject,
     DrawFocusRect, DrawTextW, EndPaint, ExcludeClipRect, FF_SWISS, FW_NORMAL, FillRect, GdiFlush,
-    HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, RGBQUAD,
-    RestoreDC, SRCCOPY, SaveDC, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
-    SetViewportOrgEx, TRANSPARENT,
+    GetMonitorInfoW, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    RGBQUAD, RestoreDC, SRCCOPY, SaveDC, ScreenToClient, SelectObject, SetBkColor, SetBkMode,
+    SetTextColor, SetViewportOrgEx, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::Accessibility::NotifyWinEvent;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
-    TRACKMOUSEEVENT, TrackMouseEvent, VK_ADD, VK_CONTROL, VK_ESCAPE, VK_F5, VK_F6, VK_F12, VK_MENU,
-    VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_SHIFT, VK_SUBTRACT, VK_TAB,
+    TRACKMOUSEEVENT, TrackMouseEvent, VK_ADD, VK_CONTROL, VK_ESCAPE, VK_F5, VK_F6, VK_F11, VK_F12,
+    VK_MENU, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_SHIFT, VK_SUBTRACT, VK_TAB,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DestroyWindow, EVENT_OBJECT_SHOW, GWLP_USERDATA, GetWindowLongPtrW, GetWindowRect,
-    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, IDC_ARROW, IsZoomed, KillTimer, LoadCursorW, MF_CHECKED, MF_STRING, MoveWindow,
-    NCCALCSIZE_PARAMS, OBJID_CLIENT, PostMessageW, RegisterClassExW, SM_CXFRAME, SM_CXPADDEDBORDER,
-    SM_CYFRAME, SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TPM_RETURNCMD,
-    TPM_RIGHTALIGN, TPM_TOPALIGN, TrackPopupMenu, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
-    WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS,
+    DestroyMenu, DestroyWindow, EVENT_OBJECT_SHOW, GWL_STYLE, GWLP_USERDATA, GetClientRect,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW,
+    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
+    MF_STRING, MoveWindow, NCCALCSIZE_PARAMS, OBJID_CLIENT, PostMessageW, RegisterClassExW,
+    SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPlacement,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN,
+    TrackPopupMenu, WINDOWPLACEMENT, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS,
     WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::NativeWindowChrome;
@@ -60,8 +63,8 @@ use crate::canvas::PixelCanvas;
 use crate::focus::{FocusKey, FocusMove, FocusRing, FocusTarget};
 use crate::icons;
 use crate::model::{
-    AudioState, BOOKMARKS_BAR_HEIGHT_PX, CHROME_STRIP_HEIGHT_PX, ChromeViewModel,
-    NativeSurfaceHandle, UiCommand, UiError,
+    AudioState, BOOKMARKS_BAR_HEIGHT_PX, CHROME_STRIP_HEIGHT_PX, CHROME_WITH_BOOKMARKS_HEIGHT_PX,
+    ChromeViewModel, NativeSurfaceHandle, UiCommand, UiError,
 };
 use crate::tab_strip::{
     NEW_TAB_BUTTON_WIDTH_PX, TAB_ROW_HEIGHT_PX, TabStripHit, TabStripLayout, VirtualizedTabStrip,
@@ -143,6 +146,13 @@ enum ChromeHover {
     BookmarkChip(usize),
 }
 
+#[derive(Clone, Copy)]
+struct SavedWindowPlacement {
+    style: isize,
+    placement: WINDOWPLACEMENT,
+    was_visible: bool,
+}
+
 /// Shared per-window state accessed from both `Win32ChromeWindow` and `wnd_proc`
 /// strictly on the owning UI thread.
 #[allow(clippy::struct_excessive_bools)]
@@ -178,12 +188,16 @@ struct SharedWindowState {
     omnibox_focused: bool,
     address_edited: bool,
     is_maximized: bool,
+    is_fullscreen: bool,
+    saved_placement: Option<SavedWindowPlacement>,
     hovered: Option<ChromeHover>,
     tracking_mouse: bool,
     reload_action: UiCommand,
     native_home_search: String,
     native_home_tile_count: usize,
     native_home_show_bookmarks: bool,
+    native_home_show_downloads: bool,
+    downloads: Vec<crate::DownloadViewItem>,
 }
 
 impl SharedWindowState {
@@ -220,12 +234,16 @@ impl SharedWindowState {
             omnibox_focused: false,
             address_edited: false,
             is_maximized: false,
+            is_fullscreen: false,
+            saved_placement: None,
             hovered: None,
             tracking_mouse: false,
             reload_action: UiCommand::Reload(ReloadMode::Normal),
             native_home_search: String::new(),
             native_home_tile_count: 0,
             native_home_show_bookmarks: false,
+            native_home_show_downloads: false,
+            downloads: Vec::new(),
         }
     }
 
@@ -483,7 +501,7 @@ fn paint_chrome_text(
         }
         for chip in chips {
             if let Some(tile) = model.native_home.pinned_tiles.get(chip.tile_index) {
-                let x1 = to_i32(chip.rect.x1.saturating_add(22)).unwrap_or(0);
+                let x1 = to_i32(chip.rect.x1.saturating_add(26)).unwrap_or(0);
                 let x2 = to_i32(chip.rect.x2.saturating_sub(6)).unwrap_or(x1);
                 draw(
                     dc,
@@ -528,7 +546,7 @@ fn paint_tab_labels(
                     scale(x + 3),
                     0,
                     scale(x + to_i32(slot.width_px).unwrap_or(0) - 1),
-                    scale(36),
+                    scale(to_i32(TAB_ROW_HEIGHT_PX).unwrap_or(38)),
                 );
             }
             saved
@@ -561,7 +579,7 @@ fn paint_tab_labels(
             let x2 = visual.x + to_i32(slot.width_px).unwrap_or(0);
             let has_audio = slot.audio_state != AudioState::Silent && slot.width_px >= 64;
             let text_left = visual.x + if has_audio { 48 } else { 32 };
-            let text_right = (x2 - 26).max(text_left);
+            let text_right = (x2 - 32).max(text_left);
             let fg = if slot.is_active {
                 color_from_u32(colors::TEXT_PRIMARY)
             } else {
@@ -571,9 +589,9 @@ fn paint_tab_labels(
                 dc,
                 &tab.title,
                 text_left,
-                2 + visual.y_offset,
+                visual.y_offset,
                 text_right,
-                34 + visual.y_offset,
+                36 + visual.y_offset,
                 fg,
             );
         }
@@ -977,6 +995,18 @@ impl Win32ChromeWindow {
             }
         }
     }
+
+    fn sync_client_dimensions_from_hwnd(&mut self) -> Result<(), UiError> {
+        // SAFETY: `GetClientRect` inspects the client rectangle of `self.hwnd` on this thread.
+        let mut rect: RECT = unsafe { zeroed() };
+        if unsafe { GetClientRect(self.hwnd, &raw mut rect) } != 0
+            && rect.right > 0
+            && rect.bottom > 0
+        {
+            self.set_viewport_size(rect.right.unsigned_abs(), rect.bottom.unsigned_abs())?;
+        }
+        Ok(())
+    }
 }
 
 impl crate::NativeWindowChrome for Win32ChromeWindow {
@@ -995,11 +1025,17 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
 
     fn set_viewport_size(&mut self, width_px: u32, height_px: u32) -> Result<(), UiError> {
         self.guard.assert_same_thread();
-        let chrome_height =
-            scale_px_for_dpi(CHROME_STRIP_HEIGHT_PX, self.state.borrow().chrome_scale_dpi);
-        if width_px == 0 || height_px < chrome_height {
+        let (chrome_height, is_fullscreen) = {
+            let state = self.state.borrow();
+            (
+                scale_px_for_dpi(CHROME_STRIP_HEIGHT_PX, state.chrome_scale_dpi),
+                state.is_fullscreen,
+            )
+        };
+        let min_height = if is_fullscreen { 1 } else { chrome_height };
+        if width_px == 0 || height_px < min_height {
             return Err(UiError::InvalidGeometry(format!(
-                "viewport {width_px}x{height_px} must be >= 1x{chrome_height}"
+                "viewport {width_px}x{height_px} must be >= 1x{min_height}"
             )));
         }
         let _ = to_i32(width_px)?;
@@ -1090,6 +1126,8 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
                 .clone_from(&model.native_home.search_query);
             state.native_home_tile_count = model.native_home.pinned_tiles.len();
             state.native_home_show_bookmarks = model.native_home.show_bookmarks_view;
+            state.native_home_show_downloads = model.native_home.show_downloads_view;
+            state.downloads.clone_from(&model.native_home.downloads);
             state.focus.configure(
                 model.show_bookmarks_bar,
                 active_tab.is_some() && !model.showing_native_home,
@@ -1143,6 +1181,9 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
 
     fn content_bounds_px(&self, show_bookmarks_bar: bool) -> (u32, u32, u32, u32) {
         self.guard.assert_same_thread();
+        if self.state.borrow().is_fullscreen {
+            return (0, 0, self.width_px, self.height_px);
+        }
         let chrome_h = if show_bookmarks_bar {
             CHROME_STRIP_HEIGHT_PX + BOOKMARKS_BAR_HEIGHT_PX
         } else {
@@ -1155,6 +1196,123 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
             self.width_px,
             self.height_px.saturating_sub(chrome_h),
         )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn set_fullscreen(&mut self, fullscreen: bool) -> Result<(), UiError> {
+        self.guard.assert_same_thread();
+        if self.state.borrow().is_fullscreen == fullscreen {
+            return Ok(());
+        }
+        if fullscreen {
+            let omnibox_hwnd = self.state.borrow().omnibox_hwnd;
+            // SAFETY: `self.hwnd` is a valid top-level window owned by this UI thread.
+            let (style, placement, was_visible, monitor_rect) = unsafe {
+                let style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
+                let mut placement: WINDOWPLACEMENT = zeroed();
+                placement.length = u32::try_from(size_of::<WINDOWPLACEMENT>()).unwrap_or(44);
+                GetWindowPlacement(self.hwnd, &raw mut placement);
+                let was_visible = IsWindowVisible(self.hwnd) != 0;
+                let mut monitor_rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: to_i32(self.width_px).unwrap_or(1100),
+                    bottom: to_i32(self.height_px).unwrap_or(760),
+                };
+                let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                if !monitor.is_null() {
+                    let mut info: MONITORINFO = zeroed();
+                    info.cbSize = u32::try_from(size_of::<MONITORINFO>()).unwrap_or(40);
+                    if GetMonitorInfoW(monitor, &raw mut info) != 0 {
+                        monitor_rect = info.rcMonitor;
+                    }
+                }
+                (style, placement, was_visible, monitor_rect)
+            };
+            {
+                let mut state = self.state.borrow_mut();
+                state.saved_placement = Some(SavedWindowPlacement {
+                    style,
+                    placement,
+                    was_visible,
+                });
+                state.is_fullscreen = true;
+                state.hovered = None;
+            }
+            // SAFETY: State borrow is dropped before Win32 calls that may synchronously dispatch
+            // `WM_SIZE` on `self.hwnd`.
+            unsafe {
+                if !omnibox_hwnd.is_null() {
+                    ShowWindow(omnibox_hwnd, SW_HIDE);
+                }
+                set_dwm_window_attributes(self.hwnd, false, false);
+                let overlapped =
+                    isize::try_from(i32::from_ne_bytes(WS_OVERLAPPEDWINDOW.to_ne_bytes()))
+                        .unwrap_or(0);
+                let popup =
+                    isize::try_from(i32::from_ne_bytes(WS_POPUP.to_ne_bytes())).unwrap_or(0);
+                let popup_style = (style & !overlapped) | popup;
+                SetWindowLongPtrW(self.hwnd, GWL_STYLE, popup_style);
+                let flags = SWP_NOOWNERZORDER
+                    | SWP_FRAMECHANGED
+                    | if was_visible { 0 } else { SWP_NOACTIVATE };
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_TOP,
+                    monitor_rect.left,
+                    monitor_rect.top,
+                    monitor_rect.right - monitor_rect.left,
+                    monitor_rect.bottom - monitor_rect.top,
+                    flags,
+                );
+            }
+        } else {
+            let (saved, omnibox_hwnd) = {
+                let mut state = self.state.borrow_mut();
+                state.is_fullscreen = false;
+                (state.saved_placement.take(), state.omnibox_hwnd)
+            };
+            // SAFETY: State borrow is dropped before restoring style/placement on `self.hwnd`.
+            unsafe {
+                if let Some(mut saved) = saved {
+                    SetWindowLongPtrW(self.hwnd, GWL_STYLE, saved.style);
+                    if !saved.was_visible {
+                        saved.placement.showCmd = u32::try_from(SW_HIDE).unwrap_or(0);
+                    }
+                    SetWindowPlacement(self.hwnd, &raw const saved.placement);
+                }
+                set_dwm_window_attributes(self.hwnd, true, true);
+                SetWindowPos(
+                    self.hwnd,
+                    ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE
+                        | SWP_NOSIZE
+                        | SWP_NOZORDER
+                        | SWP_NOOWNERZORDER
+                        | SWP_FRAMECHANGED
+                        | SWP_NOACTIVATE,
+                );
+                if !omnibox_hwnd.is_null() {
+                    ShowWindow(omnibox_hwnd, SW_SHOW);
+                }
+            }
+        }
+        self.sync_client_dimensions_from_hwnd()?;
+        self.sync_child_container(self.last_show_bookmarks_bar, self.last_showing_native_home);
+        // SAFETY: `self.hwnd` is a valid HWND owned by this thread.
+        unsafe {
+            InvalidateRect(self.hwnd, ptr::null(), 0);
+        }
+        Ok(())
+    }
+
+    fn is_fullscreen(&self) -> bool {
+        self.guard.assert_same_thread();
+        self.state.borrow().is_fullscreen
     }
 
     fn framebuffer_bytes(&self) -> usize {
@@ -1255,6 +1413,7 @@ pub const fn translate_accelerator(
             },
             VK_TAB => Some(UiCommand::NextTab),
             0x4C => Some(UiCommand::FocusAddressBar),
+            0x4A => Some(UiCommand::OpenDownloads),
             0x46 => Some(UiCommand::OpenFindInPage),
             0x50 => Some(UiCommand::PrintToPdf),
             0x53 => Some(UiCommand::SavePage),
@@ -1293,6 +1452,10 @@ pub const fn translate_accelerator(
         }));
     }
 
+    if !ctrl && !shift && vk == VK_F11 {
+        return Some(UiCommand::ToggleFullscreen);
+    }
+
     if !ctrl && !shift && vk == VK_F12 {
         return Some(UiCommand::ToggleDevTools);
     }
@@ -1301,6 +1464,13 @@ pub const fn translate_accelerator(
 }
 
 unsafe fn apply_dwm_frameless_attributes(hwnd: HWND) {
+    // SAFETY: `hwnd` is a valid top-level window on this thread.
+    unsafe {
+        set_dwm_window_attributes(hwnd, true, true);
+    }
+}
+
+unsafe fn set_dwm_window_attributes(hwnd: HWND, round_corners: bool, include_border: bool) {
     type DwmSetWindowAttributeFn = unsafe extern "system" fn(
         hwnd: HWND,
         dw_attribute: u32,
@@ -1309,6 +1479,7 @@ unsafe fn apply_dwm_frameless_attributes(hwnd: HWND) {
     ) -> i32;
 
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_DONOTROUND: u32 = 1;
     const DWMWCP_ROUND: u32 = 2;
     const DWMWA_BORDER_COLOR: u32 = 34;
 
@@ -1323,17 +1494,23 @@ unsafe fn apply_dwm_frameless_attributes(hwnd: HWND) {
     if let Some(func) = proc {
         // SAFETY: Signature matches Win32 `DwmSetWindowAttribute`.
         let set_attr: DwmSetWindowAttributeFn = unsafe { std::mem::transmute(func) };
-        let round: u32 = DWMWCP_ROUND;
+        let corner_pref: u32 = if round_corners {
+            DWMWCP_ROUND
+        } else {
+            DWMWCP_DONOTROUND
+        };
         let border: COLORREF = color_from_u32(colors::BORDER_SUBTLE);
         // SAFETY: `hwnd` is a valid top-level window on this thread.
         unsafe {
             let _ = set_attr(
                 hwnd,
                 DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&raw const round).cast(),
+                (&raw const corner_pref).cast(),
                 4,
             );
-            let _ = set_attr(hwnd, DWMWA_BORDER_COLOR, (&raw const border).cast(), 4);
+            if include_border {
+                let _ = set_attr(hwnd, DWMWA_BORDER_COLOR, (&raw const border).cast(), 4);
+            }
         }
     }
 }
@@ -1510,6 +1687,9 @@ fn handle_accessibility_message(
 }
 
 fn hit_test_chrome(state: &SharedWindowState, x: u32, y: u32) -> Option<ChromeHover> {
+    if state.is_fullscreen {
+        return None;
+    }
     let x = chrome_logical_px(x, state.chrome_scale_dpi);
     let y = chrome_logical_px(y, state.chrome_scale_dpi);
     let geom = ChromeGeometry::compute(state.chrome_width(), state.show_bookmarks_bar);
@@ -1596,6 +1776,9 @@ fn repaint_tab_row(hwnd: HWND, state: &SharedWindowState) {
 
 fn press_tab(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, x: i32, y: i32) -> bool {
     let mut state = state_cell.borrow_mut();
+    if state.is_fullscreen {
+        return false;
+    }
     let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) else {
         return false;
     };
@@ -1690,6 +1873,9 @@ fn unpack_signed_coord(word: isize) -> i32 {
 }
 
 fn hit_test_nc(hwnd: HWND, state: &SharedWindowState, screen_x: i32, screen_y: i32) -> LRESULT {
+    if state.is_fullscreen {
+        return ht_lresult(HTCLIENT);
+    }
     // SAFETY: `IsZoomed` and `GetWindowRect` inspect live `hwnd`.
     let is_zoomed = unsafe { IsZoomed(hwnd) } != 0;
     let mut wr: RECT = unsafe { zeroed() };
@@ -1764,6 +1950,7 @@ enum ClickAction {
     Minimize,
     ToggleMaximize,
     TabList(u32, u32),
+    DownloadsMenu(u32, u32),
     MainMenu(u32, u32),
     FocusEdit(HWND),
 }
@@ -1819,7 +2006,7 @@ fn handle_row2_click(
             return ClickAction::FocusEdit(state.omnibox_hwnd);
         }
     } else if geom.downloads_btn.contains(x, y) {
-        state.commands.push_back(UiCommand::OpenTaskManager);
+        return ClickAction::DownloadsMenu(geom.downloads_btn.x2, geom.downloads_btn.y2);
     } else if geom.menu_btn.contains(x, y) {
         return ClickAction::MainMenu(geom.menu_btn.x2, geom.menu_btn.y2);
     }
@@ -1843,6 +2030,9 @@ fn handle_row3_click(state: &mut SharedWindowState, geom: &ChromeGeometry, x: u3
 fn queue_click(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, x: u32, y: u32) {
     let action = {
         let mut state = state_cell.borrow_mut();
+        if state.is_fullscreen {
+            return;
+        }
         let x = chrome_logical_px(x, state.chrome_scale_dpi);
         let y = chrome_logical_px(y, state.chrome_scale_dpi);
         let geom = ChromeGeometry::compute(state.chrome_width(), state.show_bookmarks_bar);
@@ -1855,6 +2045,9 @@ fn queue_click(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, x: u32, y: u
             handle_row3_click(&mut state, &geom, x, y);
             ClickAction::None
         } else {
+            if state.showing_native_home && state.native_home_show_downloads {
+                handle_downloads_page_click(&mut state, x, y, geom.total_height_px);
+            }
             ClickAction::None
         }
     };
@@ -1871,11 +2064,25 @@ fn queue_click(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, x: u32, y: u
         },
         ClickAction::FocusEdit(edit) => {
             // SAFETY: `edit` is the child address HWND owned by this window.
-            unsafe { SetFocus(edit) };
+            unsafe {
+                if GetFocus() != edit {
+                    SetFocus(edit);
+                    windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(edit, 0x00B1, 0, -1);
+                }
+            }
         }
         ClickAction::TabList(anchor_x, anchor_y) => {
             let dpi = state_cell.borrow().chrome_scale_dpi;
             show_tab_list_menu(
+                hwnd,
+                state_cell,
+                scale_px_for_dpi(anchor_x, dpi),
+                scale_px_for_dpi(anchor_y, dpi),
+            );
+        }
+        ClickAction::DownloadsMenu(anchor_x, anchor_y) => {
+            let dpi = state_cell.borrow().chrome_scale_dpi;
+            show_downloads_menu(
                 hwnd,
                 state_cell,
                 scale_px_for_dpi(anchor_x, dpi),
@@ -1955,18 +2162,141 @@ fn show_tab_list_menu(
     }
 }
 
+#[allow(clippy::cast_precision_loss)]
+fn format_download_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+fn format_download_subtitle(item: &crate::DownloadViewItem) -> String {
+    let size_part = match item.total_bytes {
+        Some(total) if !item.is_completed && total > 0 => format!(
+            "{} / {}",
+            format_download_bytes(item.bytes_received),
+            format_download_bytes(total)
+        ),
+        _ if item.bytes_received > 0 => format_download_bytes(item.bytes_received),
+        _ => String::new(),
+    };
+    if size_part.is_empty() {
+        item.status_label.clone()
+    } else {
+        format!("{} · {size_part}", item.status_label)
+    }
+}
+
+fn handle_downloads_page_click(state: &mut SharedWindowState, x: u32, y: u32, chrome_top: u32) {
+    let list_top = chrome_top + 104;
+    if x < 32 || y < list_top {
+        return;
+    }
+    let idx = usize::try_from((y - list_top) / 52).unwrap_or(usize::MAX);
+    if let Some(item) = state.downloads.get(idx)
+        && item.is_completed
+        && !item.target_path.is_empty()
+    {
+        state
+            .commands
+            .push_back(UiCommand::OpenDownload(item.target_path.clone()));
+    }
+}
+
+fn show_downloads_menu(
+    hwnd: HWND,
+    state_cell: &RefCell<SharedWindowState>,
+    anchor_x: u32,
+    anchor_y: u32,
+) {
+    let recent: Vec<crate::DownloadViewItem> = {
+        let state = state_cell.borrow();
+        state.downloads.iter().take(10).cloned().collect()
+    };
+
+    let mut pt = POINT {
+        x: to_i32(anchor_x).unwrap_or(0),
+        y: to_i32(anchor_y).unwrap_or(0),
+    };
+    // SAFETY: Building and displaying a transient Win32 popup menu on the UI thread.
+    let chosen = unsafe {
+        ClientToScreen(hwnd, &raw mut pt);
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        if recent.is_empty() {
+            let empty_label = to_wide_null("No recent downloads");
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, empty_label.as_ptr());
+        } else {
+            for (idx, item) in recent.iter().enumerate() {
+                let subtitle = format_download_subtitle(item);
+                let label = to_wide_null(&format!("{}  ({subtitle})", item.filename));
+                let flags = MF_STRING
+                    | if item.is_completed && !item.target_path.is_empty() {
+                        0
+                    } else {
+                        MF_GRAYED
+                    };
+                AppendMenuW(menu, flags, idx + 1, label.as_ptr());
+            }
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        let all_label = to_wide_null("All Downloads\tCtrl+J");
+        let all_cmd_id = recent.len() + 1;
+        AppendMenuW(menu, MF_STRING, all_cmd_id, all_label.as_ptr());
+
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            ptr::null(),
+        );
+        DestroyMenu(menu);
+        cmd
+    };
+
+    if chosen > 0
+        && let Ok(idx) = usize::try_from(chosen - 1)
+    {
+        if idx == recent.len() {
+            state_cell
+                .borrow_mut()
+                .commands
+                .push_back(UiCommand::OpenDownloads);
+        } else if let Some(item) = recent.get(idx)
+            && item.is_completed
+            && !item.target_path.is_empty()
+        {
+            state_cell
+                .borrow_mut()
+                .commands
+                .push_back(UiCommand::OpenDownload(item.target_path.clone()));
+        }
+    }
+}
+
 fn show_main_menu(
     hwnd: HWND,
     state_cell: &RefCell<SharedWindowState>,
     anchor_x: u32,
     anchor_y: u32,
 ) {
-    let (show_bm, shields_on) = {
+    let menu_state = {
         let s = state_cell.borrow();
-        (
-            s.show_bookmarks_bar,
-            s.last_model.as_ref().is_some_and(|m| m.shields_active),
-        )
+        main_menu::MenuState {
+            bookmarks: s.show_bookmarks_bar,
+            shields: s.last_model.as_ref().is_some_and(|m| m.shields_active),
+            fullscreen: s.is_fullscreen,
+        }
     };
 
     let mut pt = POINT {
@@ -1976,16 +2306,16 @@ fn show_main_menu(
 
     // SAFETY: The live parent window owns this client point.
     unsafe { ClientToScreen(hwnd, &raw mut pt) };
-    if let Some(ui_cmd) = main_menu::track(hwnd, pt, show_bm, shields_on) {
+    if let Some(ui_cmd) = main_menu::track(hwnd, pt, menu_state) {
         state_cell.borrow_mut().commands.push_back(ui_cmd);
     }
 }
 
-unsafe fn handle_wm_nccalcsize(hwnd: HWND, lparam: LPARAM) -> LRESULT {
+unsafe fn handle_wm_nccalcsize(hwnd: HWND, lparam: LPARAM, is_fullscreen: bool) -> LRESULT {
     // SAFETY: `lparam` points to `NCCALCSIZE_PARAMS` when `wparam != 0`.
     let params = unsafe { &mut *(lparam as *mut NCCALCSIZE_PARAMS) };
     // SAFETY: Querying maximized state and DPI on the owning thread.
-    if unsafe { IsZoomed(hwnd) } != 0 {
+    if !is_fullscreen && unsafe { IsZoomed(hwnd) } != 0 {
         let dpi = unsafe { GetDpiForWindow(hwnd) };
         let eff_dpi = if dpi == 0 { DEFAULT_DPI } else { dpi };
         let pad = unsafe { GetSystemMetricsForDpi(SM_CXPADDEDBORDER, eff_dpi) };
@@ -2056,7 +2386,7 @@ unsafe fn handle_wm_paint(hwnd: HWND, state_ptr: *const RefCell<SharedWindowStat
         let hdc = BeginPaint(hwnd, &raw mut ps);
         if !hdc.is_null() && !state_ptr.is_null() {
             let state = (*state_ptr).borrow();
-            if !state.strip_dc.is_null() {
+            if !state.is_fullscreen && !state.strip_dc.is_null() {
                 let w = to_i32(state.strip_width_px).unwrap_or(0);
                 let h = to_i32(state.strip_height_px).unwrap_or(0);
                 if state.chrome_scale_dpi == DEFAULT_DPI {
@@ -2082,18 +2412,25 @@ unsafe fn handle_wm_paint(hwnd: HWND, state_ptr: *const RefCell<SharedWindowStat
                         ChromeGeometry::compute(state.chrome_width(), state.show_bookmarks_bar);
                     let omni = geom.omnibox_rect;
                     let (left, top, right, bottom) = match state.focus.target() {
-                        FocusTarget::Tabs => {
-                            (1, 1, to_i32(state.chrome_width()).unwrap_or(1) - 1, 35)
-                        }
+                        FocusTarget::Tabs => (
+                            1,
+                            1,
+                            to_i32(state.chrome_width()).unwrap_or(1) - 1,
+                            to_i32(TAB_ROW_HEIGHT_PX.saturating_sub(1)).unwrap_or(37),
+                        ),
                         FocusTarget::Address => (
                             to_i32(omni.x1).unwrap_or(0),
                             to_i32(omni.y1).unwrap_or(0),
                             to_i32(omni.x2).unwrap_or(w - 1),
                             to_i32(omni.y2).unwrap_or(69),
                         ),
-                        FocusTarget::Bookmarks => {
-                            (1, 73, to_i32(state.chrome_width()).unwrap_or(1) - 1, 97)
-                        }
+                        FocusTarget::Bookmarks => (
+                            1,
+                            73,
+                            to_i32(state.chrome_width()).unwrap_or(1) - 1,
+                            to_i32(CHROME_WITH_BOOKMARKS_HEIGHT_PX.saturating_sub(1))
+                                .unwrap_or(105),
+                        ),
                         FocusTarget::Web => (0, 0, 0, 0),
                     };
                     let scale = |value: i32| {
@@ -2119,7 +2456,8 @@ unsafe fn handle_wm_paint(hwnd: HWND, state_ptr: *const RefCell<SharedWindowStat
                 }
             }
             if state.showing_native_home
-                && ps.rcPaint.bottom > to_i32(state.chrome_height()).unwrap_or(0)
+                && (state.is_fullscreen
+                    || ps.rcPaint.bottom > to_i32(state.chrome_height()).unwrap_or(0))
             {
                 paint_native_home_cpu(hdc, &state);
             }
@@ -2310,7 +2648,11 @@ unsafe extern "system" fn wnd_proc(
             }
             0
         }
-        WM_NCCALCSIZE if wparam != 0 => unsafe { handle_wm_nccalcsize(hwnd, lparam) },
+        WM_NCCALCSIZE if wparam != 0 => {
+            let is_fullscreen =
+                !state_ptr.is_null() && unsafe { (*state_ptr).borrow().is_fullscreen };
+            unsafe { handle_wm_nccalcsize(hwnd, lparam, is_fullscreen) }
+        }
         WM_NCHITTEST if !state_ptr.is_null() => {
             let sx = unpack_signed_coord(lparam);
             let sy = unpack_signed_coord(lparam >> 16);
@@ -2396,10 +2738,11 @@ fn paint_chrome_pixels(
     is_maximized: bool,
 ) {
     let w = i32::try_from(geom.width_px).unwrap_or(0);
-    canvas.fill_rect(0, 0, w, 36, colors::TAB_STRIP_BG);
+    let row1_h = i32::try_from(TAB_ROW_HEIGHT_PX).unwrap_or(38);
+    canvas.fill_rect(0, 0, w, row1_h, colors::TAB_STRIP_BG);
     canvas.fill_rect(
         0,
-        36,
+        row1_h,
         w,
         i32::try_from(geom.total_height_px).unwrap_or(72),
         colors::TOOLBAR_BG,
@@ -2447,7 +2790,7 @@ fn paint_tab_strip_tabs(
             (pill.x_px + 2) as f32,
             5.0,
             (pill.x_px.saturating_add(pill.width_px).saturating_sub(2)) as f32,
-            31.0,
+            (TAB_ROW_HEIGHT_PX - 5) as f32,
             6.0,
             color,
             235,
@@ -2475,7 +2818,7 @@ fn paint_tab_strip_tabs(
             plus_x1,
             4.0,
             plus_x2,
-            32.0,
+            (TAB_ROW_HEIGHT_PX - 4) as f32,
             ICON_BUTTON_RADIUS_PX,
             colors::WHITE,
             colors::HOVER_OVERLAY_ALPHA,
@@ -2484,7 +2827,7 @@ fn paint_tab_strip_tabs(
     icons::draw_plus(
         canvas,
         (plus_x1 + plus_x2) * 0.5,
-        18.0,
+        (TAB_ROW_HEIGHT_PX as f32) * 0.5,
         6.5,
         if hovered == Some(ChromeHover::NewTabButton) {
             colors::TEXT_PRIMARY
@@ -2546,27 +2889,29 @@ fn paint_tab_slot(
         );
     }
 
+    let center_y = (TAB_ROW_HEIGHT_PX as f32) * 0.5;
     if let Some(tab) = model.tabs.get(slot.tab_index) {
-        let fav_x = visual.x + if slot.is_pinned { 10 } else { 11 };
+        let fav_x = visual.x + if slot.is_pinned { 10 } else { 12 };
+        let fav_top = to_i32(TAB_ROW_HEIGHT_PX / 2).unwrap_or(19) - 8;
         if let Some(ref rgba) = tab.favicon_rgba_16x16 {
-            canvas.blit_rgba_16x16(fav_x, 10 + visual.y_offset, rgba);
+            canvas.blit_rgba_16x16(fav_x, fav_top + visual.y_offset, rgba);
         } else {
-            icons::draw_petal_favicon(canvas, (fav_x + 8) as f32, 18.0 + y, slot.is_active);
+            icons::draw_petal_favicon(canvas, (fav_x + 8) as f32, center_y + y, slot.is_active);
         }
 
         if !slot.is_pinned {
             if slot.audio_state != AudioState::Silent && slot.width_px >= 64 {
                 icons::draw_audio_badge(
                     canvas,
-                    x + 35.0,
-                    18.0 + y,
+                    x + 36.0,
+                    center_y + y,
                     slot.audio_state == AudioState::Muted,
                 );
             }
 
             if slot.width_px >= 48 {
-                let close_pos_x = x + (slot.width_px - 13) as f32;
-                let close_pos_y = 18.0 + y;
+                let close_pos_x = x + (slot.width_px - 18) as f32;
+                let close_pos_y = center_y + y;
                 let close_hovered = hovered == Some(ChromeHover::CloseTab(slot.tab_id));
                 if close_hovered {
                     canvas.fill_circle(
@@ -2609,12 +2954,13 @@ fn paint_window_controls(
         colors::TEXT_SECONDARY,
     );
 
+    let row1_h = i32::try_from(TAB_ROW_HEIGHT_PX).unwrap_or(38);
     if hovered == Some(ChromeHover::MinButton) {
         canvas.fill_rect(
             i32::try_from(geom.min_btn.x1).unwrap_or(0),
             0,
             i32::try_from(geom.min_btn.x2).unwrap_or(0),
-            36,
+            row1_h,
             0x001F_1F24,
         );
     }
@@ -2630,7 +2976,7 @@ fn paint_window_controls(
             i32::try_from(geom.max_btn.x1).unwrap_or(0),
             0,
             i32::try_from(geom.max_btn.x2).unwrap_or(0),
-            36,
+            row1_h,
             0x001F_1F24,
         );
     }
@@ -2648,7 +2994,7 @@ fn paint_window_controls(
             i32::try_from(geom.close_btn.x1).unwrap_or(0),
             0,
             i32::try_from(geom.close_btn.x2).unwrap_or(0),
-            36,
+            row1_h,
             colors::WINDOW_CLOSE_HOVER_FILL,
         );
     }
@@ -2864,8 +3210,8 @@ fn paint_bookmarks_row(
     );
     canvas.v_line(
         i32::try_from(geom.bookmarks_divider_x).unwrap_or(38),
-        77,
-        92,
+        79,
+        99,
         colors::BORDER_SUBTLE,
     );
 
@@ -2882,18 +3228,21 @@ fn paint_bookmarks_row(
                 colors::HOVER_OVERLAY_ALPHA,
             );
         }
-        let accent = model
-            .native_home
-            .pinned_tiles
-            .get(chip.tile_index)
-            .map_or(colors::ACCENT_INDIGO, |t| t.accent_rgb);
-        canvas.fill_circle(
-            (chip.rect.x1 + 11) as f32,
-            chip.rect.center_y() as f32,
-            4.5,
-            accent,
-            230,
-        );
+        let tile = model.native_home.pinned_tiles.get(chip.tile_index);
+        if let Some(rgba) = tile.and_then(|t| t.favicon_rgba_16x16.as_ref()) {
+            let fav_x = i32::try_from(chip.rect.x1.saturating_add(6)).unwrap_or(0);
+            let fav_y = i32::try_from(chip.rect.center_y().saturating_sub(8)).unwrap_or(0);
+            canvas.blit_rgba_16x16(fav_x, fav_y, rgba);
+        } else {
+            let accent = tile.map_or(colors::ACCENT_INDIGO, |t| t.accent_rgb);
+            canvas.fill_circle(
+                (chip.rect.x1 + 14) as f32,
+                chip.rect.center_y() as f32,
+                5.0,
+                accent,
+                230,
+            );
+        }
     }
 }
 
@@ -2914,7 +3263,11 @@ fn paint_hover_pill(canvas: &mut PixelCanvas<'_>, rect: theme::RectPx, is_hovere
 }
 
 fn paint_native_home_cpu(hdc: HDC, state: &SharedWindowState) {
-    let top = to_i32(state.chrome_height()).unwrap_or(72);
+    let top = if state.is_fullscreen {
+        0
+    } else {
+        to_i32(state.chrome_height()).unwrap_or(72)
+    };
     let w = to_i32(state.client_width_px).unwrap_or(800);
     let h = to_i32(state.client_height_px).unwrap_or(600);
     if h <= top {
@@ -2922,12 +3275,16 @@ fn paint_native_home_cpu(hdc: HDC, state: &SharedWindowState) {
     }
 
     fill_solid_rect(hdc, 0, top, w, h, color_from_u32(colors::NATIVE_HOME_BG));
-    let heading = if state.native_home_show_bookmarks {
+    let heading = if state.native_home_show_downloads {
+        "Petal Downloads (0 Blink Renderers)"
+    } else if state.native_home_show_bookmarks {
         "Petal Bookmarks (0 Blink Renderers)"
     } else {
         "Petal Home (0 Blink Renderers)"
     };
-    let branded = !state.native_home_show_bookmarks && branding::paint_home_logo(hdc, w, h, top);
+    let branded = !state.native_home_show_bookmarks
+        && !state.native_home_show_downloads
+        && branding::paint_home_logo(hdc, w, h, top);
     let old_font = if state.ui_font.is_null() {
         ptr::null_mut()
     } else {
@@ -2945,23 +3302,96 @@ fn paint_native_home_cpu(hdc: HDC, state: &SharedWindowState) {
             color_from_u32(colors::TEXT_PRIMARY),
         );
     }
-    let summary_top = if branded { top + 156 } else { top + 64 };
-    let summary = format!(
-        "Search: \"{}\" | Pinned Tiles: {}",
-        state.native_home_search, state.native_home_tile_count
-    );
-    draw_text_line(
-        hdc,
-        &summary,
-        32,
-        summary_top,
-        w - 32,
-        summary_top + 28,
-        color_from_u32(colors::TEXT_SECONDARY),
-    );
+    if state.native_home_show_downloads {
+        paint_native_downloads_cpu(hdc, state, top, w, h);
+    } else {
+        let summary_top = if branded { top + 156 } else { top + 64 };
+        let summary = format!(
+            "Search: \"{}\" | Pinned Tiles: {}",
+            state.native_home_search, state.native_home_tile_count
+        );
+        draw_text_line(
+            hdc,
+            &summary,
+            32,
+            summary_top,
+            w - 32,
+            summary_top + 28,
+            color_from_u32(colors::TEXT_SECONDARY),
+        );
+    }
     if !old_font.is_null() {
         // SAFETY: Restoring previous font on `hdc`.
         unsafe { SelectObject(hdc, old_font) };
+    }
+}
+
+fn paint_native_downloads_cpu(hdc: HDC, state: &SharedWindowState, top: i32, w: i32, h: i32) {
+    let count_text = if state.downloads.is_empty() {
+        "No downloads recorded yet.".to_owned()
+    } else {
+        format!(
+            "{} download(s) — Click a completed file to open",
+            state.downloads.len()
+        )
+    };
+    draw_text_line(
+        hdc,
+        &count_text,
+        32,
+        top + 64,
+        w - 32,
+        top + 92,
+        color_from_u32(colors::TEXT_SECONDARY),
+    );
+    let row_h = to_i32(scale_px_for_dpi(52, state.chrome_scale_dpi)).unwrap_or(52);
+    let mut row_y = top + to_i32(scale_px_for_dpi(104, state.chrome_scale_dpi)).unwrap_or(104);
+    for item in &state.downloads {
+        if row_y + row_h > h {
+            break;
+        }
+        fill_solid_rect(
+            hdc,
+            32,
+            row_y,
+            w - 32,
+            row_y + 1,
+            color_from_u32(colors::BORDER_SUBTLE),
+        );
+        draw_text_line(
+            hdc,
+            &item.filename,
+            32,
+            row_y + 6,
+            w - 32,
+            row_y + 28,
+            color_from_u32(colors::TEXT_PRIMARY),
+        );
+        let detail = format!(
+            "{}  ·  {}",
+            format_download_subtitle(item),
+            if item.url.is_empty() {
+                &item.target_path
+            } else {
+                &item.url
+            }
+        );
+        if !state.small_font.is_null() {
+            unsafe { SelectObject(hdc, state.small_font.cast()) };
+        }
+        draw_text_line(
+            hdc,
+            &detail,
+            32,
+            row_y + 28,
+            w - 32,
+            row_y + 48,
+            color_from_u32(colors::TEXT_SECONDARY),
+        );
+        if !state.ui_font.is_null() {
+            unsafe { SelectObject(hdc, state.ui_font.cast()) };
+        }
+        row_y += row_h;
     }
 }
 
@@ -3142,6 +3572,7 @@ mod tests {
             current_url_bookmarked: false,
             show_bookmarks_bar,
             showing_native_home,
+            fullscreen: false,
             native_home: NativeHomeModel::new(),
         }
     }
@@ -3168,6 +3599,10 @@ mod tests {
         assert_eq!(
             translate_accelerator(u16::from(b'L'), true, false, false, active),
             Some(UiCommand::FocusAddressBar)
+        );
+        assert_eq!(
+            translate_accelerator(u16::from(b'J'), true, false, false, active),
+            Some(UiCommand::OpenDownloads)
         );
         assert_eq!(
             translate_accelerator(u16::from(b'D'), true, false, false, active),
@@ -3212,6 +3647,10 @@ mod tests {
         assert_eq!(
             translate_accelerator(VK_F5, false, true, false, active),
             Some(UiCommand::Reload(ReloadMode::BypassingCache))
+        );
+        assert_eq!(
+            translate_accelerator(VK_F11, false, false, false, active),
+            Some(UiCommand::ToggleFullscreen)
         );
         assert_eq!(
             translate_accelerator(VK_F12, false, false, false, active),
@@ -3392,7 +3831,8 @@ mod tests {
         let mut win =
             Win32ChromeWindow::new_with_chrome_scale("Petal scale test", 1920, 720, false, 120)
                 .expect("create scaled window");
-        for (show_bookmarks, expected_height, buffer_height) in [(false, 90, 72), (true, 123, 98)] {
+        for (show_bookmarks, expected_height, buffer_height) in [(false, 90, 72), (true, 133, 106)]
+        {
             let model = sample_model(show_bookmarks, false);
             let layout = win.render(&model).expect("render scaled chrome");
             assert_eq!(win.content_bounds_px(show_bookmarks).1, expected_height);
@@ -3508,6 +3948,7 @@ mod tests {
             title: "Petal Docs".to_owned(),
             url: "https://petal.invalid/docs".to_owned(),
             accent_rgb: 0x6E_7B_F2,
+            favicon_rgba_16x16: None,
         });
 
         let layout = win.render(&model).expect("render obsidian chrome");
@@ -3536,7 +3977,7 @@ mod tests {
                 px_at(500, geom.omnibox_rect.y1 as usize - 1),
                 [0x12, 0x12, 0x15]
             );
-            assert_eq!(px_at(500, 97), [0x22, 0x22, 0x28]);
+            assert_eq!(px_at(500, 105), [0x22, 0x22, 0x28]);
 
             let omni_mid_x = geom.omnibox_rect.center_x() as usize;
             assert_eq!(
@@ -3613,7 +4054,6 @@ mod tests {
             geom.bookmark_star_btn.center_x(),
             geom.bookmark_star_btn.center_y(),
         );
-        click(geom.downloads_btn.center_x(), geom.downloads_btn.center_y());
         click(
             geom.bookmarks_apps_btn.center_x(),
             geom.bookmarks_apps_btn.center_y(),
@@ -3629,10 +4069,114 @@ mod tests {
                 UiCommand::GoForward,
                 UiCommand::Reload(ReloadMode::Normal),
                 UiCommand::ToggleBookmark,
-                UiCommand::OpenTaskManager,
                 UiCommand::OpenBookmarks,
                 UiCommand::Navigate("https://petal.invalid/docs".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn downloads_page_renders_and_click_dispatches_open_download() {
+        let mut win = Win32ChromeWindow::new("Petal Downloads Test", 960, 640, false)
+            .expect("hidden Win32ChromeWindow should create cleanly");
+        let mut model = sample_model(false, true);
+        model.native_home.show_downloads_view = true;
+        model.native_home.downloads = vec![crate::DownloadViewItem {
+            filename: "petal-setup.exe".to_owned(),
+            url: "https://petal.invalid/petal-setup.exe".to_owned(),
+            target_path: r"C:\Users\Test\Downloads\petal-setup.exe".to_owned(),
+            bytes_received: 1_048_576,
+            total_bytes: Some(1_048_576),
+            status_label: "Completed".to_owned(),
+            is_completed: true,
+        }];
+        win.render(&model).expect("render downloads view");
+        win.drain_commands();
+
+        queue_click(win.hwnd, &win.state, 100, 72 + 120);
+        assert_eq!(
+            win.drain_commands(),
+            vec![UiCommand::OpenDownload(
+                r"C:\Users\Test\Downloads\petal-setup.exe".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn win32_fullscreen_hides_chrome_expands_content_and_restores_placement() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+        let mut win = Win32ChromeWindow::new("Petal Fullscreen Test", 960, 640, false)
+            .expect("hidden Win32ChromeWindow should create cleanly");
+        win.render(&sample_model(false, false))
+            .expect("initial render");
+        win.drain_commands();
+
+        let mut initial_rect: RECT = unsafe { zeroed() };
+        assert_ne!(unsafe { GetWindowRect(win.hwnd, &raw mut initial_rect) }, 0);
+        assert_eq!(win.content_bounds_px(false), (0, 72, 960, 568));
+        assert!(!win.is_fullscreen());
+
+        win.set_fullscreen(true).expect("enter fullscreen");
+        assert!(win.is_fullscreen());
+        assert_eq!(unsafe { IsWindowVisible(win.hwnd) }, 0);
+
+        let mut fs_rect: RECT = unsafe { zeroed() };
+        assert_ne!(unsafe { GetWindowRect(win.hwnd, &raw mut fs_rect) }, 0);
+        let fs_w = u32::try_from(fs_rect.right - fs_rect.left).unwrap_or(0);
+        let fs_h = u32::try_from(fs_rect.bottom - fs_rect.top).unwrap_or(0);
+        assert_eq!(win.content_bounds_px(false), (0, 0, fs_w, fs_h));
+        assert_eq!(win.content_bounds_px(true), (0, 0, fs_w, fs_h));
+
+        let mut child_rect: RECT = unsafe { zeroed() };
+        assert_ne!(
+            unsafe { GetClientRect(win.content_hwnd, &raw mut child_rect) },
+            0
+        );
+        assert_eq!(
+            (
+                u32::try_from(child_rect.right).unwrap_or(0),
+                u32::try_from(child_rect.bottom).unwrap_or(0)
+            ),
+            (fs_w, fs_h)
+        );
+
+        // In fullscreen, top chrome area is pure HTCLIENT (no caption drag or resize borders)
+        // and clicks in the top strip are ignored.
+        let pack_lparam = |sx: i32, sy: i32| -> LPARAM {
+            let lx =
+                isize::try_from(i32::from(i16::try_from(sx).unwrap_or(0)) & 0xFFFF).unwrap_or(0);
+            let ly = isize::try_from(i32::from(i16::try_from(sy).unwrap_or(0)) & 0xFFFF)
+                .unwrap_or(0)
+                << 16;
+            lx | ly
+        };
+        let ht = unsafe {
+            SendMessageW(
+                win.hwnd,
+                WM_NCHITTEST,
+                0,
+                pack_lparam(fs_rect.left + 400, fs_rect.top + 16),
+            )
+        };
+        assert_eq!(ht, ht_lresult(HTCLIENT));
+        win.drain_commands();
+        queue_click(win.hwnd, &win.state, 120, 16);
+        assert!(win.drain_commands().is_empty());
+
+        // Exit fullscreen restores original dimensions and chrome offset.
+        win.set_fullscreen(false).expect("exit fullscreen");
+        assert!(!win.is_fullscreen());
+        assert_eq!(unsafe { IsWindowVisible(win.hwnd) }, 0);
+        let mut restored_rect: RECT = unsafe { zeroed() };
+        assert_ne!(
+            unsafe { GetWindowRect(win.hwnd, &raw mut restored_rect) },
+            0
+        );
+        assert_eq!(restored_rect.left, initial_rect.left);
+        assert_eq!(restored_rect.top, initial_rect.top);
+        assert_eq!(restored_rect.right, initial_rect.right);
+        assert_eq!(restored_rect.bottom, initial_rect.bottom);
+        assert_eq!(win.content_bounds_px(false).1, 72);
     }
 }

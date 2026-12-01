@@ -19,7 +19,7 @@ pub const NEW_TAB_BUTTON_WIDTH_PX: u32 = 32;
 const NEW_TAB_BUTTON_GAP_PX: u32 = 4;
 
 /// Height in pixels of the interactive tab row within the 72 px chrome strip.
-pub const TAB_ROW_HEIGHT_PX: u32 = 36;
+pub const TAB_ROW_HEIGHT_PX: u32 = 38;
 
 /// Visible tab slot emitted by [`VirtualizedTabStrip::compute_layout`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,7 +249,7 @@ impl VisibleTabSlot {
         let id = self.tab_id;
         Some(if self.is_pinned && y < 12 && relative_x < 12 {
             TabStripHit::PinToggle(id)
-        } else if !self.is_pinned && self.width_px >= 48 && relative_x >= self.width_px - 20 {
+        } else if !self.is_pinned && self.width_px >= 48 && relative_x >= self.width_px - 26 {
             TabStripHit::CloseButton(id)
         } else if !self.is_pinned
             && self.audio_state != AudioState::Silent

@@ -55,16 +55,16 @@ pub mod colors {
 }
 
 /// Height of Row 1 (frameless tab strip + CSD controls) in logical pixels.
-pub const TAB_STRIP_ROW_HEIGHT_PX: u32 = 36;
+pub const TAB_STRIP_ROW_HEIGHT_PX: u32 = 38;
 
 /// Height of Row 2 (navigation toolbar + omnibox) in logical pixels.
 pub const TOOLBAR_ROW_HEIGHT_PX: u32 = CHROME_STRIP_HEIGHT_PX - TAB_STRIP_ROW_HEIGHT_PX;
 
 /// Vertical margin inside Row 1 above and below floating pill tabs.
-pub const TAB_PILL_VERTICAL_MARGIN_PX: u32 = 2;
+pub const TAB_PILL_VERTICAL_MARGIN_PX: u32 = 1;
 
 /// Corner radius for floating pill tabs.
-pub const TAB_PILL_RADIUS_PX: f32 = 10.0;
+pub const TAB_PILL_RADIUS_PX: f32 = 14.0;
 
 /// Corner radius for the omnibox pill.
 pub const OMNIBOX_RADIUS_PX: f32 = 11.0;
@@ -200,7 +200,7 @@ impl ChromeGeometry {
         let tab_list_btn = RectPx::new(chev_x1, 2, chev_x2, TAB_STRIP_ROW_HEIGHT_PX - 2);
 
         // Row 2 left navigation controls.
-        let btn_y1 = TAB_STRIP_ROW_HEIGHT_PX + 2;
+        let btn_y1 = TAB_STRIP_ROW_HEIGHT_PX + 1;
         let btn_y2 = btn_y1 + ICON_BTN_SIZE_PX;
         let nav_button = |column| {
             let x = 8 + column * (ICON_BTN_SIZE_PX + 4);
@@ -223,7 +223,7 @@ impl ChromeGeometry {
         // Row 2 center omnibox (flex-grow between star and right utility cluster).
         let omnibox_x1 = (bookmark_star_btn.x2 + 6).min(dl_x1.saturating_sub(68));
         let omnibox_x2 = dl_x1.saturating_sub(8).max(omnibox_x1.saturating_add(64));
-        let omnibox_rect = RectPx::new(omnibox_x1, btn_y1 - 1, omnibox_x2, btn_y2 + 1);
+        let omnibox_rect = RectPx::new(omnibox_x1, btn_y1, omnibox_x2, btn_y2);
         let omnibox_left_icon_rect = RectPx::new(
             omnibox_x1.saturating_add(2),
             btn_y1,
@@ -232,10 +232,10 @@ impl ChromeGeometry {
         );
         let edit_x1 = omnibox_left_icon_rect.x2.saturating_add(2);
         let edit_x2 = omnibox_x2.saturating_sub(10);
-        let omnibox_edit_rect = RectPx::new(edit_x1, btn_y1 + 5, edit_x2, btn_y2 - 5);
+        let omnibox_edit_rect = RectPx::new(edit_x1, btn_y1 + 2, edit_x2, btn_y2 - 2);
 
         // Row 3 bookmarks bar controls.
-        let bookmarks_apps_btn = RectPx::new(8, 73, 40, 97);
+        let bookmarks_apps_btn = RectPx::new(8, 73, 40, 105);
         let bookmarks_divider_x = 46;
 
         Self {
@@ -270,15 +270,15 @@ impl ChromeGeometry {
                 break;
             }
             let char_count = u32::try_from(tile.title.chars().count()).unwrap_or(20);
-            let est_width = char_count.saturating_mul(7).saturating_add(30);
-            let chip_w = est_width.clamp(68, 156);
+            let est_width = char_count.saturating_mul(7).saturating_add(34);
+            let chip_w = est_width.clamp(72, 164);
             let chip_x2 = cursor_x.saturating_add(chip_w).min(max_right);
             if chip_x2.saturating_sub(cursor_x) < 44 {
                 break;
             }
             out.push(BookmarkChipSlot {
                 tile_index: idx,
-                rect: RectPx::new(cursor_x, 73, chip_x2, 97),
+                rect: RectPx::new(cursor_x, 75, chip_x2, 103),
             });
             cursor_x = chip_x2.saturating_add(4);
         }

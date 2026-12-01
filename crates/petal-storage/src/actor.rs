@@ -16,7 +16,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use petal_core::{
-    BookmarkRecord, HistoryRecord, StorageBackend, StorageError, ThreadAffinityGuard,
+    BookmarkRecord, DownloadRecord, HistoryRecord, StorageBackend, StorageError,
+    ThreadAffinityGuard,
 };
 use rusqlite::{Connection, OpenFlags, params};
 
@@ -52,6 +53,8 @@ pub enum StorageWriteOp {
     },
     /// Record a history visit (increments `visit_count` on duplicate URL and queues FTS update).
     RecordVisit(HistoryRecord),
+    /// Insert or update a local download history record (normal profile only).
+    UpsertDownload(DownloadRecord),
     /// Persist a serialized session payload locally under `slot_key`.
     SaveSession {
         /// Stable slot identifier (e.g., `"last_session"`).
@@ -84,6 +87,7 @@ enum StorageReadOp {
     TrimIdle,
     ListBookmarks,
     RecentHistory { limit: usize },
+    ListDownloads { limit: usize },
     SearchOmnibox { query: String, limit: usize },
     LoadSession { slot_key: String },
     GetMetadata { key: String },
@@ -96,6 +100,7 @@ enum StorageReadResult {
     Pragmas(PragmaAuditReport),
     Bookmarks(Vec<BookmarkRecord>),
     History(Vec<HistoryRecord>),
+    Downloads(Vec<DownloadRecord>),
     Omnibox(Vec<OmniboxMatch>),
     OptionalString(Option<String>),
     Count(usize),
@@ -284,6 +289,14 @@ impl StorageHandle {
         match self.read(StorageReadOp::RecentHistory { limit })? {
             StorageReadResult::History(list) => Ok(list),
             _ => Err(StorageError::Io("unexpected history reply".to_owned())),
+        }
+    }
+
+    /// Returns recent download records ordered newest first.
+    pub fn list_downloads(&self, limit: usize) -> Result<Vec<DownloadRecord>, StorageError> {
+        match self.read(StorageReadOp::ListDownloads { limit })? {
+            StorageReadResult::Downloads(list) => Ok(list),
+            _ => Err(StorageError::Io("unexpected downloads reply".to_owned())),
         }
     }
 
@@ -738,7 +751,46 @@ fn apply_write_op(tx: &rusqlite::Transaction<'_>, op: StorageWriteOp) -> Result<
             )
             .map_err(|err| StorageError::Io(format!("set metadata failed: {err}")))?;
         }
+        StorageWriteOp::UpsertDownload(record) => upsert_download(tx, &record)?,
     }
+    Ok(())
+}
+
+fn upsert_download(
+    tx: &rusqlite::Transaction<'_>,
+    record: &DownloadRecord,
+) -> Result<(), StorageError> {
+    let bytes_received = i64::try_from(record.bytes_received).unwrap_or(i64::MAX);
+    let total_bytes = record
+        .total_bytes
+        .map(|total| i64::try_from(total).unwrap_or(i64::MAX));
+    tx.execute(
+        "INSERT INTO downloads (
+            url, filename, target_path, mime_type,
+            bytes_received, total_bytes, state,
+            started_at_secs, completed_at_secs
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(target_path) DO UPDATE SET
+            url = excluded.url,
+            filename = excluded.filename,
+            mime_type = excluded.mime_type,
+            bytes_received = excluded.bytes_received,
+            total_bytes = excluded.total_bytes,
+            state = excluded.state,
+            completed_at_secs = excluded.completed_at_secs;",
+        params![
+            record.url,
+            record.filename,
+            record.target_path,
+            record.mime_type,
+            bytes_received,
+            total_bytes,
+            record.state,
+            record.started_at_secs,
+            record.completed_at_secs,
+        ],
+    )
+    .map_err(|err| StorageError::Io(format!("upsert download failed: {err}")))?;
     Ok(())
 }
 
@@ -781,6 +833,10 @@ fn handle_read(conn: &Connection, op: StorageReadOp) -> Result<StorageReadResult
                 );
             }
             Ok(StorageReadResult::History(out))
+        }
+        StorageReadOp::ListDownloads { limit } => {
+            let out = query_recent_downloads(conn, limit)?;
+            Ok(StorageReadResult::Downloads(out))
         }
         StorageReadOp::SearchOmnibox { query, limit } => {
             let matches = query_omnibox_prefix(conn, &query, limit)?;
@@ -825,6 +881,47 @@ fn handle_read(conn: &Connection, op: StorageReadOp) -> Result<StorageReadResult
             Ok(StorageReadResult::Text(export_bookmarks_json(&list)))
         }
     }
+}
+
+fn query_recent_downloads(
+    conn: &Connection,
+    limit: usize,
+) -> Result<Vec<DownloadRecord>, StorageError> {
+    let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(200);
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT id, url, filename, target_path, mime_type,
+                    bytes_received, total_bytes, state,
+                    started_at_secs, completed_at_secs
+             FROM downloads
+             ORDER BY started_at_secs DESC, id DESC
+             LIMIT ?1;",
+        )
+        .map_err(|err| StorageError::Io(format!("list downloads prepare failed: {err}")))?;
+    let rows = stmt
+        .query_map(params![limit_i64], |row| {
+            let bytes_received: i64 = row.get(5)?;
+            let total_bytes: Option<i64> = row.get(6)?;
+            Ok(DownloadRecord {
+                id: row.get(0)?,
+                url: row.get(1)?,
+                filename: row.get(2)?,
+                target_path: row.get(3)?,
+                mime_type: row.get(4)?,
+                bytes_received: u64::try_from(bytes_received.max(0)).unwrap_or(0),
+                total_bytes: total_bytes
+                    .and_then(|v| (v >= 0).then(|| u64::try_from(v).unwrap_or(0))),
+                state: row.get(7)?,
+                started_at_secs: row.get(8)?,
+                completed_at_secs: row.get(9)?,
+            })
+        })
+        .map_err(|err| StorageError::Io(format!("list downloads query failed: {err}")))?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item.map_err(|err| StorageError::Io(format!("download row decode: {err}")))?);
+    }
+    Ok(out)
 }
 
 fn query_all_bookmarks(conn: &Connection) -> Result<Vec<BookmarkRecord>, StorageError> {

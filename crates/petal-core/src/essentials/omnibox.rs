@@ -306,6 +306,7 @@ impl<P: OmniboxFtsProvider> OmniboxEngine<P> {
         let (target, display_url) = match lower {
             "petal://home" => (NavigationTarget::NativeHome, "petal://home"),
             "petal://bookmarks" => (NavigationTarget::NativeBookmarks, "petal://bookmarks"),
+            "petal://downloads" => (NavigationTarget::NativeDownloads, "petal://downloads"),
             _ => return None,
         };
 

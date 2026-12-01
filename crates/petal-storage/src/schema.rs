@@ -46,6 +46,21 @@ CREATE TABLE IF NOT EXISTS site_permissions (
     PRIMARY KEY (origin, permission)
 );
 
+CREATE TABLE IF NOT EXISTS downloads (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    url TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    target_path TEXT NOT NULL UNIQUE,
+    mime_type TEXT NOT NULL DEFAULT '',
+    bytes_received INTEGER NOT NULL DEFAULT 0,
+    total_bytes INTEGER,
+    state TEXT NOT NULL,
+    started_at_secs INTEGER NOT NULL,
+    completed_at_secs INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_downloads_started_at ON downloads(started_at_secs DESC, id DESC);
+
 -- Staging queue enabling incremental omnibox_fts updates during idle ticks so
 -- active browsing writes remain O(1) inside the 500 ms WAL transaction batch.
 CREATE TABLE IF NOT EXISTS omnibox_fts_pending (

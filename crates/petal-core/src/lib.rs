@@ -69,8 +69,8 @@ pub use thread_affinity::{
     ThreadAffine, ThreadAffineArena, ThreadAffinityError, ThreadAffinityGuard,
 };
 pub use traits::{
-    BookmarkRecord, ChromeSurface, ChromeView, FilterAction, FilterEngine, FilterRequest,
-    HistoryRecord, StorageBackend, StorageError,
+    BookmarkRecord, ChromeSurface, ChromeView, DownloadRecord, FilterAction, FilterEngine,
+    FilterRequest, HistoryRecord, StorageBackend, StorageError,
 };
 pub use updater::{
     DELTA_PATCH_MAGIC, DELTA_PATCH_VERSION, SignedDeltaUpdater, SignedUpdateManifest,

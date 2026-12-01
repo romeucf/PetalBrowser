@@ -178,6 +178,8 @@ pub enum KeyCode {
     RightBracket,
     /// Function key `F5`.
     F5,
+    /// Function key `F11`.
+    F11,
     /// Function key `F12`.
     F12,
     /// `Tab` key.
@@ -253,6 +255,8 @@ pub enum BrowserAction {
     ShowDownloads,
     /// Toggle mute on the active tab (`Ctrl+M` / `Cmd+M`).
     MuteTab,
+    /// Toggle full-screen window mode (`F11` / `Ctrl+Cmd+F`).
+    ToggleFullscreen,
     /// Switch directly to tab index `1..=9` (`Ctrl+1..=9` / `Cmd+1..=9`).
     SwitchToTab(u8),
 }
@@ -392,6 +396,10 @@ impl ShortcutMapper {
         match os {
             TargetOs::Windows | TargetOs::Linux => {
                 bindings.push((
+                    KeyChord::new(Modifiers::none(), KeyCode::F11),
+                    BrowserAction::ToggleFullscreen,
+                ));
+                bindings.push((
                     KeyChord::new(Modifiers::ctrl_shift(), KeyCode::I),
                     BrowserAction::ToggleDevTools,
                 ));
@@ -405,6 +413,18 @@ impl ShortcutMapper {
                 ));
             }
             TargetOs::MacOs => {
+                bindings.push((
+                    KeyChord::new(
+                        Modifiers {
+                            ctrl: true,
+                            meta: true,
+                            alt: false,
+                            shift: false,
+                        },
+                        KeyCode::F,
+                    ),
+                    BrowserAction::ToggleFullscreen,
+                ));
                 bindings.push((
                     KeyChord::new(
                         Modifiers {
@@ -532,6 +552,22 @@ mod tests {
             Some(BrowserAction::NavigateForward)
         );
 
+        assert_eq!(
+            win.resolve(KeyChord::new(Modifiers::none(), KeyCode::F11)),
+            Some(BrowserAction::ToggleFullscreen)
+        );
+        assert_eq!(
+            mac.resolve(KeyChord::new(
+                Modifiers {
+                    ctrl: true,
+                    meta: true,
+                    alt: false,
+                    shift: false,
+                },
+                KeyCode::F,
+            )),
+            Some(BrowserAction::ToggleFullscreen)
+        );
         assert_eq!(
             win.resolve(KeyChord::new(Modifiers::none(), KeyCode::F12)),
             Some(BrowserAction::ToggleDevTools)

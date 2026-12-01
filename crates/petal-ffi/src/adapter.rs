@@ -1017,6 +1017,7 @@ fn split_navigation_target(target: &NavigationTarget) -> (FfiNavigationKind, Str
     match target {
         NavigationTarget::NativeHome => (FfiNavigationKind::NativeHome, String::new()),
         NavigationTarget::NativeBookmarks => (FfiNavigationKind::NativeBookmarks, String::new()),
+        NavigationTarget::NativeDownloads => (FfiNavigationKind::NativeDownloads, String::new()),
         NavigationTarget::Url(url) => (FfiNavigationKind::WebUrl, url.clone()),
     }
 }
@@ -1024,6 +1025,7 @@ fn split_navigation_target(target: &NavigationTarget) -> (FfiNavigationKind, Str
 fn combine_navigation_target(kind: FfiNavigationKind, url: String) -> NavigationTarget {
     match kind {
         FfiNavigationKind::NativeBookmarks => NavigationTarget::NativeBookmarks,
+        FfiNavigationKind::NativeDownloads => NavigationTarget::NativeDownloads,
         FfiNavigationKind::WebUrl => NavigationTarget::Url(url),
         _ => NavigationTarget::NativeHome,
     }
@@ -1172,6 +1174,10 @@ fn convert_ffi_event(ev: &FfiEngineEvent) -> Option<EngineEvent> {
         FfiEventKind::ChromeFocusRequested => Some(EngineEvent::ChromeFocusRequested {
             tab: TabId::new(ev.tab_id),
             reverse: ev.focus_through_tab.then_some(ev.flag),
+        }),
+        FfiEventKind::FullscreenChanged => Some(EngineEvent::FullscreenChanged {
+            tab: TabId::new(ev.tab_id),
+            fullscreen: ev.flag,
         }),
         FfiEventKind::ExtensionWorkerTerminated => Some(EngineEvent::ExtensionWorkerTerminated {
             extension_id: ev.text_primary.clone(),

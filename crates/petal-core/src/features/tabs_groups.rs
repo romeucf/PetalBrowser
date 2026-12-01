@@ -516,6 +516,7 @@ impl TabManager {
                     NavigationTarget::Url(url) => url.to_ascii_lowercase().contains(&needle),
                     NavigationTarget::NativeHome => "petal://home".contains(&needle),
                     NavigationTarget::NativeBookmarks => "petal://bookmarks".contains(&needle),
+                    NavigationTarget::NativeDownloads => "petal://downloads".contains(&needle),
                 };
                 title_matches || url_matches
             })

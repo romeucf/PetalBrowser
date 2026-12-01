@@ -421,22 +421,75 @@ impl<'a> PixelCanvas<'a> {
         }
     }
 
-    /// Alpha-blends a 16x16 `RGBA8` favicon buffer (`1024` bytes) at `(dst_x, dst_y)`.
+    /// Alpha-blends a 16x16 `RGBA8` favicon buffer (`1024` bytes) at `(dst_x, dst_y)`
+    /// using premultiplied-alpha bilinear filtering when scaled.
     pub fn blit_rgba_16x16(&mut self, dst_x: i32, dst_y: i32, rgba: &[u8; 1024]) {
         let left = (dst_x as f32 * self.scale).round() as i32;
         let top = (dst_y as f32 * self.scale + self.y_offset).round() as i32;
-        let side = (16.0 * self.scale).round() as i32;
+        let side = (16.0 * self.scale).round().max(1.0) as i32;
+        if side == 16 {
+            for row in 0..16 {
+                for col in 0..16 {
+                    let src_idx = ((row * 16 + col) * 4) as usize;
+                    self.blend_pixel(
+                        left + col,
+                        top + row,
+                        rgba[src_idx],
+                        rgba[src_idx + 1],
+                        rgba[src_idx + 2],
+                        rgba[src_idx + 3],
+                    );
+                }
+            }
+            return;
+        }
+        let inv_scale = 16.0 / (side as f32);
+        let texel = |tx: i32, ty: i32| -> (f32, f32, f32, f32) {
+            let idx = ((ty * 16 + tx) * 4) as usize;
+            let a = f32::from(rgba[idx + 3]) / 255.0;
+            (
+                f32::from(rgba[idx]) * a,
+                f32::from(rgba[idx + 1]) * a,
+                f32::from(rgba[idx + 2]) * a,
+                a,
+            )
+        };
         for row in 0..side {
+            let sy = ((row as f32 + 0.5) * inv_scale - 0.5).clamp(0.0, 15.0);
+            let y0 = sy.floor() as i32;
+            let y1 = (y0 + 1).min(15);
+            let fy = sy - (y0 as f32);
             for col in 0..side {
-                let src_idx = ((row * 16 / side * 16 + col * 16 / side) * 4) as usize;
-                self.blend_pixel(
-                    left + col,
-                    top + row,
-                    rgba[src_idx],
-                    rgba[src_idx + 1],
-                    rgba[src_idx + 2],
-                    rgba[src_idx + 3],
-                );
+                let sx = ((col as f32 + 0.5) * inv_scale - 0.5).clamp(0.0, 15.0);
+                let x0 = sx.floor() as i32;
+                let x1 = (x0 + 1).min(15);
+                let fx = sx - (x0 as f32);
+
+                let (r00, g00, b00, a00) = texel(x0, y0);
+                let (r10, g10, b10, a10) = texel(x1, y0);
+                let (r01, g01, b01, a01) = texel(x0, y1);
+                let (r11, g11, b11, a11) = texel(x1, y1);
+
+                let w00 = (1.0 - fx) * (1.0 - fy);
+                let w10 = fx * (1.0 - fy);
+                let w01 = (1.0 - fx) * fy;
+                let w11 = fx * fy;
+
+                let pr = r00 * w00 + r10 * w10 + r01 * w01 + r11 * w11;
+                let pg = g00 * w00 + g10 * w10 + g01 * w01 + g11 * w11;
+                let pb = b00 * w00 + b10 * w10 + b01 * w01 + b11 * w11;
+                let pa = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
+                if pa > 0.0 {
+                    let inv_a = 1.0 / pa;
+                    self.blend_pixel(
+                        left + col,
+                        top + row,
+                        (pr * inv_a).round().clamp(0.0, 255.0) as u8,
+                        (pg * inv_a).round().clamp(0.0, 255.0) as u8,
+                        (pb * inv_a).round().clamp(0.0, 255.0) as u8,
+                        (pa * 255.0).round().clamp(0.0, 255.0) as u8,
+                    );
+                }
             }
         }
     }

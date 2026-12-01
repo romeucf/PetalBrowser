@@ -66,6 +66,7 @@ pub struct SlintCpuChrome {
     surface_id: u64,
     width_px: u32,
     height_px: u32,
+    is_fullscreen: bool,
     strip_height_px: u32,
     window: Rc<MinimalSoftwareWindow>,
     component: PetalChromeWindow,
@@ -119,6 +120,7 @@ impl SlintCpuChrome {
             surface_id,
             width_px,
             height_px,
+            is_fullscreen: false,
             strip_height_px,
             window,
             component,
@@ -290,6 +292,9 @@ impl NativeWindowChrome for SlintCpuChrome {
 
     fn content_bounds_px(&self, show_bookmarks_bar: bool) -> (u32, u32, u32, u32) {
         self.guard.assert_same_thread();
+        if self.is_fullscreen {
+            return (0, 0, self.width_px, self.height_px);
+        }
         let chrome_h = if show_bookmarks_bar {
             CHROME_WITH_BOOKMARKS_HEIGHT_PX
         } else {
@@ -301,6 +306,17 @@ impl NativeWindowChrome for SlintCpuChrome {
             self.width_px,
             self.height_px.saturating_sub(chrome_h),
         )
+    }
+
+    fn set_fullscreen(&mut self, fullscreen: bool) -> Result<(), UiError> {
+        self.guard.assert_same_thread();
+        self.is_fullscreen = fullscreen;
+        Ok(())
+    }
+
+    fn is_fullscreen(&self) -> bool {
+        self.guard.assert_same_thread();
+        self.is_fullscreen
     }
 
     fn framebuffer_bytes(&self) -> usize {
@@ -442,7 +458,7 @@ mod tests {
         );
         assert_eq!(chrome.framebuffer_bytes(), 1920 * 72 * 4);
         assert_eq!(chrome.content_bounds_px(false), (0, 72, 1920, 1008));
-        assert_eq!(chrome.content_bounds_px(true), (0, 98, 1920, 982));
+        assert_eq!(chrome.content_bounds_px(true), (0, 106, 1920, 974));
 
         let layout = chrome
             .render(&sample_model(false))
@@ -450,11 +466,11 @@ mod tests {
         assert_eq!(layout.visible_tabs.len(), 2);
         assert!(chrome.pixels().iter().any(|p| p.alpha > 0));
 
-        // Toggling bookmarks bar resizes strip buffer to 98px height.
+        // Toggling bookmarks bar resizes strip buffer to 106px height.
         chrome
             .render(&sample_model(true))
-            .expect("render 98px strip");
-        assert_eq!(chrome.framebuffer_bytes(), 1920 * 98 * 4);
+            .expect("render 106px strip");
+        assert_eq!(chrome.framebuffer_bytes(), 1920 * 106 * 4);
         assert!(chrome.drain_commands().is_empty());
     }
 }

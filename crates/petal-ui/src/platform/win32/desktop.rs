@@ -14,20 +14,26 @@ use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     UI::{
         Input::KeyboardAndMouse::{
-            GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_SHIFT,
+            GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_SHIFT,
         },
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
             CreateWindowExW, DispatchMessageW, ES_AUTOHSCROLL, GetClientRect, GetMessageW,
             GetParent, GetWindowTextLengthW, GetWindowTextW, MSG, MoveWindow, PostMessageW,
-            SendMessageW, SetWindowTextW, TranslateMessage, WM_CHAR, WM_KEYDOWN, WM_PASTE,
-            WM_SETFONT, WM_SYSKEYDOWN, WS_CHILD, WS_VISIBLE,
+            SendMessageW, SetWindowTextW, TranslateMessage, WM_CAPTURECHANGED, WM_CHAR, WM_KEYDOWN,
+            WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_PASTE, WM_SETFONT, WM_SYSKEYDOWN,
+            WS_CHILD, WS_VISIBLE,
         },
     },
 };
 
+const EM_GETSEL: u32 = 0x00B0;
 const EM_SETSEL: u32 = 0x00B1;
 const EM_SETCUEBANNER: u32 = 0x1501;
+
+thread_local! {
+    static SELECT_ALL_ON_LBUTTONUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
@@ -154,10 +160,28 @@ impl DesktopChrome {
     }
     /// Moves focus to the address editor and selects its contents.
     pub fn focus_address(&self) {
+        if self.window.is_fullscreen() {
+            unsafe {
+                SetFocus(self.window.hwnd);
+            }
+            return;
+        }
         unsafe {
             SetFocus(self.edit);
             SendMessageW(self.edit, EM_SETSEL, 0, -1);
         }
+    }
+    /// Toggles borderless full-screen mode on the underlying Win32 window.
+    pub fn set_fullscreen(&mut self, fullscreen: bool) -> Result<(), UiError> {
+        self.window.set_fullscreen(fullscreen)?;
+        if !fullscreen {
+            self.resize()?;
+        }
+        Ok(())
+    }
+    /// Returns whether the window is currently in borderless full-screen mode.
+    pub fn is_fullscreen(&self) -> bool {
+        self.window.is_fullscreen()
     }
     /// Updates the editor only when the displayed navigation changes.
     pub fn set_address(&mut self, value: &str) {
@@ -210,6 +234,14 @@ impl DesktopChrome {
         let mut r: RECT = unsafe { std::mem::zeroed() };
         unsafe {
             GetClientRect(self.window.hwnd, &raw mut r);
+        }
+        if self.window.is_fullscreen() {
+            if r.right <= 0 || r.bottom <= 0 {
+                return Ok(());
+            }
+            return self
+                .window
+                .set_viewport_size(r.right.unsigned_abs(), r.bottom.unsigned_abs());
         }
         if r.right <= 0
             || r.bottom
@@ -291,6 +323,32 @@ unsafe extern "system" fn address_proc(
     _: usize,
     state_ptr: usize,
 ) -> LRESULT {
+    if message == WM_LBUTTONDOWN {
+        let was_focused = unsafe { GetFocus() == edit };
+        SELECT_ALL_ON_LBUTTONUP.set(!was_focused);
+        return unsafe { DefSubclassProc(edit, message, key, flags) };
+    }
+    if message == WM_LBUTTONUP {
+        let result = unsafe { DefSubclassProc(edit, message, key, flags) };
+        if SELECT_ALL_ON_LBUTTONUP.replace(false) {
+            let (mut start, mut end) = (0_u32, 0_u32);
+            unsafe {
+                SendMessageW(
+                    edit,
+                    EM_GETSEL,
+                    (&raw mut start) as usize,
+                    (&raw mut end) as isize,
+                );
+                if start == end {
+                    SendMessageW(edit, EM_SETSEL, 0, -1);
+                }
+            }
+        }
+        return result;
+    }
+    if matches!(message, WM_CAPTURECHANGED | WM_KILLFOCUS) {
+        SELECT_ALL_ON_LBUTTONUP.set(false);
+    }
     if message == WM_KEYDOWN && key == 13 {
         // SAFETY: The subclass is removed before the owning window releases this Rc.
         unsafe {

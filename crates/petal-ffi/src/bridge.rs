@@ -81,6 +81,8 @@ pub mod ffi {
         NativeBookmarks = 1,
         /// Web URL routed through `//content` and `CreateURLLoaderThrottles`.
         WebUrl = 2,
+        /// Native CPU-rendered Downloads surface (0 Blink renderers).
+        NativeDownloads = 3,
     }
 
     /// Result returned from Rust to `ContentBrowserClient::CreateURLLoaderThrottles`.
@@ -145,6 +147,8 @@ pub mod ffi {
         FindReply = 12,
         /// DOM traversal or a pane shortcut handed focus to native chrome.
         ChromeFocusRequested = 13,
+        /// A tab entered or exited HTML5 full-screen mode.
+        FullscreenChanged = 14,
     }
 
     /// Read-only snapshot of effective runtime configuration applied inside C++ `PetalHostBridge`.

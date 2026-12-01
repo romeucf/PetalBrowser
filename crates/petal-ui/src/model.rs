@@ -12,7 +12,7 @@ use crate::native_home::NativeHomeModel;
 pub const CHROME_STRIP_HEIGHT_PX: u32 = 72;
 
 /// Height in pixels of the optional bookmarks bar beneath the top chrome strip.
-pub const BOOKMARKS_BAR_HEIGHT_PX: u32 = 26;
+pub const BOOKMARKS_BAR_HEIGHT_PX: u32 = 34;
 
 /// Combined height in pixels when both the top chrome strip and bookmarks bar are visible.
 pub const CHROME_WITH_BOOKMARKS_HEIGHT_PX: u32 = CHROME_STRIP_HEIGHT_PX + BOOKMARKS_BAR_HEIGHT_PX;
@@ -127,6 +127,8 @@ pub struct ChromeViewModel {
     pub show_bookmarks_bar: bool,
     /// Whether the native zero-renderer Home surface is currently shown.
     pub showing_native_home: bool,
+    /// Whether the window is currently in borderless full-screen mode.
+    pub fullscreen: bool,
     /// State for the native zero-renderer Home and Bookmarks surfaces.
     pub native_home: NativeHomeModel,
 }
@@ -219,6 +221,8 @@ pub enum UiCommand {
     ToggleDevTools,
     /// Toggle keep-active exemption for the specified tab.
     ToggleKeepActive(TabId),
+    /// Toggle borderless full-screen window mode (`F11`).
+    ToggleFullscreen,
     /// Toggle visibility of the 26 px bookmarks bar.
     ToggleBookmarksBar,
     /// Toggle bookmark status for the active tab's URL.
@@ -227,6 +231,10 @@ pub enum UiCommand {
     OpenTaskManager,
     /// Open the native zero-renderer Bookmarks surface.
     OpenBookmarks,
+    /// Open the native zero-renderer Downloads history surface (`Ctrl+J`).
+    OpenDownloads,
+    /// Open a downloaded file at the given local path.
+    OpenDownload(String),
     /// Trigger page translation for the active tab.
     TranslatePage,
 }

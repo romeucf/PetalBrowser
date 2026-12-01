@@ -1,13 +1,20 @@
+use crate::adapter::{DownloadNotice, PageEvent};
+use petal_core::{TabId, features::DownloadState};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::{Once, mpsc},
+    sync::{
+        Once,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
 };
 use webview2_com::{
-    AddScriptToExecuteOnDocumentCreatedCompletedHandler, CoreWebView2EnvironmentOptions,
-    DownloadStartingEventHandler,
+    AddScriptToExecuteOnDocumentCreatedCompletedHandler, BytesReceivedChangedEventHandler,
+    CoreWebView2EnvironmentOptions, DownloadStartingEventHandler,
     Microsoft::Web::WebView2::Win32::{
-        COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
+        COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+        COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
         COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
         COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CAMERA,
         COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, ICoreWebView2, ICoreWebView2_3, ICoreWebView2_4,
@@ -15,10 +22,47 @@ use webview2_com::{
         ICoreWebView2EnvironmentOptions, ICoreWebView2EnvironmentOptions6, ICoreWebView2Settings3,
         ICoreWebView2Settings4, ICoreWebView2Settings6,
     },
-    PermissionRequestedEventHandler, ScreenCaptureStartingEventHandler, TrySuspendCompletedHandler,
-    WebMessageReceivedEventHandler, take_pwstr, wait_with_pump,
+    PermissionRequestedEventHandler, ScreenCaptureStartingEventHandler, StateChangedEventHandler,
+    TrySuspendCompletedHandler, WebMessageReceivedEventHandler, take_pwstr, wait_with_pump,
 };
 use windows::core::{BOOL, HSTRING, Interface, PWSTR, Result};
+
+static NEXT_DOWNLOAD_ID: AtomicU64 = AtomicU64::new(1);
+
+unsafe fn download_notice(
+    tab: TabId,
+    download_id: u64,
+    op: &ICoreWebView2DownloadOperation,
+    url: &str,
+    target_path: &str,
+    mime_type: &str,
+) -> DownloadNotice {
+    let mut received = 0_i64;
+    let mut total = 0_i64;
+    let mut raw_state = COREWEBVIEW2_DOWNLOAD_STATE::default();
+    unsafe {
+        let _ = op.BytesReceived(&raw mut received);
+        let _ = op.TotalBytesToReceive(&raw mut total);
+        let _ = op.State(&raw mut raw_state);
+    }
+    let state = if raw_state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+        DownloadState::Completed
+    } else if raw_state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
+        DownloadState::Cancelled
+    } else {
+        DownloadState::InProgress
+    };
+    DownloadNotice {
+        tab,
+        download_id,
+        url: url.to_owned(),
+        target_path: target_path.to_owned(),
+        mime_type: mime_type.to_owned(),
+        bytes_received: u64::try_from(received.max(0)).unwrap_or(0),
+        total_bytes: (total > 0).then(|| u64::try_from(total).unwrap_or(0)),
+        state,
+    }
+}
 
 pub(super) fn options() -> Result<ICoreWebView2EnvironmentOptions> {
     let opts: ICoreWebView2EnvironmentOptions = CoreWebView2EnvironmentOptions::default().into();
@@ -93,9 +137,13 @@ pub(super) struct Activity {
     downloads: Rc<RefCell<Vec<ICoreWebView2DownloadOperation>>>,
 }
 impl Activity {
-    pub(super) fn observe(web: &ICoreWebView2) -> (Self, Option<mpsc::Receiver<Result<()>>>) {
+    pub(super) fn observe(
+        web: &ICoreWebView2,
+        tab: TabId,
+        events: Rc<RefCell<Vec<PageEvent>>>,
+    ) -> (Self, Option<mpsc::Receiver<Result<()>>>) {
         let activity = Self::default();
-        let pending = activity.subscribe(web).ok();
+        let pending = activity.subscribe(web, tab, events).ok();
         if pending.is_none() {
             activity.capture.set(true);
         }
@@ -111,19 +159,104 @@ impl Activity {
         }
     }
 
-    fn subscribe(&self, web: &ICoreWebView2) -> Result<mpsc::Receiver<Result<()>>> {
+    fn subscribe_downloads(
+        &self,
+        web: &ICoreWebView2,
+        tab: TabId,
+        events: Rc<RefCell<Vec<PageEvent>>>,
+    ) -> Result<()> {
         let mut token = 0;
+        let downloads = self.downloads.clone();
         unsafe {
-            let downloads = self.downloads.clone();
             web.cast::<ICoreWebView2_4>()?.add_DownloadStarting(
                 &DownloadStartingEventHandler::create(Box::new(move |_, args| {
                     if let Some(args) = args {
-                        downloads.borrow_mut().push(args.DownloadOperation()?);
+                        let op = args.DownloadOperation()?;
+                        let mut uri = PWSTR::null();
+                        let mut path = PWSTR::null();
+                        let mut mime = PWSTR::null();
+                        let _ = op.Uri(&raw mut uri);
+                        let _ = args.ResultFilePath(&raw mut path);
+                        let _ = op.MimeType(&raw mut mime);
+                        let url = take_pwstr(uri);
+                        let target_path = take_pwstr(path);
+                        let mime_type = take_pwstr(mime);
+                        let download_id = NEXT_DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed);
+                        events
+                            .borrow_mut()
+                            .push(PageEvent::Download(download_notice(
+                                tab,
+                                download_id,
+                                &op,
+                                &url,
+                                &target_path,
+                                &mime_type,
+                            )));
+
+                        let mut dl_token = 0;
+                        let ev_bytes = events.clone();
+                        let (u_bytes, p_bytes, m_bytes) =
+                            (url.clone(), target_path.clone(), mime_type.clone());
+                        let _ = op.add_BytesReceivedChanged(
+                            &BytesReceivedChangedEventHandler::create(Box::new(
+                                move |sender, _| {
+                                    if let Some(op) = sender {
+                                        ev_bytes.borrow_mut().push(PageEvent::Download(
+                                            download_notice(
+                                                tab,
+                                                download_id,
+                                                &op,
+                                                &u_bytes,
+                                                &p_bytes,
+                                                &m_bytes,
+                                            ),
+                                        ));
+                                    }
+                                    Ok(())
+                                },
+                            )),
+                            &raw mut dl_token,
+                        );
+
+                        let ev_state = events.clone();
+                        let _ = op.add_StateChanged(
+                            &StateChangedEventHandler::create(Box::new(move |sender, _| {
+                                if let Some(op) = sender {
+                                    ev_state.borrow_mut().push(PageEvent::Download(
+                                        download_notice(
+                                            tab,
+                                            download_id,
+                                            &op,
+                                            &url,
+                                            &target_path,
+                                            &mime_type,
+                                        ),
+                                    ));
+                                }
+                                Ok(())
+                            })),
+                            &raw mut dl_token,
+                        );
+
+                        downloads.borrow_mut().push(op);
                     }
                     Ok(())
                 })),
                 &raw mut token,
             )?;
+        }
+        Ok(())
+    }
+
+    fn subscribe(
+        &self,
+        web: &ICoreWebView2,
+        tab: TabId,
+        events: Rc<RefCell<Vec<PageEvent>>>,
+    ) -> Result<mpsc::Receiver<Result<()>>> {
+        let mut token = 0;
+        self.subscribe_downloads(web, tab, events)?;
+        unsafe {
             let capture = self.capture.clone();
             web.add_PermissionRequested(
                 &PermissionRequestedEventHandler::create(Box::new(move |_, args| {

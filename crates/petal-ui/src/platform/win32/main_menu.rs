@@ -36,6 +36,7 @@ const ITEMS: &[(&str, Option<UiCommand>)] = &[
     SEPARATOR,
     ("Show Bookmarks Bar", Some(UiCommand::ToggleBookmarksBar)),
     ("Bookmarks\tCtrl+Shift+O", Some(UiCommand::OpenBookmarks)),
+    ("Downloads\tCtrl+J", Some(UiCommand::OpenDownloads)),
     (
         "Petal Shields\tCtrl+Shift+B",
         Some(UiCommand::ToggleShields),
@@ -45,6 +46,7 @@ const ITEMS: &[(&str, Option<UiCommand>)] = &[
     ("Zoom In\tCtrl++", Some(UiCommand::ZoomDelta(0.1))),
     ("Zoom Out\tCtrl+-", Some(UiCommand::ZoomDelta(-0.1))),
     ("Reset Zoom\tCtrl+0", Some(UiCommand::ZoomReset)),
+    ("Full Screen\tF11", Some(UiCommand::ToggleFullscreen)),
     SEPARATOR,
     ("Task Manager\tShift+Esc", Some(UiCommand::OpenTaskManager)),
     ("Developer Tools\tF12", Some(UiCommand::ToggleDevTools)),
@@ -60,12 +62,15 @@ thread_local! {
     static PENDING_FRAME: Cell<Option<HWND>> = const { Cell::new(None) };
 }
 
-pub(super) fn track(
-    hwnd: HWND,
-    anchor: POINT,
-    bookmarks: bool,
-    shields: bool,
-) -> Option<UiCommand> {
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy)]
+pub(super) struct MenuState {
+    pub bookmarks: bool,
+    pub shields: bool,
+    pub fullscreen: bool,
+}
+
+pub(super) fn track(hwnd: HWND, anchor: POINT, state: MenuState) -> Option<UiCommand> {
     // SAFETY: This runs on the owner's UI thread. The background brush outlives the menu,
     // and TrackPopupMenu returns before the menu and brush are destroyed.
     unsafe {
@@ -98,7 +103,7 @@ pub(super) fn track(
         };
         let owner_draw = !brush.is_null() && SetMenuInfo(menu, &raw const info) != 0;
         let mut chosen = 0;
-        if populate(menu, owner_draw, bookmarks, shields) {
+        if populate(menu, owner_draw, state) {
             PENDING_FRAME.set(owner_draw.then_some(hwnd));
             chosen = TrackPopupMenu(
                 menu,
@@ -121,13 +126,14 @@ pub(super) fn track(
     }
 }
 
-fn populate(menu: HMENU, owner_draw: bool, bookmarks: bool, shields: bool) -> bool {
+fn populate(menu: HMENU, owner_draw: bool, state: MenuState) -> bool {
     for (index, (label, command)) in ITEMS.iter().enumerate() {
         let position = u32::try_from(index).unwrap_or(0);
         let separator = command.is_none();
         let checked = match command {
-            Some(UiCommand::ToggleBookmarksBar) => bookmarks,
-            Some(UiCommand::ToggleShields) => shields,
+            Some(UiCommand::ToggleBookmarksBar) => state.bookmarks,
+            Some(UiCommand::ToggleShields) => state.shields,
+            Some(UiCommand::ToggleFullscreen) => state.fullscreen,
             _ => false,
         };
         let mut label = to_wide_null(label);

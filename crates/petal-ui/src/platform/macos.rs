@@ -146,6 +146,7 @@ pub struct AppKitChromeWindow {
     embedder_ns_view_ptr: usize,
     width_px: u32,
     height_px: u32,
+    is_fullscreen: bool,
     cg_bitmap: CoreGraphicsBitmapContext,
     last_embedder_frame: AppKitRect,
     commands: VecDeque<UiCommand>,
@@ -171,7 +172,7 @@ impl AppKitChromeWindow {
         validate_viewport(width_px, height_px)?;
 
         let cg_bitmap = CoreGraphicsBitmapContext::new(width_px)?;
-        let last_embedder_frame = compute_embedder_rect(width_px, height_px, false);
+        let last_embedder_frame = compute_embedder_rect(width_px, height_px, false, false);
 
         Ok(Self {
             guard: ThreadAffinityGuard::current(),
@@ -180,6 +181,7 @@ impl AppKitChromeWindow {
             embedder_ns_view_ptr,
             width_px,
             height_px,
+            is_fullscreen: false,
             cg_bitmap,
             last_embedder_frame,
             commands: VecDeque::new(),
@@ -221,7 +223,12 @@ impl AppKitChromeWindow {
     /// directly below the chrome strip.
     pub fn embedder_frame_cg_rect(&self, show_bookmarks_bar: bool) -> AppKitRect {
         self.guard.assert_same_thread();
-        compute_embedder_rect(self.width_px, self.height_px, show_bookmarks_bar)
+        compute_embedder_rect(
+            self.width_px,
+            self.height_px,
+            show_bookmarks_bar,
+            self.is_fullscreen,
+        )
     }
 
     /// Returns the most recently applied child `NSView` embedder frame.
@@ -332,7 +339,8 @@ impl NativeWindowChrome for AppKitChromeWindow {
         self.cg_bitmap.resize(width_px)?;
         self.width_px = width_px;
         self.height_px = height_px;
-        self.last_embedder_frame = compute_embedder_rect(width_px, height_px, false);
+        self.last_embedder_frame =
+            compute_embedder_rect(width_px, height_px, false, self.is_fullscreen);
         Ok(())
     }
 
@@ -345,8 +353,12 @@ impl NativeWindowChrome for AppKitChromeWindow {
             &model.groups,
         );
         self.cg_bitmap.draw_rect(model, &layout);
-        self.last_embedder_frame =
-            compute_embedder_rect(self.width_px, self.height_px, model.show_bookmarks_bar);
+        self.last_embedder_frame = compute_embedder_rect(
+            self.width_px,
+            self.height_px,
+            model.show_bookmarks_bar,
+            self.is_fullscreen,
+        );
         self.accessibility
             .update_model(model, self.width_px, self.height_px);
         self.accessibility.sync(&mut self.commands);
@@ -385,6 +397,9 @@ impl NativeWindowChrome for AppKitChromeWindow {
 
     fn content_bounds_px(&self, show_bookmarks_bar: bool) -> (u32, u32, u32, u32) {
         self.guard.assert_same_thread();
+        if self.is_fullscreen {
+            return (0, 0, self.width_px, self.height_px);
+        }
         let chrome_h = if show_bookmarks_bar {
             CHROME_WITH_BOOKMARKS_HEIGHT_PX
         } else {
@@ -396,6 +411,21 @@ impl NativeWindowChrome for AppKitChromeWindow {
             self.width_px,
             self.height_px.saturating_sub(chrome_h),
         )
+    }
+
+    fn set_fullscreen(&mut self, fullscreen: bool) -> Result<(), UiError> {
+        self.guard.assert_same_thread();
+        self.is_fullscreen = fullscreen;
+        let show_bm =
+            (self.last_embedder_frame.y - f64::from(CHROME_WITH_BOOKMARKS_HEIGHT_PX)).abs() < 0.5;
+        self.last_embedder_frame =
+            compute_embedder_rect(self.width_px, self.height_px, show_bm, fullscreen);
+        Ok(())
+    }
+
+    fn is_fullscreen(&self) -> bool {
+        self.guard.assert_same_thread();
+        self.is_fullscreen
     }
 
     fn framebuffer_bytes(&self) -> usize {
@@ -413,7 +443,20 @@ fn validate_viewport(width_px: u32, height_px: u32) -> Result<(), UiError> {
     Ok(())
 }
 
-fn compute_embedder_rect(width_px: u32, height_px: u32, show_bookmarks_bar: bool) -> AppKitRect {
+fn compute_embedder_rect(
+    width_px: u32,
+    height_px: u32,
+    show_bookmarks_bar: bool,
+    is_fullscreen: bool,
+) -> AppKitRect {
+    if is_fullscreen {
+        return AppKitRect {
+            x: 0.0,
+            y: 0.0,
+            width: f64::from(width_px),
+            height: f64::from(height_px),
+        };
+    }
     let chrome_h = if show_bookmarks_bar {
         CHROME_WITH_BOOKMARKS_HEIGHT_PX
     } else {
@@ -468,7 +511,7 @@ mod tests {
     fn embedder_cg_rect_resizes_below_72px_and_98px_chrome() {
         let mut win = AppKitChromeWindow::new(0x1000, 0x2000, 0x3000, 1280, 800).unwrap();
         assert_eq!(win.content_bounds_px(false), (0, 72, 1280, 728));
-        assert_eq!(win.content_bounds_px(true), (0, 98, 1280, 702));
+        assert_eq!(win.content_bounds_px(true), (0, 106, 1280, 694));
 
         let rect_no_bm = win.embedder_frame_cg_rect(false);
         assert_eq!(
@@ -488,7 +531,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 width: 1280.0,
-                height: 98.0,
+                height: 106.0,
             }
         );
 
@@ -506,9 +549,9 @@ mod tests {
             win.last_embedder_frame(),
             AppKitRect {
                 x: 0.0,
-                y: 98.0,
+                y: 106.0,
                 width: 800.0,
-                height: 502.0,
+                height: 494.0,
             }
         );
         // Active tab slot at x=0,y=0 should be painted white (0xFF_FF_FF_FF).

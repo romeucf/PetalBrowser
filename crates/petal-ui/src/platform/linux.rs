@@ -170,6 +170,7 @@ pub struct LinuxCpuChromeWindow {
     display_backend: LinuxDisplayBackend,
     width_px: u32,
     height_px: u32,
+    is_fullscreen: bool,
     cairo_surface: CairoImageSurface,
     last_embedder_rect: LinuxContentRect,
     commands: VecDeque<UiCommand>,
@@ -202,13 +203,14 @@ impl LinuxCpuChromeWindow {
 
         validate_viewport(width_px, height_px)?;
         let cairo_surface = CairoImageSurface::new(width_px)?;
-        let last_embedder_rect = compute_embedder_rect(width_px, height_px, false);
+        let last_embedder_rect = compute_embedder_rect(width_px, height_px, false, false);
 
         Ok(Self {
             guard: ThreadAffinityGuard::current(),
             display_backend,
             width_px,
             height_px,
+            is_fullscreen: false,
             cairo_surface,
             last_embedder_rect,
             commands: VecDeque::new(),
@@ -227,7 +229,12 @@ impl LinuxCpuChromeWindow {
     /// Returns the child embedder [`LinuxContentRect`] positioned below the chrome strip.
     pub fn embedder_rect(&self, show_bookmarks_bar: bool) -> LinuxContentRect {
         self.guard.assert_same_thread();
-        compute_embedder_rect(self.width_px, self.height_px, show_bookmarks_bar)
+        compute_embedder_rect(
+            self.width_px,
+            self.height_px,
+            show_bookmarks_bar,
+            self.is_fullscreen,
+        )
     }
 
     /// Returns the most recently applied child embedder [`LinuxContentRect`].
@@ -329,7 +336,8 @@ impl NativeWindowChrome for LinuxCpuChromeWindow {
         self.cairo_surface.resize(width_px)?;
         self.width_px = width_px;
         self.height_px = height_px;
-        self.last_embedder_rect = compute_embedder_rect(width_px, height_px, false);
+        self.last_embedder_rect =
+            compute_embedder_rect(width_px, height_px, false, self.is_fullscreen);
         Ok(())
     }
 
@@ -342,8 +350,12 @@ impl NativeWindowChrome for LinuxCpuChromeWindow {
             &model.groups,
         );
         self.cairo_surface.paint(model, &layout);
-        self.last_embedder_rect =
-            compute_embedder_rect(self.width_px, self.height_px, model.show_bookmarks_bar);
+        self.last_embedder_rect = compute_embedder_rect(
+            self.width_px,
+            self.height_px,
+            model.show_bookmarks_bar,
+            self.is_fullscreen,
+        );
         self.accessibility
             .update_model(model, self.width_px, self.height_px);
         self.accessibility.sync(&mut self.commands);
@@ -382,8 +394,27 @@ impl NativeWindowChrome for LinuxCpuChromeWindow {
 
     fn content_bounds_px(&self, show_bookmarks_bar: bool) -> (u32, u32, u32, u32) {
         self.guard.assert_same_thread();
-        let rect = compute_embedder_rect(self.width_px, self.height_px, show_bookmarks_bar);
+        let rect = compute_embedder_rect(
+            self.width_px,
+            self.height_px,
+            show_bookmarks_bar,
+            self.is_fullscreen,
+        );
         (rect.x_px, rect.y_px, rect.width_px, rect.height_px)
+    }
+
+    fn set_fullscreen(&mut self, fullscreen: bool) -> Result<(), UiError> {
+        self.guard.assert_same_thread();
+        self.is_fullscreen = fullscreen;
+        let show_bm = self.last_embedder_rect.y_px == CHROME_WITH_BOOKMARKS_HEIGHT_PX;
+        self.last_embedder_rect =
+            compute_embedder_rect(self.width_px, self.height_px, show_bm, fullscreen);
+        Ok(())
+    }
+
+    fn is_fullscreen(&self) -> bool {
+        self.guard.assert_same_thread();
+        self.is_fullscreen
     }
 
     fn framebuffer_bytes(&self) -> usize {
@@ -405,7 +436,16 @@ fn compute_embedder_rect(
     width_px: u32,
     height_px: u32,
     show_bookmarks_bar: bool,
+    is_fullscreen: bool,
 ) -> LinuxContentRect {
+    if is_fullscreen {
+        return LinuxContentRect {
+            x_px: 0,
+            y_px: 0,
+            width_px,
+            height_px,
+        };
+    }
     let chrome_h = if show_bookmarks_bar {
         CHROME_WITH_BOOKMARKS_HEIGHT_PX
     } else {
@@ -488,7 +528,7 @@ mod tests {
             LinuxCpuChromeWindow::new(LinuxDisplayBackend::X11 { window_id: 7 }, 1024, 768)
                 .unwrap();
         assert_eq!(win.content_bounds_px(false), (0, 72, 1024, 696));
-        assert_eq!(win.content_bounds_px(true), (0, 98, 1024, 670));
+        assert_eq!(win.content_bounds_px(true), (0, 106, 1024, 662));
 
         let layout = win.render(&sample_model(true)).unwrap();
         assert_eq!(layout.visible_tabs.len(), 1);
@@ -496,9 +536,9 @@ mod tests {
             win.last_embedder_rect(),
             LinuxContentRect {
                 x_px: 0,
-                y_px: 98,
+                y_px: 106,
                 width_px: 1024,
-                height_px: 670,
+                height_px: 662,
             }
         );
         assert_eq!(&win.cairo_buffer()[..4], &[0xFF, 0xFF, 0xFF, 0xFF]);
