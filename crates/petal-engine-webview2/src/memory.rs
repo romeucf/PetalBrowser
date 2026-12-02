@@ -312,6 +312,13 @@ impl Activity {
                     },
                 )),
             )?;
+            let autofill_script = HSTRING::from(crate::autofill::AUTOFILL_AND_CAPTURE_SCRIPT);
+            web.AddScriptToExecuteOnDocumentCreated(
+                &autofill_script,
+                &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+                    move |_, _| Ok(()),
+                )),
+            )?;
             Ok(rx)
         }
     }

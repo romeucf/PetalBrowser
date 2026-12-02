@@ -7,6 +7,7 @@ use petal_core::{
     FindInPageOptions, FindInPageResult, MAX_ZOOM_FACTOR, MIN_ZOOM_FACTOR, MemoryPressureLevel,
     MemoryPurgeReport, NavigationTarget, PrintToPdfOptions, ProfileMode, ReloadMode,
     RendererProcessInfo, SerializedHistory, TabId, TabLifecycleState, TabSnapshot,
+    extract_host_from_url,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -23,16 +24,17 @@ use webview2_com::{
     HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
     IsMutedChangedEventHandler,
     Microsoft::Web::WebView2::Win32::{
-        COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND,
+        COREWEBVIEW2_COLOR, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND,
         COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
         COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PROCESS_KIND,
         COREWEBVIEW2_PROCESS_KIND_RENDERER, CreateCoreWebView2EnvironmentWithOptions,
         GetAvailableCoreWebView2BrowserVersionString, ICoreWebView2, ICoreWebView2_8,
-        ICoreWebView2_15, ICoreWebView2_28, ICoreWebView2Controller, ICoreWebView2Environment,
-        ICoreWebView2Environment8, ICoreWebView2Environment10, ICoreWebView2Environment15,
+        ICoreWebView2_15, ICoreWebView2_28, ICoreWebView2Controller, ICoreWebView2Controller2,
+        ICoreWebView2Environment, ICoreWebView2Environment8, ICoreWebView2Environment10,
+        ICoreWebView2Environment15,
     },
     NavigationCompletedEventHandler, NavigationStartingEventHandler, SourceChangedEventHandler,
-    take_pwstr, wait_with_pump,
+    WebMessageReceivedEventHandler, take_pwstr, wait_with_pump,
 };
 use windows::{
     Win32::{
@@ -140,6 +142,35 @@ pub enum PageEvent {
     AudioMuted(TabId, bool),
     /// A download started, progressed, completed, or was interrupted.
     Download(DownloadNotice),
+    /// Trusted JSON message posted by an internal Petal HTML surface.
+    WebMessage(TabId, String),
+    /// `http:`/`https:` page detected a login form and asks for matching credential labels.
+    CredentialQuery {
+        /// Originating tab ID.
+        tab: TabId,
+        /// Authoritative `WebView2` source URL.
+        origin_url: String,
+    },
+    /// Page requested full credentials for one saved credential ID.
+    CredentialFillRequest {
+        /// Originating tab ID.
+        tab: TabId,
+        /// Authoritative `WebView2` source URL.
+        origin_url: String,
+        /// Selected saved credential ID.
+        credential_id: i64,
+    },
+    /// User submitted a web form containing a non-empty password.
+    CredentialSubmitted {
+        /// Originating tab ID.
+        tab: TabId,
+        /// Authoritative `WebView2` source URL.
+        origin_url: String,
+        /// Captured username or email (may be empty).
+        username: String,
+        /// Captured non-empty password.
+        password: String,
+    },
 }
 
 struct View {
@@ -147,6 +178,7 @@ struct View {
     activity: memory::Activity,
     scroll: Rc<Cell<u32>>,
     low: Cell<bool>,
+    internal_html: Rc<Cell<bool>>,
     controller: ICoreWebView2Controller,
     web: ICoreWebView2,
 }
@@ -356,6 +388,16 @@ impl WebView2EngineAdapter {
         }
         .map_err(error)?;
         let controller = wait_with_pump(rx).map_err(error)?.map_err(error)?;
+        if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
+            let _ = unsafe {
+                c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
+                    A: 255,
+                    R: 0x0C,
+                    G: 0x0C,
+                    B: 0x0F,
+                })
+            };
+        }
         let web = unsafe { controller.CoreWebView2() }.map_err(error)?;
         let (activity, observing) = memory::Activity::observe(&web, id, self.events.clone());
         let mut pid = 0;
@@ -374,6 +416,7 @@ impl WebView2EngineAdapter {
             activity,
             scroll: Rc::default(),
             low: Cell::new(false),
+            internal_html: Rc::new(Cell::new(false)),
         };
         let active = self.tab(id)?.state.lifecycle == TabLifecycleState::Active;
         unsafe { view.controller.SetIsVisible(active) }.map_err(error)?;
@@ -390,41 +433,23 @@ impl WebView2EngineAdapter {
     ) -> windows::core::Result<()> {
         let mut token = 0;
         // Controller.Close releases all registered handlers. Closures retain only the inbox.
+        self.bind_document_events(id, v, &mut token)?;
         unsafe {
             let inbox = self.events.clone();
-            v.web.add_SourceChanged(
-                &SourceChangedEventHandler::create(Box::new(move |sender, _| {
-                    let event = {
-                        let mut value = PWSTR::null();
-                        if let Some(web) = sender {
-                            web.Source(&raw mut value)?;
-                        }
-                        PageEvent::Source(id, take_pwstr(value))
-                    };
-                    inbox.borrow_mut().push(event);
-                    Ok(())
-                })),
-                &raw mut token,
-            )?;
-            let inbox = self.events.clone();
-            v.web.add_DocumentTitleChanged(
-                &DocumentTitleChangedEventHandler::create(Box::new(move |sender, _| {
-                    let event = {
-                        let mut value = PWSTR::null();
-                        if let Some(web) = sender {
-                            web.DocumentTitle(&raw mut value)?;
-                        }
-                        PageEvent::Title(id, take_pwstr(value))
-                    };
-                    inbox.borrow_mut().push(event);
-                    Ok(())
-                })),
-                &raw mut token,
-            )?;
-            let inbox = self.events.clone();
             let routes = v.filters.clone();
+            let internal = v.internal_html.clone();
             v.web.add_NavigationStarting(
                 &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
+                    if internal.get()
+                        && let Some(args) = args.as_ref()
+                    {
+                        let mut uri = PWSTR::null();
+                        args.Uri(&raw mut uri)?;
+                        if take_pwstr(uri) != "about:blank" {
+                            args.SetCancel(true)?;
+                        }
+                        return Ok(());
+                    }
                     if let (Some(web), Some(args)) =
                         (sender.filter(|_| routes.borrow().has_policy()), args)
                     {
@@ -455,6 +480,56 @@ impl WebView2EngineAdapter {
                 })),
                 &raw mut token,
             )?;
+            self.bind_internal_messages(id, v, &mut token)?;
+            self.bind_audio(id, v)?;
+            self.bind_favicon(id, v)?;
+            self.bind_shortcuts(id, v, &mut token)?;
+        }
+        Ok(())
+    }
+    fn bind_document_events(
+        &self,
+        id: TabId,
+        v: &View,
+        token: &mut i64,
+    ) -> windows::core::Result<()> {
+        unsafe {
+            let inbox = self.events.clone();
+            let internal = v.internal_html.clone();
+            v.web.add_SourceChanged(
+                &SourceChangedEventHandler::create(Box::new(move |sender, _| {
+                    let mut value = PWSTR::null();
+                    if let Some(web) = sender {
+                        web.Source(&raw mut value)?;
+                    }
+                    let uri = take_pwstr(value);
+                    if internal.get() && uri == "about:blank" {
+                        return Ok(());
+                    }
+                    inbox.borrow_mut().push(PageEvent::Source(id, uri));
+                    Ok(())
+                })),
+                token,
+            )?;
+            let inbox = self.events.clone();
+            let internal = v.internal_html.clone();
+            v.web.add_DocumentTitleChanged(
+                &DocumentTitleChangedEventHandler::create(Box::new(move |sender, _| {
+                    if internal.get() {
+                        return Ok(());
+                    }
+                    let event = {
+                        let mut value = PWSTR::null();
+                        if let Some(web) = sender {
+                            web.DocumentTitle(&raw mut value)?;
+                        }
+                        PageEvent::Title(id, take_pwstr(value))
+                    };
+                    inbox.borrow_mut().push(event);
+                    Ok(())
+                })),
+                token,
+            )?;
             let inbox = self.events.clone();
             v.web.add_HistoryChanged(
                 &HistoryChangedEventHandler::create(Box::new(move |_, _| {
@@ -462,7 +537,7 @@ impl WebView2EngineAdapter {
                     inbox.borrow_mut().push(event);
                     Ok(())
                 })),
-                &raw mut token,
+                token,
             )?;
             let inbox = self.events.clone();
             v.web.add_ContainsFullScreenElementChanged(
@@ -478,13 +553,77 @@ impl WebView2EngineAdapter {
                         Ok(())
                     },
                 )),
-                &raw mut token,
+                token,
             )?;
-            self.bind_audio(id, v)?;
-            self.bind_favicon(id, v)?;
-            self.bind_shortcuts(id, v, &mut token)?;
         }
         Ok(())
+    }
+    fn bind_internal_messages(
+        &self,
+        id: TabId,
+        v: &View,
+        token: &mut i64,
+    ) -> windows::core::Result<()> {
+        let inbox = self.events.clone();
+        let internal = v.internal_html.clone();
+        unsafe {
+            v.web.add_WebMessageReceived(
+                &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let mut source_raw = PWSTR::null();
+                    if args.Source(&raw mut source_raw).is_err() {
+                        return Ok(());
+                    }
+                    let source = take_pwstr(source_raw);
+                    let mut raw_json = PWSTR::null();
+                    if args.WebMessageAsJson(&raw mut raw_json).is_err() {
+                        return Ok(());
+                    }
+                    let payload = take_pwstr(raw_json);
+                    if payload == "\"petal-media-active\"" {
+                        return Ok(());
+                    }
+                    if internal.get() {
+                        if source == "about:blank" {
+                            inbox.borrow_mut().push(PageEvent::WebMessage(id, payload));
+                        }
+                        return Ok(());
+                    }
+                    let lower = source.to_ascii_lowercase();
+                    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+                        return Ok(());
+                    }
+                    if let Some(msg) = crate::autofill::parse_autofill_message(&payload) {
+                        let event = match msg {
+                            crate::autofill::AutofillMessage::Query => PageEvent::CredentialQuery {
+                                tab: id,
+                                origin_url: source,
+                            },
+                            crate::autofill::AutofillMessage::FillRequest { credential_id } => {
+                                PageEvent::CredentialFillRequest {
+                                    tab: id,
+                                    origin_url: source,
+                                    credential_id,
+                                }
+                            }
+                            crate::autofill::AutofillMessage::Submit { username, password } => {
+                                PageEvent::CredentialSubmitted {
+                                    tab: id,
+                                    origin_url: source,
+                                    username,
+                                    password,
+                                }
+                            }
+                        };
+                        inbox.borrow_mut().push(event);
+                    }
+                    Ok(())
+                })),
+                token,
+            )
+        }
     }
     fn bind_audio(&self, id: TabId, v: &View) -> windows::core::Result<()> {
         let Ok(audio) = v.web.cast::<ICoreWebView2_8>() else {
@@ -642,7 +781,11 @@ impl WebView2EngineAdapter {
                 | PageEvent::Finished(id, _)
                 | PageEvent::Fullscreen(id, _)
                 | PageEvent::AudioPlaying(id, _)
-                | PageEvent::AudioMuted(id, _) => id,
+                | PageEvent::AudioMuted(id, _)
+                | PageEvent::WebMessage(id, _)
+                | PageEvent::CredentialQuery { tab: id, .. }
+                | PageEvent::CredentialFillRequest { tab: id, .. }
+                | PageEvent::CredentialSubmitted { tab: id, .. } => id,
                 PageEvent::Download(d) => &d.tab,
             };
             self.tabs.get(id).is_some_and(|tab| tab.view.is_some())
@@ -717,6 +860,68 @@ impl WebView2EngineAdapter {
             )
         }
         .map_err(error)
+    }
+    /// Loads a trusted offline HTML document into `id` for an internal Petal surface.
+    pub fn load_internal_html(&mut self, id: TabId, html: &str) -> Result<()> {
+        let private = self.tab(id)?.state.profile == ProfileMode::Incognito;
+        if self.tab(id)?.view.is_none() {
+            let v = self.create_view(id, private)?;
+            self.tabs
+                .get_mut(&id)
+                .ok_or(EngineError::TabNotFound(id))?
+                .view = Some(v);
+        }
+        let view = self.view(id)?;
+        view.internal_html.set(true);
+        unsafe { view.web.NavigateToString(&HSTRING::from(html)) }.map_err(error)?;
+        self.size_view(id, view)?;
+        Ok(())
+    }
+    /// Posts a JSON state payload to an internal Petal HTML document hosted in `id`.
+    pub fn post_web_message_json(&self, id: TabId, json: &str) -> Result<()> {
+        let view = self.view(id)?;
+        if !view.internal_html.get() {
+            return Err(error(
+                "Refusing to post internal message to non-internal tab",
+            ));
+        }
+        unsafe { view.web.PostWebMessageAsJson(&HSTRING::from(json)) }.map_err(error)
+    }
+    /// Posts an autofill JSON payload to an external `http:`/`https:` page hosted in `id`.
+    pub fn post_autofill_message(
+        &self,
+        id: TabId,
+        expected_origin_url: &str,
+        json: &str,
+    ) -> Result<()> {
+        let tab = self.tab(id)?;
+        let view = tab
+            .view
+            .as_ref()
+            .ok_or_else(|| error("This command requires a web page"))?;
+        if view.internal_html.get() {
+            return Err(error(
+                "Refusing to post autofill message to internal HTML tab",
+            ));
+        }
+        let expected_host = extract_host_from_url(expected_origin_url);
+        let matches_current_host = match &tab.state.target {
+            NavigationTarget::Url(url) => {
+                !expected_host.is_empty() && extract_host_from_url(url) == expected_host
+            }
+            _ => false,
+        };
+        if !matches_current_host {
+            return Err(error("Autofill target host no longer matches active page"));
+        }
+        unsafe { view.web.PostWebMessageAsJson(&HSTRING::from(json)) }.map_err(error)
+    }
+    /// Returns `true` when `id` currently hosts an internal Petal HTML document.
+    pub fn is_internal_html_loaded(&self, id: TabId) -> bool {
+        self.tabs
+            .get(&id)
+            .and_then(|t| t.view.as_ref())
+            .is_some_and(|v| v.internal_html.get())
     }
     /// Update the resource filter for one tab. Disabled tabs have no request handler.
     pub fn set_resource_policy(
@@ -861,6 +1066,7 @@ impl EngineAdapter for WebView2EngineAdapter {
                     .view = Some(v);
             }
             let view = self.view(id)?;
+            view.internal_html.set(false);
             unsafe { view.web.Navigate(&HSTRING::from(url)) }.map_err(error)?;
         } else {
             let tab = self.tabs.get_mut(&id).ok_or(EngineError::TabNotFound(id))?;

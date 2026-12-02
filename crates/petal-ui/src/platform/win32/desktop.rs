@@ -1,11 +1,12 @@
 use super::omnibox_popup::{OmniboxPopup, omnibox_anchor_rect};
+use super::password_prompt::PasswordPromptPopup;
 use super::{
     DESKTOP_CHROME_SCALE_DPI, SharedWindowState, Win32ChromeWindow, chrome_logical_width,
     read_edit_text, scale_px_for_dpi, to_i32, translate_accelerator,
 };
 use crate::CHROME_STRIP_HEIGHT_PX;
 use crate::theme::ChromeGeometry;
-use crate::{NativeWindowChrome, OmniboxPopupItem, UiCommand, UiError};
+use crate::{NativeWindowChrome, OmniboxPopupItem, PasswordPromptModel, UiCommand, UiError};
 use std::{
     cell::RefCell,
     ptr,
@@ -147,6 +148,7 @@ pub struct DesktopChrome {
     edit: HWND,
     history_edit: HWND,
     popup: Rc<OmniboxPopup>,
+    password_prompt: PasswordPromptPopup,
     hook_ctx: *mut AddressHookCtx,
     address: String,
     timer: usize,
@@ -173,6 +175,8 @@ impl DesktopChrome {
             font,
             DESKTOP_CHROME_SCALE_DPI,
         )?);
+        let password_prompt =
+            PasswordPromptPopup::new(window.hwnd, &window.state, font, DESKTOP_CHROME_SCALE_DPI)?;
         let hook_ctx = Box::into_raw(Box::new(AddressHookCtx {
             state: Rc::downgrade(&window.state),
             popup: Rc::downgrade(&popup),
@@ -218,6 +222,7 @@ impl DesktopChrome {
             edit,
             history_edit,
             popup,
+            password_prompt,
             hook_ctx,
             address: String::new(),
             timer: 0,
@@ -270,11 +275,24 @@ impl DesktopChrome {
     /// Toggles borderless full-screen mode on the underlying Win32 window.
     pub fn set_fullscreen(&mut self, fullscreen: bool) -> Result<(), UiError> {
         self.popup.hide();
+        self.password_prompt.hide();
         self.window.set_fullscreen(fullscreen)?;
         if !fullscreen {
             self.resize()?;
         }
         Ok(())
+    }
+    /// Synchronizes the floating "Save password?" / "Update password?" popup with `prompt`.
+    pub fn sync_password_prompt(
+        &self,
+        prompt: Option<&PasswordPromptModel>,
+        chrome_top_logical_px: u32,
+    ) {
+        if self.window.is_fullscreen() || self.minimized() {
+            self.password_prompt.hide();
+            return;
+        }
+        self.password_prompt.sync(prompt, chrome_top_logical_px);
     }
     /// Returns whether the window is currently in borderless full-screen mode.
     pub fn is_fullscreen(&self) -> bool {
@@ -366,6 +384,7 @@ impl DesktopChrome {
     /// Updates layout after a client-size change.
     pub fn resize(&mut self) -> Result<(), UiError> {
         self.popup.hide();
+        self.password_prompt.hide();
         let mut r: RECT = unsafe { std::mem::zeroed() };
         unsafe {
             GetClientRect(self.window.hwnd, &raw mut r);

@@ -37,6 +37,9 @@ pub(super) enum BrowserSource {
     Firefox {
         profile_dir: Option<PathBuf>,
     },
+    CsvGuided {
+        instructions: &'static str,
+    },
 }
 
 /// Detected external browser profile ready for selection in the UI.
@@ -108,7 +111,7 @@ const CHROMIUM_SPECS: &[ChromiumSpec] = &[
     ChromiumSpec {
         id_prefix: "opera_gx",
         name: "Opera GX",
-        kind: BrowserKind::Opera,
+        kind: BrowserKind::OperaGx,
         accent_rgb: 0xFA_1E_4E,
         rel_user_data: r"Opera Software\Opera GX Stable",
         use_roaming: true,
@@ -129,11 +132,21 @@ const CHROMIUM_SPECS: &[ChromiumSpec] = &[
         id_prefix: "arc",
         name: "Arc",
         kind: BrowserKind::Arc,
-        accent_rgb: 0x6E_7B_F2,
+        accent_rgb: 0xFF_53_6A,
         rel_user_data: r"Arc\User Data",
         use_roaming: false,
         single_profile: false,
         exe_names: &["Arc.exe"],
+    },
+    ChromiumSpec {
+        id_prefix: "baidu",
+        name: "Baidu Browser",
+        kind: BrowserKind::Baidu,
+        accent_rgb: 0x23_19_DC,
+        rel_user_data: r"Baidu\BaiduBrowser\User Data",
+        use_roaming: false,
+        single_profile: false,
+        exe_names: &["baidubrowser.exe", "spark.exe"],
     },
     ChromiumSpec {
         id_prefix: "chromium",
@@ -150,6 +163,7 @@ const CHROMIUM_SPECS: &[ChromiumSpec] = &[
 struct FirefoxSpec {
     id_prefix: &'static str,
     name: &'static str,
+    kind: BrowserKind,
     accent_rgb: u32,
     rel_roaming: &'static str,
     exe_names: &'static [&'static str],
@@ -159,23 +173,79 @@ const FIREFOX_SPECS: &[FirefoxSpec] = &[
     FirefoxSpec {
         id_prefix: "firefox",
         name: "Mozilla Firefox",
+        kind: BrowserKind::Firefox,
         accent_rgb: 0xFF_71_39,
         rel_roaming: r"Mozilla\Firefox",
         exe_names: &["firefox.exe"],
     },
     FirefoxSpec {
+        id_prefix: "waterfox",
+        name: "Waterfox",
+        kind: BrowserKind::Waterfox,
+        accent_rgb: 0x00_8A_ED,
+        rel_roaming: "Waterfox",
+        exe_names: &["waterfox.exe"],
+    },
+    FirefoxSpec {
+        id_prefix: "zen",
+        name: "Zen",
+        kind: BrowserKind::Zen,
+        accent_rgb: 0xF7_6F_53,
+        rel_roaming: "zen",
+        exe_names: &["zen.exe"],
+    },
+    FirefoxSpec {
+        id_prefix: "tor",
+        name: "Tor Browser",
+        kind: BrowserKind::Tor,
+        accent_rgb: 0x95_1A_D1,
+        rel_roaming: r"Tor Browser\Browser\TorBrowser\Data\Browser",
+        exe_names: &["torbrowser.exe"],
+    },
+    FirefoxSpec {
         id_prefix: "librewolf",
         name: "LibreWolf",
+        kind: BrowserKind::Firefox,
         accent_rgb: 0x00_AC_FF,
         rel_roaming: "librewolf",
         exe_names: &["librewolf.exe"],
     },
-    FirefoxSpec {
-        id_prefix: "waterfox",
-        name: "Waterfox",
-        accent_rgb: 0x38_BD_F8,
-        rel_roaming: "Waterfox",
-        exe_names: &["waterfox.exe"],
+];
+
+struct CsvGuidedSpec {
+    id_prefix: &'static str,
+    name: &'static str,
+    kind: BrowserKind,
+    accent_rgb: u32,
+    local_rel: Option<&'static str>,
+    roaming_rel: Option<&'static str>,
+    store_package_prefix: Option<&'static str>,
+    exe_names: &'static [&'static str],
+    instructions: &'static str,
+}
+
+const CSV_GUIDED_SPECS: &[CsvGuidedSpec] = &[
+    CsvGuidedSpec {
+        id_prefix: "duckduckgo",
+        name: "DuckDuckGo",
+        kind: BrowserKind::DuckDuckGo,
+        accent_rgb: 0xDE_58_33,
+        local_rel: Some("DuckDuckGo"),
+        roaming_rel: None,
+        store_package_prefix: Some("DuckDuckGo.DesktopBrowser_"),
+        exe_names: &["DuckDuckGo.exe"],
+        instructions: "In DuckDuckGo, open Settings -> Passwords -> Export Passwords (.csv), then click \"Choose CSV file...\" below.",
+    },
+    CsvGuidedSpec {
+        id_prefix: "safari",
+        name: "Safari",
+        kind: BrowserKind::Safari,
+        accent_rgb: 0x21_8C_EE,
+        local_rel: Some(r"Apple Computer\Safari"),
+        roaming_rel: Some(r"Apple Computer\Safari"),
+        store_package_prefix: None,
+        exe_names: &["Safari.exe"],
+        instructions: "In Safari (or Apple Passwords), choose File -> Export -> Passwords (.csv), then click \"Choose CSV file...\" below.",
     },
 ];
 
@@ -216,7 +286,56 @@ fn resolve_chromium_user_data_dir(
             }
         }
     }
+    if spec.id_prefix == "baidu"
+        && let Some(local) = local_app_data
+    {
+        let spark = local.join(r"Baidu\Spark\User Data");
+        if spark.is_dir() {
+            return Some(spark);
+        }
+    }
     primary
+}
+
+fn resolve_firefox_root_dir(
+    spec: &FirefoxSpec,
+    local_app_data: Option<&Path>,
+    roaming_app_data: Option<&Path>,
+    check_user_desktop: bool,
+) -> Option<PathBuf> {
+    let primary = roaming_app_data.map(|b| b.join(spec.rel_roaming));
+    if primary.as_ref().is_some_and(|p| p.is_dir()) {
+        return primary;
+    }
+    if spec.id_prefix == "tor" {
+        if let Some(local) = local_app_data {
+            let local_tor = local.join(spec.rel_roaming);
+            if local_tor.is_dir() {
+                return Some(local_tor);
+            }
+        }
+        if check_user_desktop && let Some(profile_home) = std::env::var_os("USERPROFILE") {
+            let desktop_tor = PathBuf::from(profile_home)
+                .join("Desktop")
+                .join(spec.rel_roaming);
+            if desktop_tor.is_dir() {
+                return Some(desktop_tor);
+            }
+        }
+    }
+    primary
+}
+
+fn has_store_package(local_app_data: Option<&Path>, prefix: &str) -> bool {
+    let Some(local) = local_app_data else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(local.join("Packages")) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry.path().is_dir() && entry.file_name().to_string_lossy().starts_with(prefix)
+    })
 }
 
 #[allow(clippy::too_many_lines)]
@@ -330,7 +449,7 @@ pub(super) fn detect_installed_browsers_in(
     }
 
     for spec in FIREFOX_SPECS {
-        let root = roaming_app_data.map(|b| b.join(spec.rel_roaming));
+        let root = resolve_firefox_root_dir(spec, local_app_data, roaming_app_data, check_registry);
         let mut added_profile = false;
 
         if let Some(ref ff_root) = root
@@ -350,6 +469,21 @@ pub(super) fn detect_installed_browsers_in(
                 if logins_json.is_file() && key4_db.is_file() {
                     let count = count_firefox_logins_json(&logins_json);
                     out.push(make_firefox_entry(spec, &prof.name, Some(prof_dir), count));
+                    added_profile = true;
+                }
+            }
+            if !added_profile {
+                let direct_default = ff_root.join("profile.default");
+                let logins_json = direct_default.join("logins.json");
+                let key4_db = direct_default.join("key4.db");
+                if logins_json.is_file() && key4_db.is_file() {
+                    let count = count_firefox_logins_json(&logins_json);
+                    out.push(make_firefox_entry(
+                        spec,
+                        "Default",
+                        Some(direct_default),
+                        count,
+                    ));
                     added_profile = true;
                 }
             }
@@ -383,6 +517,37 @@ pub(super) fn detect_installed_browsers_in(
 
         if !added_profile && check_registry && is_exe_registered(spec.exe_names) {
             out.push(make_firefox_entry(spec, "", None, None));
+        }
+    }
+
+    for spec in CSV_GUIDED_SPECS {
+        let found_local = spec
+            .local_rel
+            .is_some_and(|rel| local_app_data.is_some_and(|base| base.join(rel).is_dir()));
+        let found_roaming = spec
+            .roaming_rel
+            .is_some_and(|rel| roaming_app_data.is_some_and(|base| base.join(rel).is_dir()));
+        let found_store = spec
+            .store_package_prefix
+            .is_some_and(|prefix| has_store_package(local_app_data, prefix));
+        let found_reg = check_registry && is_exe_registered(spec.exe_names);
+
+        if found_local || found_roaming || found_store || found_reg {
+            out.push(DetectedBrowserProfile {
+                item: DetectedBrowserItem {
+                    id: format!("{}:Installed", spec.id_prefix),
+                    name: spec.name.to_owned(),
+                    profile_label: String::new(),
+                    kind: spec.kind,
+                    accent_rgb: spec.accent_rgb,
+                    detected_logins_hint: None,
+                    has_data: false,
+                    status_hint: "Installed · Export via CSV".to_owned(),
+                },
+                source: BrowserSource::CsvGuided {
+                    instructions: spec.instructions,
+                },
+            });
         }
     }
 
@@ -442,7 +607,7 @@ fn make_firefox_entry(
             id: format!("{}:{profile_label}", spec.id_prefix),
             name: spec.name.to_owned(),
             profile_label: profile_label.to_owned(),
-            kind: BrowserKind::Firefox,
+            kind: spec.kind,
             accent_rgb: spec.accent_rgb,
             detected_logins_hint: count,
             has_data,
@@ -486,12 +651,26 @@ pub(super) fn import_from_detected_browser(
                     feedback: ImportFeedback {
                         tone: ImportStatusTone::Info,
                         title: format!("No saved logins found in {}", profile.item.name),
-                        detail: "You can export logins as CSV from Firefox Passwords and import that file below.".to_owned(),
+                        detail: format!(
+                            "You can export logins as CSV from {} Passwords and click \"Choose CSV file...\" below.",
+                            profile.item.name
+                        ),
                     },
                 };
             };
             import_from_firefox_paths(&profile.item.name, dir, now_secs)
         }
+        BrowserSource::CsvGuided { instructions } => PasswordImportOutcome {
+            records: Vec::new(),
+            feedback: ImportFeedback {
+                tone: ImportStatusTone::Warning,
+                title: format!(
+                    "Export a CSV file from {} to import logins",
+                    profile.item.name
+                ),
+                detail: (*instructions).to_owned(),
+            },
+        },
     }
 }
 
@@ -1880,6 +2059,44 @@ mod tests {
         };
         let decrypted = decrypt_firefox_pbe(&global_salt, &pbe).unwrap();
         assert_eq!(decrypted, b"password-check");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_extended_browser_catalog_and_kinds() {
+        let root =
+            std::env::temp_dir().join(format!("petal_ext_browsers_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let local = root.join("local");
+        let roaming = root.join("roaming");
+
+        std::fs::create_dir_all(roaming.join(r"Opera Software\Opera GX Stable")).unwrap();
+        std::fs::create_dir_all(roaming.join("Waterfox")).unwrap();
+        std::fs::create_dir_all(roaming.join("zen")).unwrap();
+        std::fs::create_dir_all(local.join(r"Tor Browser\Browser\TorBrowser\Data\Browser"))
+            .unwrap();
+        std::fs::create_dir_all(local.join(r"Packages\DuckDuckGo.DesktopBrowser_abc123")).unwrap();
+        std::fs::create_dir_all(roaming.join(r"Apple Computer\Safari")).unwrap();
+        std::fs::create_dir_all(local.join(r"Baidu\Spark\User Data")).unwrap();
+
+        let detected = detect_installed_browsers_in(Some(&local), Some(&roaming), false);
+        let has = |kind: BrowserKind| detected.iter().any(|b| b.item.kind == kind);
+        assert!(has(BrowserKind::OperaGx));
+        assert!(has(BrowserKind::Waterfox));
+        assert!(has(BrowserKind::Zen));
+        assert!(has(BrowserKind::Tor));
+        assert!(has(BrowserKind::DuckDuckGo));
+        assert!(has(BrowserKind::Safari));
+        assert!(has(BrowserKind::Baidu));
+
+        let ddg = detected
+            .iter()
+            .find(|b| b.item.kind == BrowserKind::DuckDuckGo)
+            .unwrap();
+        let outcome = import_from_detected_browser(ddg, 1_700_000_000);
+        assert_eq!(outcome.feedback.tone, ImportStatusTone::Warning);
+        assert!(outcome.feedback.title.contains("DuckDuckGo"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

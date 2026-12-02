@@ -22,8 +22,8 @@ use petal_core::ThreadAffinityGuard;
 pub use model::{
     AudioState, BOOKMARKS_BAR_HEIGHT_PX, CHROME_STRIP_HEIGHT_PX, CHROME_WITH_BOOKMARKS_HEIGHT_PX,
     ChromeViewModel, FAVICON_RGBA_BYTES, GROUP_PILL_WIDTH_PX, MAX_TAB_WIDTH_PX, MIN_TAB_WIDTH_PX,
-    NativeSurfaceHandle, OmniboxPopupItem, OmniboxPopupKind, PINNED_TAB_WIDTH_PX, TabGroupId,
-    TabGroupMeta, TabStripItem, UiCommand, UiError,
+    NativeSurfaceHandle, OmniboxPopupItem, OmniboxPopupKind, PINNED_TAB_WIDTH_PX,
+    PasswordPromptModel, TabGroupId, TabGroupMeta, TabStripItem, UiCommand, UiError,
 };
 pub use native_home::{
     BookmarkTile, BookmarkTreeNode, BrowserKind, DetectedBrowserItem, DownloadViewItem,

@@ -1,4 +1,6 @@
+mod autofill_match;
 mod browser_import;
+mod import_page;
 mod reclaim;
 use petal_adblock::{AdblockEngine, parse_verifying_key_bytes};
 use petal_engine_webview2::ResourcePolicy;
@@ -38,7 +40,8 @@ impl Shields {
 }
 use petal_core::{
     BookmarkRecord, CreateTabRequest, DownloadRecord, EngineAdapter, FindInPageOptions,
-    HistoryEntry, HistoryRecord, NavigationTarget, ProfileMode, TabId, TabLifecycleState,
+    HistoryEntry, HistoryRecord, NavigationTarget, PasswordRecord, ProfileMode, TabId,
+    TabLifecycleState,
     essentials::omnibox::{InMemoryOmniboxFtsIndex, OmniboxEngine, OmniboxSuggestionKind},
     extract_host_from_url,
     features::{DownloadState, TabManager},
@@ -48,8 +51,10 @@ use petal_storage::{StorageHandle, StorageWriteOp};
 use petal_ui::{
     AudioState, ChromeViewModel, DownloadViewItem, HistoryViewItem, ImportFeedback,
     ImportStatusTone, NativeHomeModel, NativeSurfaceHandle, NativeWindowChrome, OmniboxPopupItem,
-    OmniboxPopupKind, SavedPasswordViewItem, TabStripItem, UiCommand,
-    platform::win32::{DesktopChrome, dispatch_windows, pick_password_csv_file},
+    OmniboxPopupKind, PasswordPromptModel, SavedPasswordViewItem, TabStripItem, UiCommand,
+    platform::win32::{
+        DesktopChrome, dispatch_windows, pick_password_csv_file, pick_password_csv_save_file,
+    },
 };
 use std::time::Instant;
 use std::{
@@ -59,6 +64,15 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const fn is_gdi_native_surface(target: &NavigationTarget) -> bool {
+    matches!(
+        target,
+        NavigationTarget::NativeHome
+            | NavigationTarget::NativeBookmarks
+            | NavigationTarget::NativeDownloads
+            | NavigationTarget::NativeHistory
+    )
+}
 fn clean_site_host(url: &str) -> String {
     let host = extract_host_from_url(url);
     host.strip_prefix("www.").unwrap_or(&host).to_owned()
@@ -117,6 +131,7 @@ struct BrowserWindow {
     show_bookmarks_bar: bool,
     user_fullscreen: bool,
     content_fullscreen_tab: Option<TabId>,
+    password_prompt: Option<(TabId, PasswordPromptModel)>,
 }
 
 impl BrowserWindow {
@@ -137,6 +152,7 @@ impl BrowserWindow {
             show_bookmarks_bar: true,
             user_fullscreen: false,
             content_fullscreen_tab: None,
+            password_prompt: None,
         }
     }
 
@@ -268,6 +284,7 @@ pub(super) fn run(initial_urls: &[String]) -> Result<()> {
         saved_passwords: Vec::new(),
         reveal_passwords: false,
     };
+    let _ = browser.refresh_saved_passwords();
     browser.seed_initial_tabs(0, initial_urls)?;
     browser.windows[0].chrome.resize()?;
     browser.render_all()?;
@@ -512,10 +529,14 @@ impl Browser {
         if !target.is_native_surface() {
             self.windows[w_idx].loading.insert(id);
         }
+        let is_import_page = target == NavigationTarget::NativeImportPasswords;
         self.windows[w_idx]
             .tabs
             .open_tab(id, ProfileMode::Normal, target, title, false)?;
         self.sync_visibility(w_idx)?;
+        if is_import_page {
+            self.mount_import_page_if_needed(id)?;
+        }
         Ok(())
     }
     fn new_tab_in(&mut self, w_idx: usize, profile: ProfileMode) -> Result<()> {
@@ -731,10 +752,128 @@ impl Browser {
         }
         let _ = self.refresh_saved_passwords();
     }
+    fn import_state_json(&self) -> String {
+        let browsers: Vec<_> = self
+            .detected_browsers
+            .iter()
+            .map(|b| b.item.clone())
+            .collect();
+        import_page::serialize_import_state_json(
+            &browsers,
+            self.selected_browser_index,
+            self.import_feedback.as_ref(),
+            &self.saved_passwords,
+            self.reveal_passwords,
+        )
+    }
+    fn mount_import_page_if_needed(&mut self, id: TabId) -> Result<()> {
+        if !self.engine.is_internal_html_loaded(id) {
+            let html = import_page::render_embedded_html();
+            self.engine.load_internal_html(id, &html)?;
+        }
+        Ok(())
+    }
+    fn push_import_state_to_tab(&self, id: TabId) -> Result<()> {
+        if self.engine.is_internal_html_loaded(id) {
+            let json = self.import_state_json();
+            self.engine.post_web_message_json(id, &json)?;
+        }
+        Ok(())
+    }
+    fn push_import_state_to_open_tabs(&self) {
+        let json = self.import_state_json();
+        for win in &self.windows {
+            for tab in win.tabs.tabs() {
+                if tab.target == NavigationTarget::NativeImportPasswords
+                    && self.engine.is_internal_html_loaded(tab.id)
+                {
+                    let _ = self.engine.post_web_message_json(tab.id, &json);
+                }
+            }
+        }
+    }
+    fn reload_active_tab_in(
+        &mut self,
+        w_idx: usize,
+        active: TabId,
+        mode: petal_core::ReloadMode,
+    ) -> Result<()> {
+        if self.windows[w_idx]
+            .tabs
+            .get_tab(active)
+            .is_some_and(|t| t.target == NavigationTarget::NativeImportPasswords)
+        {
+            self.refresh_detected_browsers();
+            self.refresh_saved_passwords()?;
+            let was_loaded = self.engine.is_internal_html_loaded(active);
+            self.mount_import_page_if_needed(active)?;
+            if was_loaded {
+                self.push_import_state_to_open_tabs();
+            }
+        } else {
+            self.engine.reload(active, mode)?;
+        }
+        Ok(())
+    }
+    fn handle_import_web_message(&mut self, w_idx: usize, id: TabId, raw_json: &str) -> Result<()> {
+        let Some(action) = import_page::parse_web_message(raw_json) else {
+            return Ok(());
+        };
+        match action {
+            import_page::ImportWebAction::Ready => {
+                self.ensure_import_state_loaded();
+                self.push_import_state_to_tab(id)?;
+            }
+            import_page::ImportWebAction::RescanBrowsers => {
+                self.refresh_detected_browsers();
+                self.import_feedback = None;
+                self.push_import_state_to_open_tabs();
+            }
+            import_page::ImportWebAction::SelectBrowser(idx) => {
+                if idx < self.detected_browsers.len() {
+                    self.selected_browser_index = Some(idx);
+                }
+                self.push_import_state_to_open_tabs();
+            }
+            import_page::ImportWebAction::ImportBrowser(idx) => {
+                self.run_import_from_browser(idx)?;
+                self.push_import_state_to_open_tabs();
+            }
+            import_page::ImportWebAction::ImportCsv => {
+                self.run_import_from_csv(w_idx)?;
+                self.push_import_state_to_open_tabs();
+            }
+            import_page::ImportWebAction::ExportCsv => {
+                self.run_export_to_csv(w_idx)?;
+                self.push_import_state_to_open_tabs();
+            }
+            import_page::ImportWebAction::ToggleReveal => {
+                self.reveal_passwords = !self.reveal_passwords;
+                self.push_import_state_to_open_tabs();
+            }
+            import_page::ImportWebAction::DeletePassword(pw_id) => {
+                self.storage
+                    .enqueue_write(StorageWriteOp::DeletePassword { id: pw_id })?;
+                self.refresh_saved_passwords()?;
+                self.push_import_state_to_open_tabs();
+            }
+            import_page::ImportWebAction::ClearAll => {
+                self.storage.enqueue_write(StorageWriteOp::ClearPasswords)?;
+                self.refresh_saved_passwords()?;
+                self.import_feedback = Some(ImportFeedback {
+                    tone: ImportStatusTone::Info,
+                    title: "Saved logins cleared".to_owned(),
+                    detail: "All imported passwords stored in Petal have been removed.".to_owned(),
+                });
+                self.push_import_state_to_open_tabs();
+            }
+        }
+        Ok(())
+    }
     fn open_import_passwords_tab_in(&mut self, w_idx: usize, active: TabId) -> Result<()> {
         self.refresh_detected_browsers();
         self.refresh_saved_passwords()?;
-        if let Some(existing_id) = self.windows[w_idx]
+        let target_id = if let Some(existing_id) = self.windows[w_idx]
             .tabs
             .tabs()
             .iter()
@@ -743,6 +882,7 @@ impl Browser {
         {
             self.windows[w_idx].tabs.activate_tab(existing_id)?;
             self.sync_visibility(w_idx)?;
+            existing_id
         } else if self.windows[w_idx]
             .tabs
             .get_tab(active)
@@ -754,6 +894,7 @@ impl Browser {
                 NavigationTarget::NativeImportPasswords,
                 "Import Passwords",
             )?;
+            active
         } else {
             let profile = self.windows[w_idx]
                 .tabs
@@ -776,6 +917,12 @@ impl Browser {
                 false,
             )?;
             self.sync_visibility(w_idx)?;
+            id
+        };
+        let was_loaded = self.engine.is_internal_html_loaded(target_id);
+        self.mount_import_page_if_needed(target_id)?;
+        if was_loaded {
+            self.push_import_state_to_tab(target_id)?;
         }
         Ok(())
     }
@@ -803,6 +950,44 @@ impl Browser {
             self.refresh_saved_passwords()?;
         }
         self.import_feedback = Some(outcome.feedback);
+        Ok(())
+    }
+    fn run_export_to_csv(&mut self, w_idx: usize) -> Result<()> {
+        self.refresh_saved_passwords()?;
+        if self.saved_passwords.is_empty() {
+            self.import_feedback = Some(ImportFeedback {
+                tone: ImportStatusTone::Info,
+                title: "No saved passwords to export".to_owned(),
+                detail: "Import a CSV file first so you have logins in Petal to export.".to_owned(),
+            });
+            return Ok(());
+        }
+        let owner_hwnd = self.windows[w_idx].chrome.window.parent_hwnd();
+        let Some(path) = pick_password_csv_save_file(owner_hwnd) else {
+            return Ok(());
+        };
+        let csv = import_page::format_passwords_csv(&self.saved_passwords);
+        match std::fs::write(&path, csv.as_bytes()) {
+            Ok(()) => {
+                let count = self.saved_passwords.len();
+                let filename = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("petal-passwords.csv");
+                self.import_feedback = Some(ImportFeedback {
+                    tone: ImportStatusTone::Success,
+                    title: format!("Exported {count} login(s) to {filename}"),
+                    detail: "Keep this CSV file in a safe place and delete it once you no longer need it.".to_owned(),
+                });
+            }
+            Err(err) => {
+                self.import_feedback = Some(ImportFeedback {
+                    tone: ImportStatusTone::Error,
+                    title: "Could not export passwords to CSV".to_owned(),
+                    detail: err.to_string(),
+                });
+            }
+        }
         Ok(())
     }
     fn toggle_fullscreen_in(&mut self, w_idx: usize) -> Result<()> {
@@ -886,7 +1071,7 @@ impl Browser {
             UiCommand::ToggleMute(id) => self
                 .engine
                 .set_audio_muted(id, !self.engine.is_audio_muted(id)?)?,
-            UiCommand::Reload(mode) => self.engine.reload(active, mode)?,
+            UiCommand::Reload(mode) => self.reload_active_tab_in(w_idx, active, mode)?,
             UiCommand::Stop => self.engine.stop(active)?,
             UiCommand::ZoomDelta(delta) => self
                 .engine
@@ -929,6 +1114,11 @@ impl Browser {
             .is_some_and(|t| t.target == NavigationTarget::NativeImportPasswords)
         {
             self.ensure_import_state_loaded();
+            let was_loaded = self.engine.is_internal_html_loaded(id);
+            self.mount_import_page_if_needed(id)?;
+            if was_loaded {
+                self.push_import_state_to_tab(id)?;
+            }
         }
         Ok(())
     }
@@ -950,6 +1140,7 @@ impl Browser {
                 let _ = self.refresh_history();
             } else if target == NavigationTarget::NativeImportPasswords {
                 self.ensure_import_state_loaded();
+                self.mount_import_page_if_needed(id)?;
             }
         }
         Ok(())
@@ -1018,6 +1209,16 @@ impl Browser {
             }
             UiCommand::ToggleShowPasswords => {
                 self.reveal_passwords = !self.reveal_passwords;
+            }
+            UiCommand::SaveCapturedPassword {
+                origin_url,
+                username,
+                password,
+            } => {
+                self.save_captured_password_in(w_idx, origin_url, username, password)?;
+            }
+            UiCommand::DismissPasswordPrompt => {
+                self.windows[w_idx].password_prompt = None;
             }
             UiCommand::SearchHistory(query) => {
                 self.history_query = query;
@@ -1107,6 +1308,7 @@ impl Browser {
                 self.windows[w_idx].content_fullscreen_tab = None;
                 self.sync_fullscreen(w_idx)?;
             }
+            let is_import_page = target == NavigationTarget::NativeImportPasswords;
             let title = match target {
                 NavigationTarget::NativeBookmarks => "Bookmarks",
                 NavigationTarget::NativeDownloads => "Downloads",
@@ -1121,7 +1323,11 @@ impl Browser {
                 }
                 _ => "New tab",
             };
-            return self.update_in(w_idx, active, Some(target), Some(title.into()));
+            self.update_in(w_idx, active, Some(target), Some(title.into()))?;
+            if is_import_page {
+                self.mount_import_page_if_needed(active)?;
+            }
+            return Ok(());
         }
         if !self.windows[w_idx]
             .tabs
@@ -1302,6 +1508,13 @@ impl Browser {
             if win.content_fullscreen_tab == Some(id) {
                 win.content_fullscreen_tab = None;
             }
+            if win
+                .password_prompt
+                .as_ref()
+                .is_some_and(|(tab_id, _)| *tab_id == id)
+            {
+                win.password_prompt = None;
+            }
             win.tabs.tabs().is_empty()
         };
         if self.windows.iter().all(|w| w.filtered.is_empty()) {
@@ -1428,6 +1641,139 @@ impl Browser {
             .update_tab_navigation(id, target, title, history)?;
         Ok(())
     }
+    fn save_captured_password_in(
+        &mut self,
+        w_idx: usize,
+        origin_url: String,
+        username: String,
+        password: String,
+    ) -> Result<()> {
+        let prompt_tab = self.windows[w_idx].password_prompt.take().map(|(id, _)| id);
+        let is_normal = prompt_tab
+            .and_then(|id| self.windows[w_idx].tabs.get_tab(id))
+            .is_some_and(|t| t.profile == ProfileMode::Normal);
+        if !is_normal || password.is_empty() || !autofill_match::is_http_or_https(&origin_url) {
+            return Ok(());
+        }
+        self.storage
+            .enqueue_write(StorageWriteOp::UpsertPassword(PasswordRecord {
+                id: 0,
+                origin_url,
+                username,
+                password,
+                source_browser: "Petal".to_owned(),
+                created_at_secs: timestamp(),
+            }))?;
+        self.refresh_saved_passwords()?;
+        self.push_import_state_to_open_tabs();
+        Ok(())
+    }
+    fn handle_credential_query(&self, id: TabId, origin_url: &str) {
+        let matches = autofill_match::matching_credentials(&self.saved_passwords, origin_url);
+        let json = autofill_match::serialize_matches_json(&matches);
+        let _ = self.engine.post_autofill_message(id, origin_url, &json);
+    }
+    fn handle_credential_fill_request(&self, id: TabId, origin_url: &str, credential_id: i64) {
+        let matches = autofill_match::matching_credentials(&self.saved_passwords, origin_url);
+        if let Some(item) = matches.into_iter().find(|item| item.id == credential_id) {
+            let json = autofill_match::serialize_fill_json(&item.username, &item.password);
+            let _ = self.engine.post_autofill_message(id, origin_url, &json);
+        }
+    }
+    fn handle_credential_submitted(
+        &mut self,
+        id: TabId,
+        origin_url: &str,
+        username: String,
+        password: String,
+    ) {
+        let Some(w_idx) = self.window_index_for_tab(id) else {
+            return;
+        };
+        if self.windows[w_idx]
+            .tabs
+            .get_tab(id)
+            .is_none_or(|t| t.profile != ProfileMode::Normal)
+            || password.is_empty()
+            || !autofill_match::is_http_or_https(origin_url)
+        {
+            return;
+        }
+        if autofill_match::has_exact_credential(
+            &self.saved_passwords,
+            origin_url,
+            &username,
+            &password,
+        ) {
+            if self.windows[w_idx]
+                .password_prompt
+                .as_ref()
+                .is_some_and(|(tab_id, _)| *tab_id == id)
+            {
+                self.windows[w_idx].password_prompt = None;
+            }
+            return;
+        }
+        let existing_origin =
+            autofill_match::matching_credentials(&self.saved_passwords, origin_url)
+                .into_iter()
+                .find(|item| item.username == username)
+                .map(|item| item.origin_url.clone());
+        let is_update = existing_origin.is_some();
+        let canonical_origin =
+            existing_origin.unwrap_or_else(|| autofill_match::origin_root_url(origin_url));
+        let host_label = autofill_match::normalized_credential_host(&canonical_origin);
+        self.windows[w_idx].password_prompt = Some((
+            id,
+            PasswordPromptModel {
+                origin_url: canonical_origin,
+                host_label,
+                username,
+                password,
+                is_update,
+            },
+        ));
+    }
+    fn handle_web_message_event(&mut self, id: TabId, raw_json: &str) -> Result<()> {
+        if let Some(w_idx) = self.window_index_for_tab(id)
+            && self.windows[w_idx]
+                .tabs
+                .get_tab(id)
+                .is_some_and(|t| t.target == NavigationTarget::NativeImportPasswords)
+        {
+            self.handle_import_web_message(w_idx, id, raw_json)?;
+        }
+        Ok(())
+    }
+    fn handle_finished_event(&mut self, id: TabId, success: bool) -> Result<()> {
+        let Some(w_idx) = self.window_index_for_tab(id) else {
+            return Ok(());
+        };
+        if let Some(y) = self.windows[w_idx]
+            .restore_scroll
+            .remove(&id)
+            .filter(|_| success)
+        {
+            self.engine.restore_scroll(id, y)?;
+        }
+        self.windows[w_idx].loading.remove(&id);
+        if let Some(tab) = self.windows[w_idx]
+            .tabs
+            .get_tab(id)
+            .filter(|t| success && t.profile == ProfileMode::Normal)
+        {
+            let NavigationTarget::Url(url) = &tab.target else {
+                return Ok(());
+            };
+            self.storage
+                .enqueue_write(StorageWriteOp::RecordVisit(HistoryRecord {
+                    url: url.clone(),
+                    title: tab.title.clone(),
+                    visited_at_secs: timestamp(),
+                }))?;
+        }
+        Ok(())
+    }
     fn page_event(&mut self, event: PageEvent) -> Result<()> {
         match event {
             PageEvent::Source(id, url) => {
@@ -1445,34 +1791,7 @@ impl Browser {
                     self.windows[w_idx].loading.insert(id);
                 }
             }
-            PageEvent::Finished(id, success) => {
-                let Some(w_idx) = self.window_index_for_tab(id) else {
-                    return Ok(());
-                };
-                if let Some(y) = self.windows[w_idx]
-                    .restore_scroll
-                    .remove(&id)
-                    .filter(|_| success)
-                {
-                    self.engine.restore_scroll(id, y)?;
-                }
-                self.windows[w_idx].loading.remove(&id);
-                if let Some(tab) = self.windows[w_idx]
-                    .tabs
-                    .get_tab(id)
-                    .filter(|t| success && t.profile == ProfileMode::Normal)
-                {
-                    let NavigationTarget::Url(url) = &tab.target else {
-                        return Ok(());
-                    };
-                    self.storage
-                        .enqueue_write(StorageWriteOp::RecordVisit(HistoryRecord {
-                            url: url.clone(),
-                            title: tab.title.clone(),
-                            visited_at_secs: timestamp(),
-                        }))?;
-                }
-            }
+            PageEvent::Finished(id, success) => self.handle_finished_event(id, success)?,
             PageEvent::History(_) | PageEvent::AudioPlaying(_, _) | PageEvent::AudioMuted(_, _) => {
             }
             PageEvent::Fullscreen(id, fullscreen) => {
@@ -1489,6 +1808,25 @@ impl Browser {
             }
             PageEvent::Download(notice) => {
                 self.record_download(notice)?;
+            }
+            PageEvent::WebMessage(id, raw_json) => self.handle_web_message_event(id, &raw_json)?,
+            PageEvent::CredentialQuery { tab, origin_url } => {
+                self.handle_credential_query(tab, &origin_url);
+            }
+            PageEvent::CredentialFillRequest {
+                tab,
+                origin_url,
+                credential_id,
+            } => {
+                self.handle_credential_fill_request(tab, &origin_url, credential_id);
+            }
+            PageEvent::CredentialSubmitted {
+                tab,
+                origin_url,
+                username,
+                password,
+            } => {
+                self.handle_credential_submitted(tab, &origin_url, username, password);
             }
             PageEvent::Favicon(id, icon) => {
                 let Some(w_idx) = self.window_index_for_tab(id) else {
@@ -1593,28 +1931,24 @@ impl Browser {
         native_home.show_downloads_view =
             matches!(active.target, NavigationTarget::NativeDownloads);
         native_home.show_history_view = matches!(active.target, NavigationTarget::NativeHistory);
-        native_home.show_import_passwords_view =
-            matches!(active.target, NavigationTarget::NativeImportPasswords);
+        native_home.show_import_passwords_view = false;
         if native_home.show_history_view {
             native_home.search_query.clone_from(&self.history_query);
             native_home.history.clone_from(&self.history);
         }
-        if native_home.show_import_passwords_view {
-            native_home.detected_browsers = self
-                .detected_browsers
-                .iter()
-                .map(|b| b.item.clone())
-                .collect();
-            native_home.selected_browser_index = self.selected_browser_index;
-            native_home
-                .import_feedback
-                .clone_from(&self.import_feedback);
-            native_home
-                .saved_passwords
-                .clone_from(&self.saved_passwords);
-            native_home.reveal_passwords = self.reveal_passwords;
-        }
         native_home.downloads.clone_from(&self.downloads);
+        let showing_native_home = is_gdi_native_surface(&active.target);
+        let password_prompt = if !win.is_fullscreen()
+            && !showing_native_home
+            && active.target != NavigationTarget::NativeImportPasswords
+        {
+            win.password_prompt
+                .as_ref()
+                .filter(|(tab_id, _)| *tab_id == active.id)
+                .map(|(_, prompt)| prompt.clone())
+        } else {
+            None
+        };
         let model = ChromeViewModel {
             tabs,
             address_bar_text: address.into(),
@@ -1624,18 +1958,22 @@ impl Browser {
             shields_active: win.filtered.contains(&active.id),
             current_url_bookmarked,
             show_bookmarks_bar: win.show_bookmarks_bar,
-            showing_native_home: active.target.is_native_surface(),
+            showing_native_home,
             fullscreen: win.is_fullscreen(),
             mergeable_windows,
             native_home,
+            password_prompt,
             ..Default::default()
         };
+        let chrome_height_px = model.chrome_height_px();
         let win = &mut self.windows[w_idx];
         win.chrome.monitor_background(monitor);
         win.chrome.set_address(&model.address_bar_text);
         let focus_history_search = std::mem::take(&mut win.focus_history_search_next)
             && model.native_home.show_history_view;
         win.chrome.window.render(&model)?;
+        win.chrome
+            .sync_password_prompt(model.password_prompt.as_ref(), chrome_height_px);
         if focus_history_search {
             win.chrome.focus_history_search();
         }

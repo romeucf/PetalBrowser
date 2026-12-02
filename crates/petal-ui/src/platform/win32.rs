@@ -10,13 +10,14 @@ mod desktop;
 mod import_passwords_view;
 mod main_menu;
 mod omnibox_popup;
+mod password_prompt;
 mod tab_motion;
 pub use default_browser::{
     is_default_browser, open_default_browser_settings, register_default_browser,
     try_forward_new_window_to_running_instance, try_forward_urls_to_running_instance,
 };
 pub use desktop::{DesktopChrome, attach_parent_console, dispatch_windows, show_launch_error};
-pub use import_passwords_view::pick_password_csv_file;
+pub use import_passwords_view::{pick_password_csv_file, pick_password_csv_save_file};
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -4091,6 +4092,7 @@ mod tests {
             fullscreen: false,
             mergeable_windows: Vec::new(),
             native_home: NativeHomeModel::new(),
+            password_prompt: None,
         }
     }
 

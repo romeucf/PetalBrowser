@@ -133,6 +133,23 @@ pub struct ChromeViewModel {
     pub mergeable_windows: Vec<String>,
     /// State for the native zero-renderer Home and Bookmarks surfaces.
     pub native_home: NativeHomeModel,
+    /// Optional floating "Save password?" / "Update password?" prompt for the active tab.
+    pub password_prompt: Option<PasswordPromptModel>,
+}
+
+/// Floating native prompt offering to save or update captured login credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasswordPromptModel {
+    /// Origin URL of the submitted login form (scheme + host).
+    pub origin_url: String,
+    /// User-friendly site host label (e.g., `"github.com"`).
+    pub host_label: String,
+    /// Captured username or email (may be empty).
+    pub username: String,
+    /// Captured password.
+    pub password: String,
+    /// True when updating an existing saved username on this site.
+    pub is_update: bool,
 }
 
 impl ChromeViewModel {
@@ -310,6 +327,17 @@ pub enum UiCommand {
     ClearSavedPasswords,
     /// Toggle plaintext/masked password visibility in the Import Passwords view.
     ToggleShowPasswords,
+    /// Persist a captured website credential to local `SQLite` storage.
+    SaveCapturedPassword {
+        /// Origin URL of the login site.
+        origin_url: String,
+        /// Username or email.
+        username: String,
+        /// Password to save or update.
+        password: String,
+    },
+    /// Dismiss the active "Save password?" prompt without saving.
+    DismissPasswordPrompt,
     /// Trigger page translation for the active tab.
     TranslatePage,
 }

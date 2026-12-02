@@ -13,8 +13,8 @@ use windows_sys::Win32::Graphics::Gdi::{
     SelectObject, SetBkMode, SetTextColor, SetViewportOrgEx, TRANSPARENT,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR,
-    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
+    OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 
 use super::{
@@ -73,6 +73,64 @@ pub fn pick_password_csv_file(owner_hwnd: isize) -> Option<PathBuf> {
 
     // SAFETY: `ofn` points to live stack/vec buffers on this UI thread.
     let ok = unsafe { GetOpenFileNameW(&raw mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let end = file_buf
+        .iter()
+        .position(|&ch| ch == 0)
+        .unwrap_or(file_buf.len());
+    let path_str = String::from_utf16_lossy(&file_buf[..end]);
+    if path_str.trim().is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(path_str))
+    }
+}
+
+/// Opens a native Windows Save dialog allowing the user to save all passwords as a `.csv` file.
+pub fn pick_password_csv_save_file(owner_hwnd: isize) -> Option<PathBuf> {
+    let mut file_buf = vec![0_u16; 4096];
+    let default_name: Vec<u16> = "petal-passwords.csv".encode_utf16().collect();
+    file_buf[..default_name.len()].copy_from_slice(&default_name);
+    let filter: Vec<u16> = "Password CSV Files (*.csv)\0*.csv\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title = to_wide_null("Export Passwords to CSV");
+    let def_ext = to_wide_null("csv");
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: u32::try_from(size_of::<OPENFILENAMEW>()).unwrap_or(0),
+        hwndOwner: owner_hwnd as HWND,
+        hInstance: ptr::null_mut(),
+        lpstrFilter: filter.as_ptr(),
+        lpstrCustomFilter: ptr::null_mut(),
+        nMaxCustFilter: 0,
+        nFilterIndex: 1,
+        lpstrFile: file_buf.as_mut_ptr(),
+        nMaxFile: u32::try_from(file_buf.len()).unwrap_or(4096),
+        lpstrFileTitle: ptr::null_mut(),
+        nMaxFileTitle: 0,
+        lpstrInitialDir: ptr::null(),
+        lpstrTitle: title.as_ptr(),
+        Flags: OFN_EXPLORER
+            | OFN_PATHMUSTEXIST
+            | OFN_OVERWRITEPROMPT
+            | OFN_HIDEREADONLY
+            | OFN_NOCHANGEDIR,
+        nFileOffset: 0,
+        nFileExtension: 0,
+        lpstrDefExt: def_ext.as_ptr(),
+        lCustData: 0,
+        lpfnHook: None,
+        lpTemplateName: ptr::null(),
+        pvReserved: ptr::null_mut(),
+        dwReserved: 0,
+        FlagsEx: 0,
+    };
+
+    // SAFETY: `ofn` points to live stack/vec buffers on this UI thread.
+    let ok = unsafe { GetSaveFileNameW(&raw mut ofn) };
     if ok == 0 {
         return None;
     }

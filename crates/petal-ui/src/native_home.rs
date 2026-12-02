@@ -81,12 +81,26 @@ pub enum BrowserKind {
     Brave,
     /// Mozilla Firefox (or Gecko fork).
     Firefox,
-    /// Opera / Opera GX.
+    /// Waterfox.
+    Waterfox,
+    /// Zen Browser.
+    Zen,
+    /// Tor Browser.
+    Tor,
+    /// Opera.
     Opera,
+    /// Opera GX.
+    OperaGx,
     /// Vivaldi.
     Vivaldi,
     /// Arc.
     Arc,
+    /// Apple Safari.
+    Safari,
+    /// `DuckDuckGo` Browser.
+    DuckDuckGo,
+    /// Baidu Browser.
+    Baidu,
     /// Chromium or other compatible browser.
     Other,
 }
@@ -97,12 +111,17 @@ impl BrowserKind {
         match self {
             Self::Chrome => "C",
             Self::Edge => "E",
-            Self::Brave => "B",
+            Self::Brave | Self::Baidu => "B",
             Self::Firefox => "F",
+            Self::Waterfox | Self::Other => "W",
+            Self::Zen => "Z",
+            Self::Tor => "T",
             Self::Opera => "O",
+            Self::OperaGx => "G",
             Self::Vivaldi => "V",
             Self::Arc => "A",
-            Self::Other => "W",
+            Self::Safari => "S",
+            Self::DuckDuckGo => "D",
         }
     }
 }

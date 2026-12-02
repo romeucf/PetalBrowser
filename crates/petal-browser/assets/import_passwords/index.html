@@ -1,0 +1,978 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline' 'self'; script-src 'unsafe-inline'; img-src data:;">
+  <title>Import Passwords &amp; Logins — Petal</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="backdrop" aria-hidden="true"></div>
+
+  <main class="shell">
+    <!-- 0. Export Passwords Hero -->
+    <section class="hero hero--export reveal-stagger" aria-label="Export passwords">
+      <h1 class="hero__title">Export passwords</h1>
+      <p class="hero__subtitle">
+        Download a local CSV copy of all your saved Petal passwords at any time.
+      </p>
+      <div class="hero__actions">
+        <button type="button" class="btn btn--primary" id="btn-export-csv" disabled>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="7 10 12 15 17 10"/>
+            <line x1="12" y1="15" x2="12" y2="3"/>
+          </svg>
+          <span>Download passwords (.csv)</span>
+        </button>
+      </div>
+    </section>
+
+    <!-- 1. Welcoming Onboarding Header -->
+    <header class="hero reveal-stagger">
+      <div class="hero__brand">
+        <div class="petal-crest" aria-hidden="true">
+          <img src="data:image/png;base64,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" alt="" width="40" height="40">
+        </div>
+        <div class="hero__copy">
+          <h2 class="hero__title">Bring your logins to Petal</h2>
+          <p class="hero__subtitle">
+            Move your saved passwords from another browser in a single step, or import a CSV export.
+            Everything stays offline in your local Petal vault.
+          </p>
+        </div>
+      </div>
+    </header>
+
+    <!-- 2. Primary Import Workspace -->
+    <section class="workspace reveal-stagger" aria-label="Import source selection">
+      <div class="panel">
+        <div class="panel__header">
+          <h2 class="step-label">
+            <span class="step-badge" aria-hidden="true">1</span>
+            <span>Detected browsers</span>
+          </h2>
+          <div class="panel__header-actions">
+            <span class="panel__meta" id="detected-count">Scanning&hellip;</span>
+            <button type="button" class="btn btn--ghost" id="btn-rescan">
+              <svg id="rescan-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+                <polyline points="21 3 21 9 15 9"/>
+              </svg>
+              <span>Rescan</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="browser-grid" class="browser-grid" aria-label="Detected browsers"></div>
+
+        <div id="empty-browsers" class="empty-browsers" hidden>
+          <div class="empty-browsers__icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9"/>
+              <path d="M3.6 9h16.8M3.6 15h16.8"/>
+              <path d="M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18"/>
+            </svg>
+          </div>
+          <div>
+            <p class="empty-browsers__title">No installed browsers with saved logins detected</p>
+            <p class="empty-browsers__text">
+              You can still bring all your passwords over by importing a standard CSV export from
+              Chrome, Edge, Brave, Firefox, Bitwarden, 1Password, or any password manager below.
+            </p>
+          </div>
+        </div>
+
+        <div class="action-bar">
+          <button type="button" class="btn btn--primary" id="btn-import-csv">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="17 8 12 3 7 8"/>
+              <line x1="12" y1="3" x2="12" y2="15"/>
+            </svg>
+            <span>Import CSV file&hellip;</span>
+          </button>
+        </div>
+
+        <div id="feedback-banner" class="feedback feedback--info" role="status" aria-live="polite" hidden>
+          <div class="feedback__icon" id="feedback-icon" aria-hidden="true"></div>
+          <div class="feedback__content">
+            <p class="feedback__title" id="feedback-title"></p>
+            <p class="feedback__detail" id="feedback-detail"></p>
+            <div class="feedback__actions" id="feedback-actions" hidden>
+              <button type="button" class="btn btn--secondary btn--inline" id="btn-feedback-csv">
+                Choose CSV file&hellip;
+              </button>
+            </div>
+          </div>
+          <button type="button" class="feedback__dismiss" id="btn-dismiss-feedback" aria-label="Dismiss message">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <line x1="18" y1="6" x2="6" y2="18"/>
+              <line x1="6" y1="6" x2="18" y2="18"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <aside class="side-stack" aria-label="CSV import tips">
+        <div class="guide-panel">
+          <h3 class="guide-panel__title">How to import via CSV</h3>
+          <p class="guide-panel__subtitle">
+            Export your saved passwords as a CSV file from any browser or password manager, then import them into Petal.
+          </p>
+          <ol class="guide-steps">
+            <li>
+              <span class="guide-steps__num">1</span>
+              <span>Open your previous browser&rsquo;s <strong>Password Manager</strong> and choose <strong>Export passwords (.csv)</strong>.</span>
+            </li>
+            <li>
+              <span class="guide-steps__num">2</span>
+              <span>Click <strong>Import CSV file&hellip;</strong> and select the exported file.</span>
+            </li>
+            <li>
+              <span class="guide-steps__num">3</span>
+              <span>Delete the temporary CSV file once your logins appear in Petal below.</span>
+            </li>
+          </ol>
+        </div>
+      </aside>
+    </section>
+
+    <!-- 3. Saved Logins Vault -->
+    <section class="vault reveal-stagger" aria-label="Saved logins vault">
+      <div class="vault__toolbar">
+        <div class="vault__title-group">
+          <h2 class="vault__title">Saved Logins</h2>
+          <span class="count-pill" id="saved-count-pill">0</span>
+        </div>
+
+        <div class="vault__controls">
+          <div class="search-box">
+            <svg class="search-box__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="7"/>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+            </svg>
+            <input
+              type="search"
+              id="vault-search"
+              class="search-box__input"
+              placeholder="Search sites or usernames (/)"
+              aria-label="Search saved logins"
+              autocomplete="off"
+              spellcheck="false"
+            >
+            <button type="button" id="btn-clear-search" class="search-box__clear" aria-label="Clear search" hidden>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <line x1="18" y1="6" x2="6" y2="18"/>
+                <line x1="6" y1="6" x2="18" y2="18"/>
+              </svg>
+            </button>
+          </div>
+
+          <button type="button" class="btn btn--ghost" id="btn-toggle-reveal" aria-pressed="false">
+            <svg id="reveal-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2 12s3.8-7 10-7 10 7 10 7-3.8 7-10 7S2 12 2 12z"/>
+              <circle cx="12" cy="12" r="3"/>
+            </svg>
+            <span id="reveal-label">Show passwords</span>
+          </button>
+
+          <button type="button" class="btn btn--danger-ghost" id="btn-clear-all" hidden>
+            Clear all
+          </button>
+
+          <div class="clear-confirm" id="clear-confirm-group" hidden>
+            <button type="button" class="btn btn--danger-solid" id="btn-confirm-clear">
+              Confirm clear
+            </button>
+            <button type="button" class="btn btn--ghost" id="btn-cancel-clear">
+              Cancel
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div id="source-filters" class="source-filters" role="group" aria-label="Filter by import source" hidden></div>
+
+      <div id="vault-columns" class="vault__columns" aria-hidden="true" hidden>
+        <span>Site</span>
+        <span>Username</span>
+        <span>Password</span>
+        <span>Source</span>
+        <span></span>
+      </div>
+
+      <ul id="vault-list" class="vault__list" aria-label="Saved login entries"></ul>
+
+      <div id="vault-empty" class="vault__empty" hidden>
+        <div class="vault__empty-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="4" y="11" width="16" height="10" rx="2"/>
+            <path d="M8 11V7a4 4 0 0 1 8 0v4"/>
+          </svg>
+        </div>
+        <p class="vault__empty-title" id="vault-empty-title">No saved logins in Petal yet</p>
+        <p class="vault__empty-text" id="vault-empty-text">
+          Choose one of your installed browsers above or import a CSV export to bring your accounts into Petal.
+        </p>
+        <button type="button" class="btn btn--ghost" id="btn-reset-filters" hidden>Clear search &amp; filters</button>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    (() => {
+      'use strict';
+
+      const hasWebViewBridge = Boolean(
+        window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function'
+      );
+
+      const state = {
+        detectedBrowsers: [],
+        selectedBrowserIndex: null,
+        importFeedback: null,
+        savedPasswords: [],
+        revealPasswords: false,
+        searchQuery: '',
+        sourceFilter: 'all',
+        revealedRowIds: new Set(),
+        dismissedFeedbackKey: null,
+        confirmingClear: false,
+        busyImporting: false,
+      };
+
+      let clearConfirmTimer = null;
+
+      const el = {
+        detectedCount: document.getElementById('detected-count'),
+        browserGrid: document.getElementById('browser-grid'),
+        emptyBrowsers: document.getElementById('empty-browsers'),
+        btnRescan: document.getElementById('btn-rescan'),
+        rescanIcon: document.getElementById('rescan-icon'),
+        btnExportCsv: document.getElementById('btn-export-csv'),
+        btnImportCsv: document.getElementById('btn-import-csv'),
+        feedbackBanner: document.getElementById('feedback-banner'),
+        feedbackIcon: document.getElementById('feedback-icon'),
+        feedbackTitle: document.getElementById('feedback-title'),
+        feedbackDetail: document.getElementById('feedback-detail'),
+        feedbackActions: document.getElementById('feedback-actions'),
+        btnFeedbackCsv: document.getElementById('btn-feedback-csv'),
+        btnDismissFeedback: document.getElementById('btn-dismiss-feedback'),
+        savedCountPill: document.getElementById('saved-count-pill'),
+        vaultSearch: document.getElementById('vault-search'),
+        btnClearSearch: document.getElementById('btn-clear-search'),
+        btnToggleReveal: document.getElementById('btn-toggle-reveal'),
+        revealIcon: document.getElementById('reveal-icon'),
+        revealLabel: document.getElementById('reveal-label'),
+        btnClearAll: document.getElementById('btn-clear-all'),
+        clearConfirmGroup: document.getElementById('clear-confirm-group'),
+        btnConfirmClear: document.getElementById('btn-confirm-clear'),
+        btnCancelClear: document.getElementById('btn-cancel-clear'),
+        sourceFilters: document.getElementById('source-filters'),
+        vaultColumns: document.getElementById('vault-columns'),
+        vaultList: document.getElementById('vault-list'),
+        vaultEmpty: document.getElementById('vault-empty'),
+        vaultEmptyTitle: document.getElementById('vault-empty-title'),
+        vaultEmptyText: document.getElementById('vault-empty-text'),
+        btnResetFilters: document.getElementById('btn-reset-filters'),
+      };
+
+      const SITE_HUES = ['#6E7BF2', '#10B981', '#F59E0B', '#EC4899', '#38BDF8', '#A78BFA'];
+
+      function postToHost(payload) {
+        if (hasWebViewBridge) {
+          window.chrome.webview.postMessage(payload);
+        } else {
+          handlePreviewAction(payload);
+        }
+      }
+
+      function extractHost(url) {
+        const trimmed = (url || '').trim();
+        const withoutScheme = trimmed.includes('://') ? trimmed.split('://')[1] : trimmed;
+        const authority = withoutScheme.split(/[/?#]/)[0] || '';
+        const hostOnly = authority.includes('@') ? authority.split('@').pop() : authority;
+        return (hostOnly || trimmed).replace(/^www\./i, '');
+      }
+
+      function hashColor(str) {
+        let h = 0;
+        for (let i = 0; i < str.length; i++) {
+          h = ((h << 5) - h + str.charCodeAt(i)) | 0;
+        }
+        return SITE_HUES[Math.abs(h) % SITE_HUES.length];
+      }
+
+      function browserSvg(kind) {
+        switch (kind) {
+          case 'chrome':
+            return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="-10 -10 276 276"><defs><linearGradient id="ch-a" x1="145" x2="34" y1="253" y2="61" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#1e8e3e"/><stop offset="1" stop-color="#34a853"/></linearGradient><linearGradient id="ch-b" x1="111" x2="222" y1="254" y2="62" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#fcc934"/><stop offset="1" stop-color="#fbbc04"/></linearGradient><linearGradient id="ch-c" x1="17" x2="239" y1="80" y2="80" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#d93025"/><stop offset="1" stop-color="#ea4335"/></linearGradient></defs><circle cx="128" cy="128" r="64" fill="#fff"/><path fill="url(#ch-a)" d="M96 183.4A63.7 63.7 0 0 1 72.6 160L17.2 64A128 128 0 0 0 128 256l55.4-96A64 64 0 0 1 96 183.4Z"/><path fill="url(#ch-b)" d="M192 128a63.7 63.7 0 0 1-8.6 32L128 256A128 128 0 0 0 238.9 64h-111a64 64 0 0 1 64 64Z"/><circle cx="128" cy="128" r="52" fill="#1a73e8"/><path fill="url(#ch-c)" d="M96 72.6a63.7 63.7 0 0 1 32-8.6h110.8a128 128 0 0 0-221.7 0l55.5 96A64 64 0 0 1 96 72.6Z"/></svg>';
+          case 'brave':
+            return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2770 2770"><defs><linearGradient id="br-a" y1="51%" y2="51%"><stop offset=".4" stop-color="#f50"/><stop offset=".6" stop-color="#ff2000"/></linearGradient><linearGradient id="br-b" x1="2%" y1="51%" y2="51%"><stop offset="0" stop-color="#ff452a"/><stop offset="1" stop-color="#ff2000"/></linearGradient></defs><path fill="url(#br-a)" d="M2395 723l60-147-170-176c-92-92-288-38-288-38l-222-252H992L769 363s-196-53-288 37L311 575l60 147-75 218 250 953c52 204 87 283 234 387l457 310c44 27 98 74 147 74s103-47 147-74l457-310c147-104 182-183 234-387l250-953z"/><path fill="#fff" d="M1935 524s287 347 287 420c0 75-36 94-72 133l-215 230c-20 20-63 54-38 113 25 60 60 134 20 210-40 77-110 128-155 120a820 820 0 01-190-90c-38-25-160-126-160-165s126-110 150-124c23-16 130-78 132-102s2-30-30-90-88-140-80-192c10-52 100-80 167-105l207-78c16-8 12-15-36-20-48-4-183-22-244-5s-163 43-173 57c-8 14-16 14-7 62l58 315c4 40 12 67-30 77-44 10-117 27-142 27s-99-17-142-27-35-37-30-77c4-40 48-268 57-315 10-48 1-48-7-62-10-14-113-40-174-57-60-17-196 1-244 6-48 4-52 10-36 20l207 77c66 25 158 53 167 105 10 53-47 132-80 192s-32 66-30 90 110 86 132 102c24 15 150 85 150 124s-119 140-159 165a820 820 0 01-190 90c-45 8-115-43-156-120-40-76-4-150 20-210 25-60-17-92-38-113l-215-230c-35-37-71-57-71-131s287-420 287-420l273 44c32 0 103-27 168-50 65-20 110-22 110-22s44 0 110 22 136 50 168 50c33 0 275-47 275-47zm-215 1328c18 10 7 32-10 44l-254 198c-20 20-52 50-73 50s-52-30-73-50a13200 13200 0 00-255-198c-16-12-27-33-10-44l150-80a870 870 0 01188-73c15 0 110 34 187 73l150 80z"/><path fill="url(#br-b)" d="M1999 363l-224-253H992L769 363s-196-53-288 37c0 0 260-23 350 123l276 47c32 0 103-27 168-50 65-20 110-22 110-22s44 0 110 22 136 50 168 50c33 0 275-47 275-47 90-146 350-123 350-123-92-92-288-38-288-38"/></svg>';
+          case 'edge':
+            return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 27600 27600"><defs><linearGradient id="ed-b" x1="6870" x2="24704" y1="18705" y2="18705" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#0c59a4"/><stop offset="1" stop-color="#114a8b"/></linearGradient><linearGradient id="ed-c" x1="16272" x2="5133" y1="10968" y2="23102" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#1b9de2"/><stop offset=".16" stop-color="#1595df"/><stop offset=".67" stop-color="#0680d7"/><stop offset="1" stop-color="#0078d4"/></linearGradient><radialGradient id="ed-f" cx="2523" cy="4680" r="20243" gradientTransform="matrix(-.03715 .99931 -2.12836 -.07913 13579 3530)" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#35c1f1"/><stop offset=".11" stop-color="#34c1ed"/><stop offset=".23" stop-color="#2fc2df"/><stop offset=".31" stop-color="#2bc3d2"/><stop offset=".67" stop-color="#36c752"/></radialGradient><radialGradient id="ed-g" cx="24247" cy="7758" r="9734" gradientTransform="matrix(.28109 .95968 -.78353 .22949 24510 -16292)" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#66eb6e"/><stop offset="1" stop-color="#66eb6e" stop-opacity="0"/></radialGradient></defs><path fill="url(#ed-b)" d="M24105 20053a9345 9345 0 01-1053 472 10202 10202 0 01-3590 646c-4732 0-8855-3255-8855-7432 0-1175 680-2193 1643-2729-4280 180-5380 4640-5380 7253 0 7387 6810 8137 8276 8137 791 0 1984-230 2704-456l130-44a12834 12834 0 006660-5282c220-350-168-757-535-565z"/><path fill="url(#ed-c)" d="M11571 25141a7913 7913 0 01-2273-2137 8145 8145 0 01-1514-4740 8093 8093 0 013093-6395 8082 8082 0 011373-859c312-148 846-414 1554-404a3236 3236 0 012569 1297 3184 3184 0 01636 1866c0-21 2446-7960-8005-7960-4390 0-8004 4166-8004 7820 0 2319 538 4170 1212 5604a12833 12833 0 007684 6757 12795 12795 0 003908 610c1414 0 2774-233 4045-656a7575 7575 0 01-6278-803z"/><path fill="url(#ed-f)" d="M16231 15886c-80 105-330 250-330 566 0 260 170 512 472 723 1438 1003 4149 868 4156 868a5954 5954 0 003027-839 6147 6147 0 001133-850 6180 6180 0 001910-4437c26-2242-796-3732-1133-4392-2120-4141-6694-6525-11668-6525-7011 0-12703 5635-12798 12620 47-3654 3679-6605 7996-6605 350 0 2346 34 4200 1007 1634 858 2490 1894 3086 2921 618 1067 728 2415 728 2952s-271 1333-780 1990z"/><path fill="url(#ed-g)" d="M16231 15886c-80 105-330 250-330 566 0 260 170 512 472 723 1438 1003 4149 868 4156 868a5954 5954 0 003027-839 6147 6147 0 001133-850 6180 6180 0 001910-4437c26-2242-796-3732-1133-4392-2120-4141-6694-6525-11668-6525-7011 0-12703 5635-12798 12620 47-3654 3679-6605 7996-6605 350 0 2346 34 4200 1007 1634 858 2490 1894 3086 2921 618 1067 728 2415 728 2952s-271 1333-780 1990z"/></svg>';
+          case 'opera':
+            return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1090 1090"><defs><linearGradient id="op-a" x1="461" x2="461" y1="59" y2="1033" gradientUnits="userSpaceOnUse"><stop offset=".6" stop-color="#ff1b2d"/><stop offset="1" stop-color="#a70014"/></linearGradient><linearGradient id="op-b" x1="714" x2="714" y1="116" y2="978" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#9c0000"/><stop offset=".7" stop-color="#ff4b4b"/></linearGradient></defs><path fill="url(#op-a)" d="M545 42.5a502.5 502.5 0 10334.9 877.1 362.4 362.4 0 01-201.4 61.5c-119.7 0-226.8-59.4-299-153-55.6-65.6-91.5-162.5-94-271.3V533c2.5-108.8 38.4-205.8 94-271.3 72-93.6 179.3-153 299-153 73.6 0 142.5 22.5 201.4 61.6a500.8 500.8 0 00-333-127.9h-2z"/><path fill="url(#op-b)" d="M379.6 261.8c46-54.4 105.7-87.3 170.7-87.3 146.3 0 265 166 265 370.4 0 204.6-118.6 370.4-265 370.4-65 0-124.6-32.8-170.7-87.2 72 93.6 179.2 153 299 153A363 363 0 00880 919.6 501 501 0 001047.5 545a501.1 501.1 0 00-167.6-374.6 362.4 362.4 0 00-201.4-61.5c-119.7 0-226.8 59.4-299 153"/></svg>';
+          case 'opera_gx':
+            return '<svg xmlns="http://www.w3.org/2000/svg" fill="#fa1e4e" viewBox="0 0 6260 6260"><path d="M4874 5070a1839 1839 0 01-1015 310c-585 0-1140-286-1522-785l-4-5c-293-348-468-860-480-1400v-127c12-543 187-1054 484-1407 382-500 937-785 1522-785a1840 1840 0 011015 310 2629 2629 0 010 3890m-1867 670A2608 2608 0 01527 3125 2615 2615 0 013134 508h6a2540 2540 0 01668 90c-652 16-1265 340-1684 887-333 395-532 968-545 1576v133c13 604 210 1176 543 1570 423 552 1036 874 1687 890a2620 2620 0 01-803 87M5048 970a2866 2866 0 00-1917-736A2888 2888 0 00254 3126a2880 2880 0 002877 2894 2860 2860 0 001917-736 2904 2904 0 000-4313m-1390 333c513 330 867 1024 867 1826s-354 1495-867 1826c655-55 1175-850 1175-1826s-520-1770-1175-1826"/></svg>';
+          case 'vivaldi':
+            return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1900 1900"><defs><linearGradient id="vv-a" x1="61.24" x2="145.33" y1="37.94" y2="183.58" gradientUnits="userSpaceOnUse"><stop offset="0" stop-opacity=".2"/><stop offset=".79" stop-opacity=".05"/></linearGradient></defs><path fill="#ef3939" d="M944 1830c386 0 600 0 740-140s140-354 140-740 0-600-140-740S1330 70 944 70s-600 0-740 140S64 564 64 950s0 600 140 740 354 140 740 140z"/><path fill="url(#vv-a)" d="M151.6 62.4A66 66 0 0030.5 78a65.57 65.57 0 006.8 50.4c.1.2.2.4.4.6l31 53.8 25.5.2c17.1 0 30.9 0 42.2-1.2 14-1.5 24.1-5 31.9-12.8 11.3-11.3 13.5-27.6 13.9-53.8l-30.6-52.8z" transform="scale(10)"/><path fill="#fff" d="M1407 484a657.9 657.9 0 00-932 0 660.9 660.9 0 000 933 657.9 657.9 0 00932 0 660.9 660.9 0 000-933zm-39 304l-326 567c-20 35-49 56-90 59-45 3-80-16-103-55L519 786c-42-73 5-162 89-166 44-2 78 18 101 57 31 52 61 105 91 158l66 114c33 55 80 85 144 89 90 5 174-60 185-156 1-7 1-14 2-18 0-31-6-57-19-82-34-68 2-143 75-160 60-13 121 31 129 91 4 27-1 52-14 75z"/></svg>';
+          case 'firefox':
+            return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 51500 51500"><defs><radialGradient id="ff-f" cx="22.76%" cy="110.11%" r="100%"><stop offset=".35" stop-color="#3a8ee6"/><stop offset=".67" stop-color="#9059ff"/><stop offset="1" stop-color="#c139e6"/></radialGradient><radialGradient id="ff-e" cx="48%" cy="-12%" r="140%"><stop offset=".13" stop-color="#fff44f"/><stop offset=".53" stop-color="#ff980e"/></radialGradient><radialGradient id="ff-m" cx="159.3%" cy="-44.72%" r="313.1%"><stop offset=".09" stop-color="#fff44f"/><stop offset=".63" stop-color="#ff980e"/></radialGradient><linearGradient id="ff-a" x1="87.25%" x2="9.4%" y1="15.5%" y2="93.1%"><stop offset=".05" stop-color="#fff44f"/><stop offset=".37" stop-color="#ff980e"/><stop offset=".53" stop-color="#ff3647"/><stop offset=".7" stop-color="#e31587"/></linearGradient></defs><path fill="url(#ff-a)" d="M47870 16735c-1044-2512-3160-5224-4820-6082 1352 2650 2134 5310 2433 7294l5 40c-2718-6773-7325-9505-11088-15452l-566-920a7372 7372 0 01-265-497 4370 4370 0 01-359-950 63 63 0 00-55-65 82 82 0 00-45 0l-12 7-17 10 10-14c-6037 3536-8085 10076-8274 13350a12025 12025 0 00-6614 2548 7136 7136 0 00-622-470 11134 11134 0 01-68-5873c-2468 1124-4390 2900-5785 4470h-10c-953-1206-886-5187-832-6018-10-52-710 363-802 425a17507 17507 0 00-2349 2012 21048 21048 0 00-2244 2692l-1 3v-3a20284 20284 0 00-3225 7280l-32 160a39700 39700 0 00-237 1500l-5 52a22907 22907 0 00-390 3316l-1 120c0 13270 10760 24030 24032 24030 11887 0 21756-8630 23690-19963l110-927c477-4120-53-8453-1560-12075z"/><path fill="url(#ff-e)" d="M36192 19560l150 110a13070 13070 0 00-2231-2911C26640 9290 32150 563 33080 120l10-13c-6037 3535-8085 10076-8273 13348 280-20 560-43 844-43 4505 0 8430 2477 10530 6150z"/><path fill="url(#ff-f)" d="M25677 21050c-40 598-2150 2660-2890 2660-6834 0-7943 4133-7943 4133 303 3480 2726 6348 5660 7865 134 70 270 130 405 193a13277 13277 0 00706 289 10674 10674 0 003127 603c11978 562 14300-14320 5655-18640 2213-385 4510 505 5794 1407-2100-3672-6025-6150-10530-6150-285 0-564 24-844 43a12025 12025 0 00-6614 2549c366 310 780 724 1650 1583 1630 1606 5813 3270 5822 3465z"/><path fill="url(#ff-m)" d="M14844 27844s1110-4133 7943-4133c740 0 2850-2062 2890-2660s-4370 1836-9023-354c-5024-2363-8836 354-8836 354s1448 3580 5693 3580c-445 3930 1632 8510 6660 10913 113 53 218 112 334 164-2935-1517-5358-4384-5660-7865z"/></svg>';
+          case 'waterfox':
+            return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1419 1419"><defs><linearGradient id="wf-a" x1="427" x2="406" y1="596" y2="384" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#00dffe"/><stop offset="1" stop-color="#62fefa"/></linearGradient><linearGradient id="wf-b" x1="730" x2="433" y1="1172" y2="592" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#10b8f7"/><stop offset="1" stop-color="#2bffff"/></linearGradient><linearGradient id="wf-d" x1="370" x2="50" y1="985" y2="475" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#008aed"/><stop offset="1" stop-color="#05d1ea"/></linearGradient><linearGradient id="wf-e" x1="1082" x2="1323" y1="1014" y2="449" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#2f76eb"/><stop offset="1" stop-color="#7e94f3"/></linearGradient></defs><path fill="#68edfc" d="M615 192c29-27 68-49 119-50 30-1 61 9 82 30 20 19 29 45 27 72-2 29-17 56-38 77-28 28-64 46-100 63-40 19-79 40-111 71-14 14-26 30-38 45-6 6-14 1-17-6-16-38-21-83-13-126 9-47 32-92 67-127 7-7 14-14 22-19z"/><path fill="url(#wf-a)" d="M420 382c18-1 36 8 46 21 14 17 15 39 7 58-14 34-26 70-29 107-1 10 0 21-4 29-7 1-16-5-22-9-34-21-59-56-66-96-6-32 2-68 25-91 12-12 27-19 43-19z"/><circle cx="998" cy="166" r="67" fill="#68edfc"/><path fill="url(#wf-d)" d="M3 561c7-33 22-61 47-84 25-22 56-36 89-39 51-5 103 18 134 59 14 18 22 40 31 61l123 277-68 117c-18 32-34 59-64 78-44 28-104 20-137-20-15-18-24-40-33-61L18 660C4 629-2 595 3 561z"/><path fill="url(#wf-b)" d="M518 1140c-50 86-172 95-234 17-37-47-37-112-8-163l255-445c44-76 125-123 213-123 89 0 170 48 214 126l212 372c28 49 27 110-4 157-53 81-172 82-227 2L744 745 518 1140z"/><path fill="url(#wf-e)" d="M1197 446c72-18 148 16 184 82 29 53 26 118-3 171l-184 333c-37 67-121 91-188 54-65-36-90-118-55-184l168-315c21-40 42-132 78-141z"/></svg>';
+          case 'zen':
+            return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="#f76f53"><path fill-rule="evenodd" clip-rule="evenodd" d="M32 44.31C38.8 44.31 44.31 38.8 44.31 32 44.31 25.2 38.8 19.69 32 19.69 25.2 19.69 19.69 25.2 19.69 32 19.69 38.8 25.2 44.31 32 44.31ZM41.85 32C41.85 37.44 37.44 41.85 32 41.85 26.56 41.85 22.15 37.44 22.15 32 22.15 26.56 26.56 22.15 32 22.15 37.44 22.15 41.85 26.56 41.85 32Z"/><path fill-rule="evenodd" clip-rule="evenodd" d="M53.33 32C53.33 43.78 43.78 53.33 32 53.33 20.22 53.33 10.67 43.78 10.67 32 10.67 20.22 20.22 10.67 32 10.67 43.78 10.67 53.33 20.22 53.33 32ZM32 49.23C41.52 49.23 49.23 41.52 49.23 32 49.23 22.48 41.52 14.77 32 14.77 22.48 14.77 14.77 22.48 14.77 32 14.77 41.52 22.48 49.23 32 49.23Z"/><path fill-rule="evenodd" clip-rule="evenodd" d="M64 32C64 49.67 49.67 64 32 64 14.33 64 0 49.67 0 32 0 14.33 14.33 0 32 0 49.67 0 64 14.33 64 32ZM32 58.26C46.5 58.26 58.26 46.5 58.26 32 58.26 17.5 46.5 5.74 32 5.74 17.5 5.74 5.74 17.5 5.74 32 5.74 46.5 17.5 58.26 32 58.26Z"/></svg>';
+          case 'safari':
+            return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="194.5 190.1 135.1 135.1"><defs><linearGradient id="sf-a" x1="132.55" x2="134.37" y1="111.67" y2="-105.3" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#d2d2d2"/><stop offset=".53" stop-color="#f2f2f2"/><stop offset="1" stop-color="#fff"/></linearGradient><linearGradient id="sf-c" x1="65.44" x2="67.4" y1="115.72" y2="17.14" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#005ad5"/><stop offset=".31" stop-color="#218cee"/><stop offset=".63" stop-color="#27a5f3"/><stop offset="1" stop-color="#21aaef"/></linearGradient><linearGradient id="sf-d" x1="158.7" x2="176.28" y1="96.71" y2="79.53" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#c72e24"/><stop offset="1" stop-color="#fd3b2f"/></linearGradient></defs><rect width="220" height="220" x="22" y="-106.53" fill="url(#sf-a)" ry="49" transform="matrix(.56938 0 0 .56921 186.86 255.75)"/><ellipse cx="261.97" cy="257.8" fill="url(#sf-c)" rx="54.01" ry="53.98"/><g transform="matrix(.58289 0 0 .56508 196.8 181.63)"><path fill="#cac7c8" d="m46 191.66.73.35 72.18-48.2-7.34-8.95L46 191.66Z"/><path fill="#fbfffc" d="m45.8 190.87.2.8 65.57-56.8-6.95-8.92-58.83 64.92Z"/><path fill="url(#sf-d)" d="m118.91 143.81-7.35-8.95 66.08-57.2.27.73-59 65.42Z"/><path fill="#fb645c" d="m104.62 125.95 6.94 8.92 66.08-57.2-.65-.35-72.37 48.63Z"/></g><path stroke="#fff" stroke-linecap="round" stroke-width="1.8" d="m262 214v-7.9m0 106.6v-7.9m-49.3-41.4h7.9m82.7 0h7.9m-81-31.1 5.1 6.1m58.7 52.8 5.1 6.1m-5.1-58.9 5.1-6.1m-63.8 58.9 5.1-6.1"/></svg>';
+          case 'duckduckgo':
+            return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 53 53"><circle cx="26.5" cy="26.5" r="26.5" fill="#de5833"/><path fill="#fff" d="M31.572 48.238c-1.19.466-3.52.673-4.865.673-1.973 0-4.814-.31-5.849-.776-.639-1.968-2.552-8.066-4.442-15.811-.061-.254-.123-.506-.185-.757l-.001-.006c-2.246-9.174-4.08-16.667 5.974-19.021.091-.022.136-.131.076-.204-1.154-1.368-3.315-1.817-6.048-.874-.112.039-.209-.074-.14-.17.536-.739 1.584-1.307 2.1-1.556.107-.051.101-.208-.012-.243a11.54 11.54 0 0 0-1.562-.372c-.153-.025-.167-.288-.013-.309 3.874-.52 7.92.642 9.95 3.2.018.024.046.04.076.047 7.434 1.596 7.966 13.347 7.11 13.882-.17.106-.71.045-1.424-.035-2.893-.323-8.62-.964-3.893 7.846.047.087-.015.202-.113.217-2.665.415.75 8.767 3.261 14.27z"/><path fill="#3ca82b" d="M34.897 37.555c-.566-.263-2.742 1.298-4.186 2.496-.302-.427-.87-.738-2.154-.515-1.124.196-1.744.467-2.021.934-1.773-.672-4.757-1.71-5.478-.708-.787 1.095.197 6.277 1.244 6.95.546.351 3.16-1.328 4.524-2.487.22.31.575.488 1.303.471 1.102-.025 2.89-.282 3.167-.795a.569.569 0 0 0 .044-.11c1.403.524 3.871 1.08 4.423.996 1.437-.216-.2-6.924-.866-7.232z"/><path fill="#4cba3c" d="M30.844 40.204c.06.106.107.218.148.332.2.56.525 2.338.28 2.778-.247.439-1.847.651-2.835.668s-1.209-.344-1.409-.903c-.16-.447-.238-1.5-.237-2.101-.04-.894.286-1.208 1.795-1.452 1.116-.18 1.707.03 2.047.39 1.585-1.184 4.23-2.853 4.488-2.548 1.286 1.521 1.448 5.143 1.17 6.6-.091.476-4.35-.472-4.35-.986 0-2.133-.553-2.718-1.097-2.778zm-9.329-.666c.349-.552 3.177.135 4.73.825 0 0-.32 1.446.189 3.149.148.498-3.572 2.715-4.058 2.334-.561-.441-1.594-5.148-.861-6.308z"/><path fill="#fc3" fill-rule="evenodd" d="M22.885 28.325c.228-.995 1.295-2.87 5.101-2.825 1.925-.008 4.315-.001 5.9-.181a21.212 21.212 0 0 0 5.27-1.282c1.648-.628 2.233-.488 2.438-.112.225.413-.04 1.127-.616 1.784-1.1 1.255-3.077 2.228-6.57 2.516s-5.805-.648-6.8.877c-.43.658-.098 2.208 3.279 2.696 4.563.659 8.311-.793 8.774.084.463.877-2.204 2.661-6.775 2.698-4.57.038-7.426-1.6-8.438-2.414-1.285-1.033-1.86-2.539-1.563-3.841z" clip-rule="evenodd"/><g fill="#14307e" opacity=".8"><path d="M28.706 17.443c.255-.417.82-.74 1.745-.74s1.36.369 1.662.78c.061.083-.032.181-.127.14l-.07-.03c-.338-.148-.753-.33-1.465-.34-.761-.01-1.241.18-1.544.344-.101.056-.262-.055-.201-.154zm-10.416.534c.898-.375 1.604-.327 2.103-.208.105.024.178-.089.094-.156-.387-.313-1.254-.7-2.385-.28-1.01.377-1.485 1.159-1.487 1.672-.001.122.248.132.312.03.174-.278.464-.682 1.362-1.058z"/><path fill-rule="evenodd" d="M31.237 23.154c-.794 0-1.438-.642-1.438-1.433s.644-1.433 1.438-1.433c.794 0 1.438.642 1.438 1.433s-.644 1.433-1.438 1.433zm1.013-1.908a.372.372 0 0 0-.745 0 .372.372 0 0 0 .745 0zm-10.544 1.467c0 .923-.75 1.671-1.676 1.671a1.675 1.675 0 0 1-1.677-1.67c0-.924.752-1.672 1.677-1.672.924 0 1.676.748 1.676 1.671zm-.494-.554a.434.434 0 1 0-.867.002.434.434 0 0 0 .867-.002z" clip-rule="evenodd"/></g><path fill="#fff" fill-rule="evenodd" d="M26.5 48.756c12.292 0 22.256-9.964 22.256-22.256S38.792 4.244 26.5 4.244 4.244 14.208 4.244 26.5 14.208 48.756 26.5 48.756zm0 2.07c13.435 0 24.326-10.891 24.326-24.326S39.935 2.174 26.5 2.174 2.174 13.065 2.174 26.5 13.065 50.826 26.5 50.826z" clip-rule="evenodd"/></svg>';
+          case 'tor':
+            return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="tr-a" x1="50%" y1="100%" x2="50%" y2="0%"><stop offset="0%" stop-color="#420c5d"/><stop offset="100%" stop-color="#951ad1"/></linearGradient></defs><circle cx="256" cy="256" r="246" fill="#f2e4ff"/><path fill="url(#tr-a)" fill-rule="evenodd" d="M256.5 465.4v-31C354.8 434.1 434.4 354.4 434.4 256c0-98.4-79.6-178.1-177.9-178.4v-31C372 46.8 465.4 140.5 465.4 256c0 115.5-93.5 209.2-208.9 209.4Zm0-108.6c55.4-.3 100.3-45.3 100.3-100.8 0-55.5-44.9-100.5-100.3-100.8v-31c72.6.3 131.4 59.2 131.4 131.8 0 72.7-58.8 131.6-131.4 131.8v-31Zm0-155.1c29.7.3 53.8 24.5 53.8 54.3 0 29.8-24.1 54-53.8 54.3V201.7ZM0 256c0 141.4 114.6 256 256 256s256-114.6 256-256C512 114.6 397.4 0 256 0S0 114.6 0 256Z"/><path fill="url(#tr-a)" d="M256 29C128.4 29 25 132 25 259s103.4 230 231 230V29Z"/></svg>';
+          case 'arc':
+            return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 82 68"><path fill="#fff" stroke="#fff" stroke-linejoin="round" stroke-width="6.87" fill-rule="evenodd" clip-rule="evenodd" d="M39.08 6.09c2.81 0 5.37 1.62 6.58 4.16l9.64 20.28s0 .01-.01.01c2.26-2.77 3.9-6.03 4.6-9.53.79-3.95 4.63-6.5 8.58-5.72a7.29 7.29 0 0 1 5.72 8.58c-1.62 8.09-6.14 15.32-12.26 20.63l3.5 7.36c1.94 4.08-.09 9.07-4.39 10.35l-.13.04c-.64.18-1.3.27-1.94.27-2.73 0-5.34-1.54-6.59-4.16l-9.44-19.86-3.11-6.54a.831.831 0 0 0-1.5 0l-3.18 6.68c-4.85-1.03-9.73-4.03-12.49-7.68l9.83-20.68a7.254 7.254 0 0 1 6.58-4.18zm-27.55 17.98c3.73-1.51 7.98.29 9.49 4.03.39.97.95 1.92 1.64 2.83.62.78 2.41 2.75 4.66 4.15 2.31 1.52 4.96 2.66 7.6 3.22 1.12.24 2.24.37 3.33.38h.14c1.45 0 2.9-.18 4.32-.52l6.33 13.32c-3.42 1.15-7.01 1.78-10.65 1.78-3.28 0-6.6-.57-9.82-1.6l-3.03 6.37a7.287 7.287 0 0 1-10.01 3.3c-3.48-1.85-4.75-6.21-3.06-9.77l3.32-6.98c-3.75-3.17-6.74-7.02-8.47-11.2l-.05-.13c-1.5-3.73.3-7.98 4.03-9.49z"/><g fill-rule="evenodd" clip-rule="evenodd"><path fill="#1a007f" d="m28.8 51.97 6.35-13.36c-4.85-1.03-9.73-4.03-12.49-7.68l-6.64 13.96c3.69 3.13 8.12 5.59 12.78 7.08"/><path fill="#4e000a" d="M55.3 30.53c-3.19 3.91-7.62 6.81-12.36 7.94l6.33 13.32c4.62-1.56 8.94-4.08 12.67-7.31L55.3 30.53z"/><path fill="#1a007f" d="m16.02 44.89-3.32 6.98c-1.69 3.55-.42 7.92 3.06 9.77 3.69 1.96 8.23.43 10.01-3.3l3.03-6.37a37.885 37.885 0 0 1-12.78-7.08"/><path fill="#ff9396" d="M68.48 15.29a7.29 7.29 0 0 0-8.58 5.72c-.7 3.5-2.34 6.76-4.6 9.53l6.63 13.96c6.12-5.31 10.64-12.54 12.26-20.63.79-3.96-1.77-7.8-5.71-8.58"/><path fill="#002dc8" d="M42.94 38.47c-1.42.34-2.87.52-4.32.52-1.13 0-2.3-.13-3.47-.38-4.85-1.03-9.73-4.03-12.49-7.68-.69-.91-1.25-1.86-1.64-2.83-1.51-3.73-5.76-5.53-9.49-4.03C7.8 25.58 6 29.83 7.5 33.56c1.71 4.24 4.73 8.13 8.52 11.33a37.84 37.84 0 0 0 12.77 7.08c3.21 1.03 6.54 1.6 9.82 1.6 3.64 0 7.23-.63 10.65-1.78l-6.32-13.32z"/><path fill="#ff536a" d="m65.43 51.84-3.5-7.36-6.63-13.95-.01.01s0-.01.01-.01l-9.64-20.28a7.292 7.292 0 0 0-6.58-4.16c-2.81 0-5.37 1.62-6.58 4.16l-9.83 20.68c2.76 3.65 7.64 6.65 12.49 7.68l3.18-6.68c.3-.63 1.2-.63 1.5 0l3.11 6.54h.02-.02l6.33 13.32 3.11 6.54a7.28 7.28 0 0 0 6.59 4.16c.65 0 1.3-.09 1.94-.27 4.39-1.21 6.47-6.26 4.51-10.38"/></g></svg>';
+          case 'baidu':
+            return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="-4 -4 32 32"><rect x="-4" y="-4" width="32" height="32" rx="8" fill="#ffffff"/><path fill="#2319dc" d="M9.154 0C7.71 0 6.54 1.658 6.54 3.707c0 2.051 1.171 3.71 2.615 3.71 1.446 0 2.614-1.659 2.614-3.71C11.768 1.658 10.6 0 9.154 0zm7.025.594C14.86.58 13.347 2.589 13.2 3.927c-.187 1.745.25 3.487 2.179 3.735 1.933.25 3.175-1.806 3.422-3.364.252-1.555-.995-3.364-2.362-3.674a1.218 1.218 0 0 0-.261-.03zM3.582 5.535a2.811 2.811 0 0 0-.156.008c-2.118.19-2.428 3.24-2.428 3.24-.287 1.41.686 4.425 3.297 3.864 2.617-.561 2.262-3.68 2.183-4.362-.125-1.018-1.292-2.773-2.896-2.75zm16.534 1.753c-2.308 0-2.617 2.119-2.617 3.616 0 1.43.121 3.425 2.988 3.362 2.867-.063 2.553-3.238 2.553-3.988 0-.745-.62-2.99-2.924-2.99zm-8.264 2.478c-1.424.014-2.708.925-3.323 1.947-1.118 1.868-2.863 3.05-3.112 3.363-.25.309-3.61 2.116-2.864 5.42.746 3.301 3.365 3.237 3.365 3.237s1.93.19 4.171-.31c2.24-.495 4.17.123 4.17.123s5.233 1.748 6.665-1.616c1.43-3.364-.808-5.109-.808-5.109s-2.99-2.306-4.736-4.798c-1.072-1.665-2.348-2.268-3.528-2.257zm-2.234 3.84l1.542.024v8.197H7.758c-1.47-.291-2.055-1.292-2.13-1.462-.072-.173-.488-.976-.268-2.343.635-2.049 2.447-2.196 2.447-2.196h1.81zm3.964 2.39v3.881c.096.413.612.488.612.488h1.614v-4.343h1.689v5.782h-3.915c-1.517-.39-1.59-1.465-1.59-1.465v-4.317zm-5.458 1.147c-.66.197-.978.708-1.05.928-.076.22-.247.78-.1 1.269.294 1.095 1.248 1.144 1.248 1.144h1.37v-3.34z"/></svg>';
+          default:
+            return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18"/></svg>';
+        }
+      }
+
+      function feedbackIconSvg(tone) {
+        if (tone === 'success') {
+          return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
+        }
+        if (tone === 'warning') {
+          return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.9L1.8 18.4A2 2 0 0 0 3.5 21.4h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><line x1="12" y1="9" x2="12" y2="13.5"/><circle cx="12" cy="17" r=".8" fill="currentColor"/></svg>';
+        }
+        if (tone === 'error') {
+          return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>';
+        }
+        return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><circle cx="12" cy="8.5" r=".8" fill="currentColor"/></svg>';
+      }
+
+      const EYE_OPEN_SVG = '<path d="M2 12s3.8-7 10-7 10 7 10 7-3.8 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>';
+      const EYE_OFF_SVG = '<path d="M17.9 17.9A10.6 10.6 0 0 1 12 19c-6.2 0-10-7-10-7a18.2 18.2 0 0 1 4.7-5.5"/><path d="M9.9 5.2A10.4 10.4 0 0 1 12 5c6.2 0 10 7 10 7a18 18 0 0 1-2.6 3.5"/><line x1="2" y1="2" x2="22" y2="22"/>';
+      const COPY_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+      const CHECK_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
+      const CLOSE_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+
+      async function copyText(text, label, button) {
+        if (!text) return;
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(text);
+          } else {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            ta.remove();
+          }
+          if (button) {
+            button.innerHTML = CHECK_SVG;
+            button.classList.add('icon-btn--copied');
+            setTimeout(() => {
+              button.innerHTML = COPY_SVG;
+              button.classList.remove('icon-btn--copied');
+            }, 1300);
+          }
+        } catch {
+        }
+      }
+
+      function cancelClearConfirm() {
+        state.confirmingClear = false;
+        if (clearConfirmTimer) {
+          clearTimeout(clearConfirmTimer);
+          clearConfirmTimer = null;
+        }
+        renderClearControls();
+      }
+
+      function renderClearControls() {
+        const count = state.savedPasswords.length;
+        if (count === 0) {
+          el.btnClearAll.hidden = true;
+          el.clearConfirmGroup.hidden = true;
+          return;
+        }
+        if (state.confirmingClear) {
+          el.btnClearAll.hidden = true;
+          el.clearConfirmGroup.hidden = false;
+          el.btnConfirmClear.textContent = `Confirm clear (${count})`;
+        } else {
+          el.btnClearAll.hidden = false;
+          el.clearConfirmGroup.hidden = true;
+        }
+      }
+
+      function renderBrowsers() {
+        const list = state.detectedBrowsers;
+        const count = list.length;
+
+        el.detectedCount.textContent =
+          count === 0 ? '0 detected' : count === 1 ? '1 detected' : `${count} detected`;
+
+        el.browserGrid.innerHTML = '';
+        if (count === 0) {
+          el.browserGrid.hidden = true;
+          el.emptyBrowsers.hidden = false;
+        } else {
+          el.browserGrid.hidden = false;
+          el.emptyBrowsers.hidden = true;
+
+          list.forEach((browser) => {
+            const card = document.createElement('div');
+            card.className = 'browser-card';
+            card.style.setProperty('--brand-color', browser.accent_hex || '#6E7BF2');
+
+            const emblem = document.createElement('span');
+            emblem.className = 'browser-card__emblem';
+            emblem.setAttribute('aria-hidden', 'true');
+            emblem.innerHTML = browserSvg(browser.kind);
+
+            const body = document.createElement('span');
+            body.className = 'browser-card__body';
+
+            const name = document.createElement('span');
+            name.className = 'browser-card__name';
+            name.textContent = browser.name;
+
+            const meta = document.createElement('span');
+            meta.className = 'browser-card__meta';
+
+            if (browser.profile_label) {
+              const profileTag = document.createElement('span');
+              profileTag.className = 'profile-tag';
+              profileTag.textContent = browser.profile_label;
+              meta.appendChild(profileTag);
+            }
+
+            const hint = document.createElement('span');
+            const hasReadyLogins = typeof browser.detected_logins_hint === 'number' && browser.detected_logins_hint > 0;
+            hint.className = hasReadyLogins ? 'login-hint login-hint--ready' : 'login-hint';
+            hint.textContent = browser.status_hint || (hasReadyLogins ? `${browser.detected_logins_hint} logins ready` : 'Profile found');
+            meta.appendChild(hint);
+
+            body.appendChild(name);
+            body.appendChild(meta);
+
+            card.appendChild(emblem);
+            card.appendChild(body);
+            el.browserGrid.appendChild(card);
+          });
+        }
+      }
+
+      function renderFeedback() {
+        const fb = state.importFeedback;
+        if (!fb) {
+          el.feedbackBanner.hidden = true;
+          return;
+        }
+        const key = `${fb.tone}|${fb.title}|${fb.detail}`;
+        if (state.dismissedFeedbackKey === key) {
+          el.feedbackBanner.hidden = true;
+          return;
+        }
+        const tone = ['info', 'success', 'warning', 'error'].includes(fb.tone) ? fb.tone : 'info';
+        el.feedbackBanner.className = `feedback feedback--${tone}`;
+        el.feedbackBanner.setAttribute('role', tone === 'error' || tone === 'warning' ? 'alert' : 'status');
+        el.feedbackIcon.innerHTML = feedbackIconSvg(tone);
+        el.feedbackTitle.textContent = fb.title;
+        el.feedbackDetail.textContent = fb.detail;
+        const suggestCsv = tone === 'warning' || tone === 'error' || /csv/i.test(`${fb.title} ${fb.detail}`);
+        el.feedbackActions.hidden = !suggestCsv;
+        el.feedbackBanner.hidden = false;
+      }
+
+      function renderMetricsAndFilters() {
+        const total = state.savedPasswords.length;
+        const sourceCounts = new Map();
+        for (const item of state.savedPasswords) {
+          const src = (item.source_browser || 'Imported').trim();
+          sourceCounts.set(src, (sourceCounts.get(src) || 0) + 1);
+        }
+
+        if (state.sourceFilter !== 'all' && !sourceCounts.has(state.sourceFilter)) {
+          state.sourceFilter = 'all';
+        }
+
+        if (sourceCounts.size <= 1) {
+          el.sourceFilters.hidden = true;
+          el.sourceFilters.innerHTML = '';
+        } else {
+          el.sourceFilters.hidden = false;
+          el.sourceFilters.innerHTML = '';
+          const entries = [['all', `All (${total})`], ...Array.from(sourceCounts.entries()).map(([s, c]) => [s, `${s} (${c})`])];
+          for (const [value, label] of entries) {
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = 'filter-chip';
+            chip.setAttribute('aria-pressed', String(state.sourceFilter === value));
+            chip.textContent = label;
+            chip.addEventListener('click', () => {
+              state.sourceFilter = value;
+              renderVault();
+            });
+            el.sourceFilters.appendChild(chip);
+          }
+        }
+      }
+
+      function renderVault() {
+        renderMetricsAndFilters();
+        renderClearControls();
+
+        el.btnExportCsv.disabled = state.savedPasswords.length === 0;
+        el.btnToggleReveal.disabled = state.savedPasswords.length === 0;
+        el.btnToggleReveal.setAttribute('aria-pressed', String(state.revealPasswords));
+        el.revealIcon.innerHTML = state.revealPasswords ? EYE_OFF_SVG : EYE_OPEN_SVG;
+        el.revealLabel.textContent = state.revealPasswords ? 'Hide passwords' : 'Show passwords';
+        el.btnClearSearch.hidden = state.searchQuery.length === 0;
+
+        const needle = state.searchQuery.trim().toLowerCase();
+        const filtered = state.savedPasswords.filter((item) => {
+          if (state.sourceFilter !== 'all' && (item.source_browser || 'Imported').trim() !== state.sourceFilter) {
+            return false;
+          }
+          if (!needle) return true;
+          const host = extractHost(item.origin_url).toLowerCase();
+          return (
+            host.includes(needle) ||
+            (item.origin_url || '').toLowerCase().includes(needle) ||
+            (item.username || '').toLowerCase().includes(needle) ||
+            (item.source_browser || '').toLowerCase().includes(needle)
+          );
+        });
+
+        const total = state.savedPasswords.length;
+        el.savedCountPill.textContent =
+          filtered.length === total ? String(total) : `${filtered.length} of ${total}`;
+
+        el.vaultList.innerHTML = '';
+
+        if (filtered.length === 0) {
+          el.vaultColumns.hidden = true;
+          el.vaultEmpty.hidden = false;
+          const hasFilter = needle.length > 0 || state.sourceFilter !== 'all';
+          if (total > 0 && hasFilter) {
+            el.vaultEmptyTitle.textContent = 'No matching logins';
+            el.vaultEmptyText.textContent = `Nothing in your ${total} saved logins matched "${state.searchQuery.trim() || state.sourceFilter}".`;
+            el.btnResetFilters.hidden = false;
+          } else {
+            el.vaultEmptyTitle.textContent = 'No saved logins in Petal yet';
+            el.vaultEmptyText.textContent =
+              'Choose one of your installed browsers above or import a CSV export to bring your accounts into Petal.';
+            el.btnResetFilters.hidden = true;
+          }
+          return;
+        }
+
+        el.vaultColumns.hidden = false;
+        el.vaultEmpty.hidden = true;
+
+        const frag = document.createDocumentFragment();
+        for (const item of filtered) {
+          const li = document.createElement('li');
+          li.className = 'login-row';
+
+          const host = extractHost(item.origin_url) || item.origin_url || 'Unknown site';
+          const initial = (host.match(/[a-z0-9]/i) || ['?'])[0].toUpperCase();
+
+          // Col 1: Site
+          const siteWrap = document.createElement('div');
+          siteWrap.className = 'login-site';
+          siteWrap.title = item.origin_url || host;
+
+          const avatar = document.createElement('span');
+          avatar.className = 'site-avatar';
+          avatar.setAttribute('aria-hidden', 'true');
+          avatar.style.setProperty('--site-hue', hashColor(host));
+          avatar.textContent = initial;
+
+          const siteName = document.createElement('span');
+          siteName.className = 'site-name';
+          siteName.textContent = host;
+
+          siteWrap.appendChild(avatar);
+          siteWrap.appendChild(siteName);
+
+          // Col 2: Username + Copy
+          const userWrap = document.createElement('div');
+          userWrap.className = 'cell-with-copy login-row__user';
+
+          const userSpan = document.createElement('span');
+          userSpan.className = item.username ? 'login-username' : 'login-username login-username--empty';
+          userSpan.textContent = item.username || '(no username)';
+          userSpan.title = item.username || '';
+          userWrap.appendChild(userSpan);
+
+          if (item.username) {
+            const copyUserBtn = document.createElement('button');
+            copyUserBtn.type = 'button';
+            copyUserBtn.className = 'icon-btn';
+            copyUserBtn.setAttribute('aria-label', `Copy username for ${host}`);
+            copyUserBtn.title = 'Copy username';
+            copyUserBtn.innerHTML = COPY_SVG;
+            copyUserBtn.addEventListener('click', () =>
+              copyText(item.username, `Copied username for ${host}`, copyUserBtn)
+            );
+            userWrap.appendChild(copyUserBtn);
+          }
+
+          // Col 3: Password + Per-Row Reveal + Copy
+          const passWrap = document.createElement('div');
+          passWrap.className = 'cell-with-copy login-row__pass';
+
+          const isRowRevealed = state.revealPasswords || state.revealedRowIds.has(item.id);
+          const passSpan = document.createElement('span');
+          passSpan.className = isRowRevealed ? 'login-secret' : 'login-secret login-secret--masked';
+          passSpan.textContent = isRowRevealed ? item.password : '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022';
+          passWrap.appendChild(passSpan);
+
+          const eyeBtn = document.createElement('button');
+          eyeBtn.type = 'button';
+          eyeBtn.className = 'icon-btn';
+          eyeBtn.setAttribute('aria-label', isRowRevealed ? `Hide password for ${host}` : `Show password for ${host}`);
+          eyeBtn.title = isRowRevealed ? 'Hide password' : 'Show password';
+          eyeBtn.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">${isRowRevealed ? EYE_OFF_SVG : EYE_OPEN_SVG}</svg>`;
+          eyeBtn.addEventListener('click', () => {
+            if (state.revealPasswords) {
+              // Switch off global reveal when hiding a single row so behavior stays intuitive.
+              postToHost({ type: 'toggle_reveal' });
+              state.revealedRowIds.clear();
+            } else if (state.revealedRowIds.has(item.id)) {
+              state.revealedRowIds.delete(item.id);
+              renderVault();
+            } else {
+              state.revealedRowIds.add(item.id);
+              renderVault();
+            }
+          });
+          passWrap.appendChild(eyeBtn);
+
+          const copyPassBtn = document.createElement('button');
+          copyPassBtn.type = 'button';
+          copyPassBtn.className = 'icon-btn';
+          copyPassBtn.setAttribute('aria-label', `Copy password for ${host}`);
+          copyPassBtn.title = 'Copy password';
+          copyPassBtn.innerHTML = COPY_SVG;
+          copyPassBtn.addEventListener('click', () =>
+            copyText(item.password, `Copied password for ${host}`, copyPassBtn)
+          );
+          passWrap.appendChild(copyPassBtn);
+
+          // Col 4: Source pill
+          const sourcePill = document.createElement('span');
+          sourcePill.className = 'source-pill';
+          sourcePill.textContent = item.source_browser || 'Imported';
+          sourcePill.title = `Source: ${item.source_browser || 'Imported'}`;
+
+          // Col 5: Remove
+          const removeBtn = document.createElement('button');
+          removeBtn.type = 'button';
+          removeBtn.className = 'icon-btn icon-btn--danger login-row__remove';
+          removeBtn.setAttribute('aria-label', `Remove saved login for ${host}`);
+          removeBtn.title = 'Remove login';
+          removeBtn.innerHTML = CLOSE_SVG;
+          removeBtn.addEventListener('click', () => {
+            postToHost({ type: 'delete_password', id: item.id });
+          });
+
+          li.appendChild(siteWrap);
+          li.appendChild(userWrap);
+          li.appendChild(passWrap);
+          li.appendChild(sourcePill);
+          li.appendChild(removeBtn);
+          frag.appendChild(li);
+        }
+
+        el.vaultList.appendChild(frag);
+      }
+
+      function applyHostState(payload) {
+        if (!payload || typeof payload !== 'object') return;
+        const prevFbKey = state.importFeedback
+          ? `${state.importFeedback.tone}|${state.importFeedback.title}|${state.importFeedback.detail}`
+          : null;
+
+        state.detectedBrowsers = Array.isArray(payload.detected_browsers) ? payload.detected_browsers : [];
+        state.selectedBrowserIndex =
+          typeof payload.selected_browser_index === 'number' ? payload.selected_browser_index : null;
+        state.importFeedback = payload.import_feedback || null;
+        state.savedPasswords = Array.isArray(payload.saved_passwords) ? payload.saved_passwords : [];
+        state.revealPasswords = Boolean(payload.reveal_passwords);
+        state.busyImporting = false;
+
+        const nextFbKey = state.importFeedback
+          ? `${state.importFeedback.tone}|${state.importFeedback.title}|${state.importFeedback.detail}`
+          : null;
+        if (nextFbKey !== prevFbKey) {
+          state.dismissedFeedbackKey = null;
+        }
+
+        // Prune per-row reveals for removed IDs.
+        const liveIds = new Set(state.savedPasswords.map((p) => p.id));
+        for (const id of Array.from(state.revealedRowIds)) {
+          if (!liveIds.has(id)) state.revealedRowIds.delete(id);
+        }
+
+        if (state.savedPasswords.length === 0 && state.confirmingClear) {
+          cancelClearConfirm();
+        }
+
+        renderBrowsers();
+        renderFeedback();
+        renderVault();
+      }
+
+      // Event Listeners
+      el.btnRescan.addEventListener('click', () => {
+        el.rescanIcon.classList.remove('is-spinning');
+        void el.rescanIcon.offsetWidth;
+        el.rescanIcon.classList.add('is-spinning');
+        postToHost({ type: 'rescan' });
+      });
+
+      el.btnExportCsv.addEventListener('click', () => {
+        postToHost({ type: 'export_csv' });
+      });
+
+      el.btnImportCsv.addEventListener('click', () => {
+        postToHost({ type: 'import_csv' });
+      });
+
+      el.btnFeedbackCsv.addEventListener('click', () => {
+        postToHost({ type: 'import_csv' });
+      });
+
+      el.btnDismissFeedback.addEventListener('click', () => {
+        if (state.importFeedback) {
+          state.dismissedFeedbackKey = `${state.importFeedback.tone}|${state.importFeedback.title}|${state.importFeedback.detail}`;
+        }
+        el.feedbackBanner.hidden = true;
+      });
+
+      el.btnToggleReveal.addEventListener('click', () => {
+        state.revealedRowIds.clear();
+        postToHost({ type: 'toggle_reveal' });
+      });
+
+      el.btnClearAll.addEventListener('click', () => {
+        state.confirmingClear = true;
+        renderClearControls();
+        if (clearConfirmTimer) clearTimeout(clearConfirmTimer);
+        clearConfirmTimer = setTimeout(cancelClearConfirm, 10000);
+      });
+
+      el.btnCancelClear.addEventListener('click', cancelClearConfirm);
+
+      el.btnConfirmClear.addEventListener('click', () => {
+        cancelClearConfirm();
+        postToHost({ type: 'clear_all' });
+      });
+
+      el.vaultSearch.addEventListener('input', (evt) => {
+        state.searchQuery = evt.target.value;
+        renderVault();
+      });
+
+      el.btnClearSearch.addEventListener('click', () => {
+        state.searchQuery = '';
+        el.vaultSearch.value = '';
+        el.vaultSearch.focus();
+        renderVault();
+      });
+
+      el.btnResetFilters.addEventListener('click', () => {
+        state.searchQuery = '';
+        state.sourceFilter = 'all';
+        el.vaultSearch.value = '';
+        renderVault();
+      });
+
+      // Keyboard shortcut: "/" focuses vault search, Escape clears search or cancels clear confirmation.
+      document.addEventListener('keydown', (evt) => {
+        if (evt.key === '/' && document.activeElement !== el.vaultSearch && !evt.ctrlKey && !evt.metaKey && !evt.altKey) {
+          evt.preventDefault();
+          el.vaultSearch.focus();
+        } else if (evt.key === 'Escape') {
+          if (state.confirmingClear) {
+            cancelClearConfirm();
+          } else if (document.activeElement === el.vaultSearch && state.searchQuery) {
+            state.searchQuery = '';
+            el.vaultSearch.value = '';
+            renderVault();
+          }
+        }
+      });
+
+      // Standalone visual preview mode (only activated when ?preview=1 and outside WebView2).
+      function handlePreviewAction(action) {
+        if (!new URLSearchParams(window.location.search).has('preview')) return;
+        if (action.type === 'select_browser') {
+          state.selectedBrowserIndex = action.index;
+          renderBrowsers();
+        } else if (action.type === 'rescan') {
+          applyHostState({
+            detected_browsers: state.detectedBrowsers,
+            selected_browser_index: state.selectedBrowserIndex,
+            import_feedback: null,
+            saved_passwords: state.savedPasswords,
+            reveal_passwords: state.revealPasswords,
+          });
+        } else if (action.type === 'import_browser') {
+          const browser = state.detectedBrowsers[action.index];
+          const loginCount =
+            browser && typeof browser.detected_logins_hint === 'number'
+              ? browser.detected_logins_hint
+              : 0;
+          applyHostState({
+            detected_browsers: state.detectedBrowsers,
+            selected_browser_index: state.selectedBrowserIndex,
+            import_feedback: {
+              tone: 'warning',
+              title: `${browser ? browser.name : 'Browser'} uses Windows App-Bound Encryption for ${loginCount} login(s)`,
+              detail: `In ${browser ? browser.name : 'your browser'}, open Password Manager -> Export passwords (.csv), then click "Choose CSV file\u2026" right here.`,
+            },
+            saved_passwords: state.savedPasswords,
+            reveal_passwords: state.revealPasswords,
+          });
+        } else if (action.type === 'export_csv') {
+          if (state.savedPasswords.length === 0) return;
+          const escapeCsv = (val) => {
+            const s = String(val ?? '');
+            return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+          };
+          const lines = ['name,url,username,password'];
+          for (const item of state.savedPasswords) {
+            const host = extractHost(item.origin_url) || item.origin_url || '';
+            lines.push(
+              [host, item.origin_url || '', item.username || '', item.password || '']
+                .map(escapeCsv)
+                .join(',')
+            );
+          }
+          const blob = new Blob([lines.join('\r\n') + '\r\n'], { type: 'text/csv;charset=utf-8' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = 'petal-passwords.csv';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        } else if (action.type === 'import_csv') {
+          // No-op in standalone preview
+        } else if (action.type === 'toggle_reveal') {
+          state.revealPasswords = !state.revealPasswords;
+          renderVault();
+        } else if (action.type === 'delete_password') {
+          state.savedPasswords = state.savedPasswords.filter((p) => p.id !== action.id);
+          renderVault();
+        } else if (action.type === 'clear_all') {
+          state.savedPasswords = [];
+          state.importFeedback = {
+            tone: 'info',
+            title: 'Saved logins cleared',
+            detail: 'All imported passwords stored in Petal have been removed.',
+          };
+          renderFeedback();
+          renderVault();
+        }
+      }
+
+      if (hasWebViewBridge) {
+        window.chrome.webview.addEventListener('message', (event) => {
+          const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
+          applyHostState(data);
+        });
+        postToHost({ type: 'ready' });
+      } else if (new URLSearchParams(window.location.search).has('preview')) {
+        const previewMode = new URLSearchParams(window.location.search).get('preview');
+        if (previewMode === 'empty') {
+          applyHostState({
+            detected_browsers: [],
+            selected_browser_index: null,
+            import_feedback: null,
+            saved_passwords: [],
+            reveal_passwords: false,
+          });
+        } else if (previewMode === 'all') {
+          applyHostState({
+            detected_browsers: [
+              { id: 'chrome:Default', name: 'Google Chrome', profile_label: 'Default', kind: 'chrome', accent_hex: '#4285F4', detected_logins_hint: 128, has_data: true, status_hint: '128 logins ready' },
+              { id: 'brave:Profile 1', name: 'Brave', profile_label: 'Pessoal', kind: 'brave', accent_hex: '#FB542B', detected_logins_hint: 33, has_data: true, status_hint: '33 logins ready' },
+              { id: 'edge:Profile 1', name: 'Microsoft Edge', profile_label: 'Perfil 1', kind: 'edge', accent_hex: '#0078D4', detected_logins_hint: 404, has_data: true, status_hint: '404 logins ready' },
+              { id: 'opera:Default', name: 'Opera', profile_label: 'Default', kind: 'opera', accent_hex: '#FF1B2D', detected_logins_hint: 19, has_data: true, status_hint: '19 logins ready' },
+              { id: 'opera_gx:Default', name: 'Opera GX', profile_label: 'Default', kind: 'opera_gx', accent_hex: '#FA1E4E', detected_logins_hint: 42, has_data: true, status_hint: '42 logins ready' },
+              { id: 'vivaldi:Default', name: 'Vivaldi', profile_label: 'Default', kind: 'vivaldi', accent_hex: '#EF3939', detected_logins_hint: 27, has_data: true, status_hint: '27 logins ready' },
+              { id: 'firefox:default-release', name: 'Mozilla Firefox', profile_label: 'default-release', kind: 'firefox', accent_hex: '#FF7139', detected_logins_hint: 95, has_data: true, status_hint: '95 logins ready' },
+              { id: 'waterfox:default', name: 'Waterfox', profile_label: 'Default', kind: 'waterfox', accent_hex: '#008AED', detected_logins_hint: 14, has_data: true, status_hint: '14 logins ready' },
+              { id: 'zen:default', name: 'Zen', profile_label: 'Default', kind: 'zen', accent_hex: '#F76F53', detected_logins_hint: 21, has_data: true, status_hint: '21 logins ready' },
+              { id: 'safari:Installed', name: 'Safari', profile_label: '', kind: 'safari', accent_hex: '#218CEE', detected_logins_hint: null, has_data: false, status_hint: 'Installed · Export via CSV' },
+              { id: 'duckduckgo:Installed', name: 'DuckDuckGo', profile_label: '', kind: 'duckduckgo', accent_hex: '#DE5833', detected_logins_hint: null, has_data: false, status_hint: 'Installed · Export via CSV' },
+              { id: 'tor:Default', name: 'Tor Browser', profile_label: 'Default', kind: 'tor', accent_hex: '#951AD1', detected_logins_hint: null, has_data: false, status_hint: 'Installed · No saved logins' },
+              { id: 'arc:Default', name: 'Arc', profile_label: 'Default', kind: 'arc', accent_hex: '#FF536A', detected_logins_hint: 64, has_data: true, status_hint: '64 logins ready' },
+              { id: 'baidu:Default', name: 'Baidu Browser', profile_label: 'Default', kind: 'baidu', accent_hex: '#2319DC', detected_logins_hint: 8, has_data: true, status_hint: '8 logins ready' },
+            ],
+            selected_browser_index: 2,
+            import_feedback: null,
+            saved_passwords: [
+              { id: 1, origin_url: 'https://x.com', username: 'leafotario', password: 'petal-demo-x1', source_browser: 'CSV Import' },
+            ],
+            reveal_passwords: false,
+          });
+        } else {
+          applyHostState({
+            detected_browsers: [
+              {
+                id: 'edge:Profile 1',
+                name: 'Microsoft Edge',
+                profile_label: 'Perfil 1',
+                kind: 'edge',
+                accent_hex: '#0078D4',
+                detected_logins_hint: 404,
+                has_data: true,
+                status_hint: '404 logins ready',
+              },
+              {
+                id: 'brave:Profile 1',
+                name: 'Brave',
+                profile_label: 'Pessoal',
+                kind: 'brave',
+                accent_hex: '#FB542B',
+                detected_logins_hint: 33,
+                has_data: true,
+                status_hint: '33 logins ready',
+              },
+            ],
+            selected_browser_index: 0,
+            import_feedback: previewMode === 'warning' ? {
+              tone: 'warning',
+              title: 'Microsoft Edge uses Windows App-Bound Encryption for 404 login(s)',
+              detail: 'In Microsoft Edge, open Password Manager -> Export passwords (.csv), then click "Choose CSV file\u2026" below.',
+            } : null,
+            saved_passwords: [
+              { id: 1, origin_url: 'https://x.com', username: 'leafotario', password: 'petal-demo-x1', source_browser: 'CSV Import' },
+              { id: 2, origin_url: 'https://x.com', username: 'bbossanova_', password: 'petal-demo-x2', source_browser: 'CSV Import' },
+              { id: 3, origin_url: 'https://www.wattpad.com', username: 'bbossanova_', password: 'petal-demo-wp', source_browser: 'CSV Import' },
+              { id: 4, origin_url: 'https://www.paypal.com', username: 'oleafread@gmail.com', password: 'petal-demo-pp', source_browser: 'CSV Import' },
+              { id: 5, origin_url: 'https://www.last.fm', username: 'oleafread@gmail.com', password: 'petal-demo-fm', source_browser: 'CSV Import' },
+              { id: 6, origin_url: 'https://github.com', username: 'romeucf', password: 'petal-demo-gh', source_browser: 'Brave' },
+            ],
+            reveal_passwords: false,
+          });
+        }
+      }
+    })();
+  </script>
+</body>
+</html>
