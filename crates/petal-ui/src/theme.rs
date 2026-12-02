@@ -46,13 +46,54 @@ pub mod colors {
     pub const WHITE: RgbHex = 0xFF_FF_FF;
     /// Native zero-renderer Home / Bookmarks surface background (`#0C0C0F`).
     pub const NATIVE_HOME_BG: RgbHex = 0x0C_0C_0F;
+    /// Primary surface card / grouped container fill (`#121217`, Password Manager `--bg-surface`).
+    pub const SURFACE_CARD: RgbHex = 0x12_12_17;
+    /// Elevated control / icon-well surface fill (`#17171F`, Password Manager `--bg-surface-elevated`).
+    pub const SURFACE_ELEVATED: RgbHex = 0x17_17_1F;
+    /// Subtle hover fill for rows inside grouped surface cards (`#1A1A22`).
+    pub const SURFACE_ROW_HOVER: RgbHex = 0x1A_1A_22;
+    /// Subtle hover fill for ghost buttons and search-clear pills (`#23232D`).
+    pub const SURFACE_GHOST_HOVER: RgbHex = 0x23_23_2D;
+    /// Default hairline border (`#2D2D36`, Password Manager `--border-default`).
+    pub const BORDER_DEFAULT: RgbHex = 0x2D_2D_36;
+    /// Strong interactive border on hover (`#3C3C48`, Password Manager `--border-strong`).
+    pub const BORDER_STRONG: RgbHex = 0x3C_3C_48;
+    /// Muted ink for URLs, timestamps, placeholders, and captions (`#7C7C8E`, Password Manager `--text-muted`).
+    pub const TEXT_MUTED: RgbHex = 0x7C_7C_8E;
+    /// Destructive ghost button resting fill (`#1F1418`, Password Manager `.btn--danger-ghost`).
+    pub const DANGER_GHOST_BG: RgbHex = 0x1F_14_18;
+    /// Destructive ghost button hover fill (`#311A1E`).
+    pub const DANGER_GHOST_BG_HOVER: RgbHex = 0x31_1A_1E;
+    /// Destructive ghost button resting border (`#442328`).
+    pub const DANGER_GHOST_BORDER: RgbHex = 0x44_23_28;
+    /// Destructive ghost button hover border (`#702D34`).
+    pub const DANGER_GHOST_BORDER_HOVER: RgbHex = 0x70_2D_34;
+    /// Destructive ghost button resting text (`#F89898`).
+    pub const DANGER_GHOST_TEXT: RgbHex = 0xF8_98_98;
+    /// Destructive ghost button hover text and delete-icon hover ink (`#FECACA`).
+    pub const DANGER_GHOST_TEXT_HOVER: RgbHex = 0xFE_CA_CA;
+    /// Destructive row-icon hover fill (`#331B20`, Password Manager `.icon-btn--danger:hover`).
+    pub const DANGER_ICON_HOVER_BG: RgbHex = 0x33_1B_20;
     /// Accent periwinkle/indigo (`#6E7BF2`).
     pub const ACCENT_INDIGO: RgbHex = 0x6E_7B_F2;
     /// Muted red audio-muted badge (`#EF4444`).
     pub const AUDIO_MUTED: RgbHex = 0xEF_44_44;
     /// Active emerald audio/keep-active accent (`#10B981`).
     pub const AUDIO_PLAYING: RgbHex = 0x10_B9_81;
+    /// Deterministic site-avatar hue palette shared with the Password Manager vault.
+    pub const SITE_AVATAR_HUES: [RgbHex; 6] = [
+        0x6E_7B_F2, 0x10_B9_81, 0xF5_9E_0B, 0xEC_48_99, 0x38_BD_F8, 0xA7_8B_FA,
+    ];
 }
+
+/// Shared corner radius for grouped native page cards (`14px`).
+pub const CARD_RADIUS_PX: f32 = 14.0;
+
+/// Shared corner radius for site favicon / domain-initial wells (`8px`).
+pub const AVATAR_RADIUS_PX: f32 = 8.0;
+
+/// Shared corner radius for compact row icon buttons (`7px`).
+pub const ROW_ICON_BTN_RADIUS_PX: f32 = 7.0;
 
 /// Height of Row 1 (frameless tab strip + CSD controls) in logical pixels.
 pub const TAB_STRIP_ROW_HEIGHT_PX: u32 = 38;
@@ -175,10 +216,6 @@ pub struct ChromeGeometry {
     pub downloads_btn: RectPx,
     /// Toolbar Hamburger menu (`≡`) button.
     pub menu_btn: RectPx,
-    /// Row 3 leftmost `2x2` apps/bookmarks grid button.
-    pub bookmarks_apps_btn: RectPx,
-    /// Row 3 vertical divider X coordinate.
-    pub bookmarks_divider_x: u32,
 }
 
 impl ChromeGeometry {
@@ -246,10 +283,6 @@ impl ChromeGeometry {
             edit_top + OMNIBOX_EDIT_HEIGHT_PX,
         );
 
-        // Row 3 bookmarks bar controls.
-        let bookmarks_apps_btn = RectPx::new(8, 73, 40, 105);
-        let bookmarks_divider_x = 46;
-
         Self {
             width_px,
             total_height_px,
@@ -266,15 +299,13 @@ impl ChromeGeometry {
             omnibox_edit_rect,
             downloads_btn,
             menu_btn,
-            bookmarks_apps_btn,
-            bookmarks_divider_x,
         }
     }
 
     /// Computes visible Row 3 bookmark chip rectangles within `width_px`.
     pub fn bookmark_chips(&self, tiles: &[BookmarkTile]) -> Vec<BookmarkChipSlot> {
         let max_right = self.width_px.saturating_sub(10);
-        let mut cursor_x = self.bookmarks_divider_x.saturating_add(8);
+        let mut cursor_x = 10;
         let mut out = Vec::with_capacity(tiles.len().min(12));
 
         for (idx, tile) in tiles.iter().enumerate() {

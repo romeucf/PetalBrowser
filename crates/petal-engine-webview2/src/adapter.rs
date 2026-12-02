@@ -19,19 +19,19 @@ use std::{
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, CallDevToolsProtocolMethodCompletedHandler, CoTaskMemPWSTR,
     ContainsFullScreenElementChangedEventHandler, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler,
-    FaviconChangedEventHandler, FindStartCompletedHandler, GetFaviconCompletedHandler,
-    HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
-    IsMutedChangedEventHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, DOMContentLoadedEventHandler,
+    DocumentTitleChangedEventHandler, FaviconChangedEventHandler, FindStartCompletedHandler,
+    GetFaviconCompletedHandler, HistoryChangedEventHandler,
+    IsDocumentPlayingAudioChangedEventHandler, IsMutedChangedEventHandler,
     Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_COLOR, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND,
         COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
         COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PROCESS_KIND,
         COREWEBVIEW2_PROCESS_KIND_RENDERER, CreateCoreWebView2EnvironmentWithOptions,
-        GetAvailableCoreWebView2BrowserVersionString, ICoreWebView2, ICoreWebView2_8,
-        ICoreWebView2_15, ICoreWebView2_28, ICoreWebView2Controller, ICoreWebView2Controller2,
-        ICoreWebView2Environment, ICoreWebView2Environment8, ICoreWebView2Environment10,
-        ICoreWebView2Environment15,
+        GetAvailableCoreWebView2BrowserVersionString, ICoreWebView2, ICoreWebView2_2,
+        ICoreWebView2_8, ICoreWebView2_15, ICoreWebView2_28, ICoreWebView2Controller,
+        ICoreWebView2Controller2, ICoreWebView2Environment, ICoreWebView2Environment8,
+        ICoreWebView2Environment10, ICoreWebView2Environment15,
     },
     NavigationCompletedEventHandler, NavigationStartingEventHandler, SourceChangedEventHandler,
     WebMessageReceivedEventHandler, take_pwstr, wait_with_pump,
@@ -171,6 +171,13 @@ pub enum PageEvent {
         /// Captured non-empty password.
         password: String,
     },
+    /// User completed a horizontal trackpad swipe gesture requesting history navigation.
+    SwipeNavigate {
+        /// Originating tab ID.
+        tab: TabId,
+        /// `false` for previous page (`GoBack`), `true` for following page (`GoForward`).
+        forward: bool,
+    },
 }
 
 struct View {
@@ -179,6 +186,7 @@ struct View {
     scroll: Rc<Cell<u32>>,
     low: Cell<bool>,
     internal_html: Rc<Cell<bool>>,
+    pending_swipe_entrance: Rc<Cell<Option<bool>>>,
     controller: ICoreWebView2Controller,
     web: ICoreWebView2,
 }
@@ -205,6 +213,7 @@ pub struct WebView2EngineAdapter {
     profile: PathBuf,
     environments: [Option<ICoreWebView2Environment>; 2],
     pending_environments: [Option<mpsc::Receiver<EnvironmentResult>>; 2],
+    default_policy: Option<Rc<dyn ResourcePolicy>>,
     tabs: BTreeMap<TabId, Tab>,
     tab_hosts: Rc<RefCell<BTreeMap<TabId, HWND>>>,
     host_shortcuts: Rc<RefCell<BTreeMap<isize, ShortcutHandler>>>,
@@ -250,6 +259,7 @@ impl WebView2EngineAdapter {
             profile,
             environments: [None, None],
             pending_environments: [None, None],
+            default_policy: None,
             tabs: BTreeMap::new(),
             tab_hosts: Rc::default(),
             host_shortcuts: Rc::new(RefCell::new(host_shortcuts)),
@@ -417,6 +427,7 @@ impl WebView2EngineAdapter {
             scroll: Rc::default(),
             low: Cell::new(false),
             internal_html: Rc::new(Cell::new(false)),
+            pending_swipe_entrance: Rc::new(Cell::new(None)),
         };
         let active = self.tab(id)?.state.lifecycle == TabLifecycleState::Active;
         unsafe { view.controller.SetIsVisible(active) }.map_err(error)?;
@@ -466,16 +477,40 @@ impl WebView2EngineAdapter {
                 &raw mut token,
             )?;
             let inbox = self.events.clone();
-            v.web.add_NavigationCompleted(
-                &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
-                    let event = {
-                        let mut ok = BOOL::default();
-                        if let Some(args) = args {
-                            args.IsSuccess(&raw mut ok)?;
+            let routes = v.filters.clone();
+            let internal = v.internal_html.clone();
+            if let Ok(web2) = v.web.cast::<ICoreWebView2_2>() {
+                let dom_inbox = inbox.clone();
+                let _ = web2.add_DOMContentLoaded(
+                    &DOMContentLoadedEventHandler::create(Box::new(move |sender, _| {
+                        if !internal.get()
+                            && let Some(web) = sender
+                        {
+                            routes.borrow().apply_domain_cosmetic(&web);
                         }
-                        PageEvent::Finished(id, ok.as_bool())
-                    };
-                    inbox.borrow_mut().push(event);
+                        dom_inbox.borrow_mut().push(PageEvent::History(id));
+                        Ok(())
+                    })),
+                    &raw mut token,
+                );
+            }
+            let routes = v.filters.clone();
+            let internal = v.internal_html.clone();
+            v.web.add_NavigationCompleted(
+                &NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
+                    let mut ok = BOOL::default();
+                    if let Some(args) = args {
+                        args.IsSuccess(&raw mut ok)?;
+                    }
+                    if ok.as_bool()
+                        && !internal.get()
+                        && let Some(web) = sender
+                    {
+                        routes.borrow().apply_domain_cosmetic(&web);
+                    }
+                    inbox
+                        .borrow_mut()
+                        .push(PageEvent::Finished(id, ok.as_bool()));
                     Ok(())
                 })),
                 &raw mut token,
@@ -496,6 +531,7 @@ impl WebView2EngineAdapter {
         unsafe {
             let inbox = self.events.clone();
             let internal = v.internal_html.clone();
+            let routes = v.filters.clone();
             v.web.add_SourceChanged(
                 &SourceChangedEventHandler::create(Box::new(move |sender, _| {
                     let mut value = PWSTR::null();
@@ -505,6 +541,9 @@ impl WebView2EngineAdapter {
                     let uri = take_pwstr(value);
                     if internal.get() && uri == "about:blank" {
                         return Ok(());
+                    }
+                    if !internal.get() {
+                        routes.borrow().update_source(&uri);
                     }
                     inbox.borrow_mut().push(PageEvent::Source(id, uri));
                     Ok(())
@@ -558,6 +597,39 @@ impl WebView2EngineAdapter {
         }
         Ok(())
     }
+    fn handle_swipe_message(
+        id: TabId,
+        msg: crate::swipe::SwipeMessage,
+        sender: Option<ICoreWebView2>,
+        inbox: &RefCell<Vec<PageEvent>>,
+        swipe_enter: &Cell<Option<bool>>,
+    ) {
+        match msg {
+            crate::swipe::SwipeMessage::Ready => {
+                if let Some(web) = sender {
+                    let (mut back, mut forward) = (BOOL::default(), BOOL::default());
+                    unsafe {
+                        let _ = web.CanGoBack(&raw mut back);
+                        let _ = web.CanGoForward(&raw mut forward);
+                        let json = crate::swipe::serialize_swipe_state_json(
+                            back.as_bool(),
+                            forward.as_bool(),
+                        );
+                        let _ = web.PostWebMessageAsJson(&HSTRING::from(json));
+                        if let Some(dir_forward) = swipe_enter.take() {
+                            let enter_json = crate::swipe::serialize_swipe_enter_json(dir_forward);
+                            let _ = web.PostWebMessageAsJson(&HSTRING::from(enter_json));
+                        }
+                    }
+                }
+            }
+            crate::swipe::SwipeMessage::Navigate { forward } => {
+                inbox
+                    .borrow_mut()
+                    .push(PageEvent::SwipeNavigate { tab: id, forward });
+            }
+        }
+    }
     fn bind_internal_messages(
         &self,
         id: TabId,
@@ -566,9 +638,11 @@ impl WebView2EngineAdapter {
     ) -> windows::core::Result<()> {
         let inbox = self.events.clone();
         let internal = v.internal_html.clone();
+        let routes = v.filters.clone();
+        let swipe_enter = v.pending_swipe_entrance.clone();
         unsafe {
             v.web.add_WebMessageReceived(
-                &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                &WebMessageReceivedEventHandler::create(Box::new(move |sender, args| {
                     let Some(args) = args else {
                         return Ok(());
                     };
@@ -585,6 +659,18 @@ impl WebView2EngineAdapter {
                     if payload == "\"petal-media-active\"" {
                         return Ok(());
                     }
+                    let trusted_swipe_source = if internal.get() {
+                        source == "about:blank"
+                    } else {
+                        let lower = source.to_ascii_lowercase();
+                        lower.starts_with("http://") || lower.starts_with("https://")
+                    };
+                    if trusted_swipe_source
+                        && let Some(msg) = crate::swipe::parse_swipe_message(&payload)
+                    {
+                        Self::handle_swipe_message(id, msg, sender, &inbox, &swipe_enter);
+                        return Ok(());
+                    }
                     if internal.get() {
                         if source == "about:blank" {
                             inbox.borrow_mut().push(PageEvent::WebMessage(id, payload));
@@ -593,6 +679,14 @@ impl WebView2EngineAdapter {
                     }
                     let lower = source.to_ascii_lowercase();
                     if !lower.starts_with("http://") && !lower.starts_with("https://") {
+                        return Ok(());
+                    }
+                    if let Some(query) = crate::filter::parse_cosmetic_message(&payload) {
+                        if let Some(web) = sender {
+                            routes
+                                .borrow()
+                                .reply_generic_cosmetic(&web, &source, &query);
+                        }
                         return Ok(());
                     }
                     if let Some(msg) = crate::autofill::parse_autofill_message(&payload) {
@@ -785,7 +879,8 @@ impl WebView2EngineAdapter {
                 | PageEvent::WebMessage(id, _)
                 | PageEvent::CredentialQuery { tab: id, .. }
                 | PageEvent::CredentialFillRequest { tab: id, .. }
-                | PageEvent::CredentialSubmitted { tab: id, .. } => id,
+                | PageEvent::CredentialSubmitted { tab: id, .. }
+                | PageEvent::SwipeNavigate { tab: id, .. } => id,
                 PageEvent::Download(d) => &d.tab,
             };
             self.tabs.get(id).is_some_and(|tab| tab.view.is_some())
@@ -813,6 +908,19 @@ impl WebView2EngineAdapter {
                         }
                         t.state.can_go_back = back.as_bool();
                         t.state.can_go_forward = forward.as_bool();
+                        let json = crate::swipe::serialize_swipe_state_json(
+                            t.state.can_go_back,
+                            t.state.can_go_forward,
+                        );
+                        let _ = unsafe { v.web.PostWebMessageAsJson(&HSTRING::from(json)) };
+                    }
+                }
+                PageEvent::Finished(id, true) => {
+                    if let Some(v) = self.tabs.get(id).and_then(|t| t.view.as_ref())
+                        && let Some(dir_forward) = v.pending_swipe_entrance.take()
+                    {
+                        let enter_json = crate::swipe::serialize_swipe_enter_json(dir_forward);
+                        let _ = unsafe { v.web.PostWebMessageAsJson(&HSTRING::from(enter_json)) };
                     }
                 }
                 PageEvent::Fullscreen(id, fullscreen) => {
@@ -923,6 +1031,20 @@ impl WebView2EngineAdapter {
             .and_then(|t| t.view.as_ref())
             .is_some_and(|v| v.internal_html.get())
     }
+    /// Sets the default resource filtering policy inherited automatically by every tab created
+    /// in this adapter (before its initial navigation begins).
+    pub fn set_default_resource_policy(
+        &mut self,
+        policy: Option<Rc<dyn ResourcePolicy>>,
+    ) -> Result<()> {
+        self.default_policy = policy;
+        let ids: Vec<TabId> = self.tabs.keys().copied().collect();
+        for id in ids {
+            let next = self.default_policy.clone();
+            self.set_resource_policy(id, next)?;
+        }
+        Ok(())
+    }
     /// Update the resource filter for one tab. Disabled tabs have no request handler.
     pub fn set_resource_policy(
         &mut self,
@@ -930,14 +1052,21 @@ impl WebView2EngineAdapter {
         policy: Option<Rc<dyn ResourcePolicy>>,
     ) -> Result<()> {
         let tab = self.tabs.get_mut(&id).ok_or(EngineError::TabNotFound(id))?;
-        if let (Some(v), NavigationTarget::Url(url)) = (&tab.view, &tab.state.target) {
+        if let Some(v) = &tab.view {
             let env = self.environments[usize::from(tab.state.profile == ProfileMode::Incognito)]
                 .as_ref()
                 .ok_or_else(|| error("Missing profile environment"))?;
+            let current_url = match &tab.state.target {
+                NavigationTarget::Url(url) => url.as_str(),
+                _ => "",
+            };
             v.filters
                 .borrow_mut()
-                .set(policy.clone(), &v.web, env, url)
+                .set(policy.clone(), &v.web, env, current_url)
                 .map_err(error)?;
+            if !current_url.is_empty() && !v.internal_html.get() {
+                v.filters.borrow().apply_domain_cosmetic(&v.web);
+            }
         }
         tab.policy = policy;
         Ok(())
@@ -953,6 +1082,18 @@ impl WebView2EngineAdapter {
             v.low.set(low);
         }
         Ok(())
+    }
+    /// Marks the active view on `id` to play an incoming swipe arrival animation on navigation.
+    pub fn mark_swipe_entrance(&self, id: TabId, forward: bool) {
+        if let Ok(v) = self.view(id) {
+            v.pending_swipe_entrance.set(Some(forward));
+        }
+    }
+    /// Clears any pending incoming swipe arrival animation on `id`.
+    pub fn clear_swipe_entrance(&self, id: TabId) {
+        if let Ok(v) = self.view(id) {
+            v.pending_swipe_entrance.set(None);
+        }
     }
     /// Cancels the active navigation.
     pub fn stop(&self, id: TabId) -> Result<()> {
@@ -999,6 +1140,7 @@ impl WebView2EngineAdapter {
             simulated_uss_bytes: 0,
             simulated_pss_bytes: 0,
         };
+        let default_policy = self.default_policy.clone();
         self.tab_hosts.borrow_mut().insert(id, host);
         self.tabs.insert(
             id,
@@ -1006,7 +1148,7 @@ impl WebView2EngineAdapter {
                 state,
                 audio_playing: false,
                 view: None,
-                policy: None,
+                policy: default_policy,
             },
         );
         if let Err(e) = self.navigate(id, r.initial_target) {
@@ -1661,5 +1803,233 @@ mod tests {
             .unwrap();
         assert!(!engine.is_audio_playing(id).unwrap());
         engine.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn default_resource_policy_is_inherited_by_all_new_tabs() {
+        struct StubPolicy;
+        impl ResourcePolicy for StubPolicy {
+            fn enabled(&self, document: &str) -> bool {
+                !document.is_empty()
+            }
+            fn blocks(&self, url: &str, _document: &str, _kind: &str, _method: &str) -> bool {
+                url.contains("/ad")
+            }
+        }
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+                .ok()
+                .expect("STA");
+        };
+        let mut engine =
+            WebView2EngineAdapter::in_apartment(0, PathBuf::new(), Rc::new(|_| false), Apartment);
+        engine
+            .set_default_resource_policy(Some(Rc::new(StubPolicy)))
+            .expect("set default policy");
+        let id = engine
+            .create_tab(CreateTabRequest::normal(NavigationTarget::NativeHome))
+            .expect("create tab");
+        assert!(engine.tab(id).unwrap().policy.is_some());
+        engine.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    #[ignore = "requires installed Evergreen and an interactive Windows session"]
+    fn evergreen_always_on_adblock_blocks_subresources_iframes_and_hides_cosmetics() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        };
+
+        struct LiveTestPolicy;
+        impl ResourcePolicy for LiveTestPolicy {
+            fn enabled(&self, document: &str) -> bool {
+                !document.is_empty()
+            }
+            fn blocks(&self, url: &str, _document: &str, kind: &str, _method: &str) -> bool {
+                (kind == "script" && url.contains("/blocked-ad.js"))
+                    || (kind == "subdocument" && url.contains("/blocked-frame.html"))
+                    || (kind == "xmlhttprequest" && url.contains("/blocked-track"))
+            }
+            fn cosmetic_css(&self, _document: &str) -> Option<(String, bool)> {
+                Some((
+                    "#domain-ad-slot{display:none!important;}\n".to_owned(),
+                    false,
+                ))
+            }
+            fn generic_cosmetic_css(
+                &self,
+                _document: &str,
+                _classes: &[String],
+                ids: &[String],
+            ) -> Option<String> {
+                if ids.iter().any(|id| id == "Ad-Container") {
+                    Some("#Ad-Container{display:none!important;}\n".to_owned())
+                } else {
+                    None
+                }
+            }
+        }
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_for_server = Arc::clone(&seen_paths);
+        let server_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_for_server = Arc::clone(&server_done);
+        listener.set_nonblocking(true).unwrap();
+
+        let server_handle = std::thread::spawn(move || {
+            let html = concat!(
+                "<!doctype html><html><head><title>Adblock Test</title></head><body>",
+                "<div id='domain-ad-slot' style='width:100px;height:50px;'>DOMAIN AD</div>",
+                "<div id='Ad-Container' style='width:100px;height:50px;'>GENERIC AD</div>",
+                "<div id='ok-content'>OK</div>",
+                "<script src='/ok-app.js'></script>",
+                "<script src='/blocked-ad.js'></script>",
+                "<iframe src='/blocked-frame.html'></iframe>",
+                "<script>fetch('/blocked-track').catch(()=>{});</script>",
+                "</body></html>"
+            );
+            while !done_for_server.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+                        let mut buf = [0u8; 2048];
+                        if let Ok(n) = stream.read(&mut buf) {
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/")
+                                .to_owned();
+                            seen_for_server.lock().unwrap().push(path.clone());
+                            let (ctype, body) = match path.as_str() {
+                                "/" => ("text/html; charset=utf-8", html),
+                                "/ok-app.js" => ("text/javascript", "window.__ok_loaded = true;"),
+                                _ => ("text/plain", "should-be-blocked"),
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let folder = tempfile::tempdir().unwrap();
+        let parent = test_window();
+        let mut engine =
+            WebView2EngineAdapter::new(parent.0 as isize, folder.path().into(), |_| false).unwrap();
+        engine
+            .set_default_resource_policy(Some(Rc::new(LiveTestPolicy)))
+            .unwrap();
+        let url = format!("http://{addr}/");
+        let id = engine
+            .create_tab(CreateTabRequest::normal(NavigationTarget::Url(url)))
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut finished = false;
+        while Instant::now() < deadline {
+            let mut msg = MSG::default();
+            unsafe {
+                while PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&raw const msg);
+                    DispatchMessageW(&raw const msg);
+                }
+            }
+            for ev in engine.drain_events() {
+                if matches!(ev, PageEvent::Finished(tab, true) if tab == id) {
+                    finished = true;
+                }
+            }
+            if finished {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(finished, "page navigation did not finish");
+
+        // Pump briefly so the cosmetic postMessage round-trip completes.
+        let settle = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < settle {
+            let mut msg = MSG::default();
+            unsafe {
+                while PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&raw const msg);
+                    DispatchMessageW(&raw const msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let (tx, rx) = mpsc::channel();
+        unsafe {
+            engine
+                .view(id)
+                .unwrap()
+                .web
+                .ExecuteScript(
+                    w!("JSON.stringify({ok:!!window.__ok_loaded,domain:getComputedStyle(document.getElementById('domain-ad-slot')).display,generic:getComputedStyle(document.getElementById('Ad-Container')).display,content:getComputedStyle(document.getElementById('ok-content')).display})"),
+                    &webview2_com::ExecuteScriptCompletedHandler::create(Box::new(move |status, val| {
+                        let _ = tx.send(status.map(|()| val));
+                        Ok(())
+                    })),
+                )
+                .unwrap();
+        }
+        let result_json = wait_with_pump(rx).unwrap().unwrap();
+        assert!(
+            result_json.contains(r#"\"ok\":true"#),
+            "expected allowed script to execute: {result_json}"
+        );
+        assert!(
+            result_json.contains(r#"\"domain\":\"none\""#),
+            "expected domain cosmetic selector to hide #domain-ad-slot: {result_json}"
+        );
+        assert!(
+            result_json.contains(r#"\"generic\":\"none\""#),
+            "expected generic cosmetic selector to hide #Ad-Container: {result_json}"
+        );
+        assert!(
+            result_json.contains(r#"\"content\":\"block\""#),
+            "expected legitimate content to remain visible: {result_json}"
+        );
+
+        server_done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = server_handle.join();
+
+        let paths = seen_paths.lock().unwrap().clone();
+        assert!(
+            paths.iter().any(|p| p == "/ok-app.js"),
+            "expected allowed /ok-app.js to reach server; seen: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p == "/blocked-ad.js"),
+            "blocked ad script leaked to network! seen: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p == "/blocked-frame.html"),
+            "blocked ad iframe leaked to network! seen: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p == "/blocked-track"),
+            "blocked tracker fetch leaked to network! seen: {paths:?}"
+        );
+
+        engine.shutdown().unwrap();
+        unsafe { DestroyWindow(parent) }.unwrap();
     }
 }

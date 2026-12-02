@@ -6,9 +6,11 @@
 pub mod accessibility;
 pub mod canvas;
 pub mod focus;
+pub mod history_layout;
 pub mod icons;
 pub mod import_layout;
 pub mod model;
+pub mod motion;
 pub mod native_home;
 pub mod platform;
 pub mod tab_strip;

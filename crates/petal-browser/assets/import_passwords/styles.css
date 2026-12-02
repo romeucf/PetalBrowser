@@ -18,7 +18,7 @@
   --border-subtle: rgba(255, 255, 255, 0.075);
   --border-default: rgba(255, 255, 255, 0.11);
   --border-strong: rgba(255, 255, 255, 0.18);
-  --border-focus: #6e7bf2;
+  --border-focus: #e4e4e7;
 
   /* Typography Ink */
   --text-primary: #f0f0f5;
@@ -56,11 +56,20 @@
   --radius-lg: 16px;
   --radius-pill: 999px;
 
-  /* Elevation & Motion */
+  /* Elevation & Centralized Motion Design System */
   --shadow-card: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 10px 28px rgba(0, 0, 0, 0.32);
-  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
-  --t-fast: 140ms;
-  --t-med: 240ms;
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-spring-snappy: cubic-bezier(0.34, 1.45, 0.64, 1);
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --ease-out: var(--ease-out-expo);
+
+  --dur-instant: 110ms;
+  --dur-fast: 150ms;
+  --dur-normal: 220ms;
+  --dur-slow: 280ms;
+  --t-fast: var(--dur-fast);
+  --t-med: var(--dur-normal);
 }
 
 *,
@@ -157,7 +166,13 @@ button:disabled {
   border: 0;
 }
 
-/* Entrance Motion */
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
+  }
+}
+
+/* Entrance, Exit & Micro-Interaction Motion */
 @keyframes fadeUp {
   from {
     opacity: 0;
@@ -166,6 +181,73 @@ button:disabled {
   to {
     opacity: 1;
     transform: translateY(0);
+  }
+}
+
+@keyframes cardEnter {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes bannerEnter {
+  from {
+    opacity: 0;
+    transform: translateY(-5px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes bannerExit {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.985);
+  }
+}
+
+@keyframes popIn {
+  from {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes popOut {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+}
+
+@keyframes checkPop {
+  0% {
+    transform: scale(0.76);
+  }
+  65% {
+    transform: scale(1.16);
+  }
+  100% {
+    transform: scale(1);
   }
 }
 
@@ -179,26 +261,41 @@ button:disabled {
 }
 
 .reveal-stagger {
-  animation: fadeUp 320ms var(--ease-out) both;
+  animation: fadeUp var(--dur-slow) var(--ease-out-expo) both;
 }
 
 .reveal-stagger:nth-child(2) {
-  animation-delay: 55ms;
+  animation-delay: 50ms;
 }
 
 .reveal-stagger:nth-child(3) {
-  animation-delay: 110ms;
+  animation-delay: 100ms;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .reveal-stagger,
-  .is-spinning {
+  .is-spinning,
+  .browser-card,
+  .login-row,
+  .feedback,
+  .vault__empty,
+  .empty-browsers,
+  .icon-btn--copied svg {
     animation: none !important;
   }
   *,
   *::before,
   *::after {
-    transition-duration: 0.01ms !important;
+    transition-duration: 80ms !important;
+    transition-timing-function: linear !important;
+  }
+  .btn:hover,
+  .btn:active,
+  .browser-card:hover,
+  .browser-card:active,
+  .icon-btn:active,
+  .filter-chip:active {
+    transform: none !important;
   }
 }
 
@@ -285,18 +382,27 @@ button:disabled {
   font-weight: 500;
   line-height: 1.25;
   white-space: nowrap;
+  transform: translateZ(0);
   transition:
-    background-color var(--t-fast) var(--ease-out),
-    border-color var(--t-fast) var(--ease-out),
-    transform var(--t-fast) var(--ease-out),
-    box-shadow var(--t-fast) var(--ease-out),
-    color var(--t-fast) var(--ease-out);
+    background-color var(--dur-fast) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard),
+    transform var(--dur-instant) var(--ease-spring-snappy),
+    box-shadow var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard),
+    opacity var(--dur-fast) var(--ease-standard);
+}
+
+.btn:active:not(:disabled) {
+  transform: scale(0.955);
+  transition-duration: 70ms;
+  transition-timing-function: var(--ease-standard);
 }
 
 .btn svg {
   width: 16px;
   height: 16px;
   flex: 0 0 auto;
+  transition: transform var(--dur-fast) var(--ease-out-expo);
 }
 
 .btn--primary {
@@ -311,12 +417,13 @@ button:disabled {
 .btn--primary:hover:not(:disabled) {
   background: var(--accent-indigo-hover);
   transform: translateY(-1px);
-  box-shadow: none;
+  box-shadow: 0 6px 18px rgba(244, 244, 245, 0.12);
 }
 
 .btn--primary:active:not(:disabled) {
   background: var(--accent-indigo-pressed);
-  transform: translateY(0);
+  transform: translateY(0) scale(0.96);
+  box-shadow: none;
 }
 
 .btn--primary:disabled {
@@ -413,6 +520,7 @@ button:disabled {
 
 .panel__header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -474,6 +582,24 @@ button:disabled {
   display: flex;
   align-items: center;
   gap: 13px;
+  animation: cardEnter var(--dur-normal) var(--ease-out-expo) both;
+  animation-delay: var(--stagger-delay, 0ms);
+  transition:
+    transform var(--dur-fast) var(--ease-out-expo),
+    background-color var(--dur-fast) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard),
+    box-shadow var(--dur-fast) var(--ease-standard);
+}
+
+.browser-card:hover {
+  background: var(--bg-surface-hover);
+  border-color: var(--border-default);
+  transform: translateY(-2px);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.28);
+}
+
+.browser-card:active {
+  transform: translateY(0) scale(0.985);
 }
 
 .browser-card__emblem {
@@ -486,6 +612,11 @@ button:disabled {
   background: color-mix(in srgb, var(--brand-color, #6e7bf2) 10%, #191a24);
   border: 1px solid color-mix(in srgb, var(--brand-color, #6e7bf2) 32%, rgba(255, 255, 255, 0.08));
   color: var(--brand-color, #6e7bf2);
+  transition: transform var(--dur-fast) var(--ease-spring-snappy);
+}
+
+.browser-card:hover .browser-card__emblem {
+  transform: scale(1.05);
 }
 
 .browser-card__emblem svg {
@@ -630,7 +761,13 @@ button:disabled {
   display: flex;
   align-items: flex-start;
   gap: 12px;
-  animation: fadeUp 220ms var(--ease-out) both;
+  transform-origin: top center;
+  animation: bannerEnter var(--dur-normal) var(--ease-out-expo) both;
+}
+
+.feedback.is-exiting {
+  animation: bannerExit var(--dur-fast) var(--ease-exit) forwards;
+  pointer-events: none;
 }
 
 .feedback[hidden] {
@@ -728,12 +865,19 @@ button:disabled {
   color: var(--text-muted);
   display: grid;
   place-items: center;
-  transition: background-color var(--t-fast), color var(--t-fast);
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard),
+    transform var(--dur-instant) var(--ease-spring-snappy);
 }
 
 .feedback__dismiss:hover {
   background: rgba(255, 255, 255, 0.08);
   color: var(--text-primary);
+}
+
+.feedback__dismiss:active {
+  transform: scale(0.9);
 }
 
 .feedback__dismiss svg {
@@ -876,6 +1020,11 @@ button:disabled {
   height: 14px;
   color: var(--text-muted);
   pointer-events: none;
+  transition: color var(--dur-fast) var(--ease-standard);
+}
+
+.search-box:focus-within .search-box__icon {
+  color: var(--text-primary);
 }
 
 .search-box__input {
@@ -887,32 +1036,52 @@ button:disabled {
   background: var(--bg-input);
   color: var(--text-primary);
   font-size: 0.835rem;
-  transition: border-color var(--t-fast), box-shadow var(--t-fast);
+  transition:
+    border-color var(--dur-fast) var(--ease-out-expo),
+    box-shadow var(--dur-fast) var(--ease-out-expo),
+    background-color var(--dur-fast) var(--ease-standard);
 }
 
 .search-box__input::placeholder {
   color: var(--text-muted);
 }
 
+.search-box__input::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
 .search-box__input:focus {
   outline: none;
   border-color: var(--accent-indigo);
-  box-shadow: 0 0 0 3px rgba(110, 123, 242, 0.2);
+  box-shadow: 0 0 0 3px rgba(228, 228, 231, 0.14);
 }
 
 .search-box__clear {
   position: absolute;
   right: 6px;
   top: 50%;
-  transform: translateY(-50%);
+  transform: translateY(-50%) scale(1);
   width: 22px;
   height: 22px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--radius-pill);
   background: transparent;
   color: var(--text-muted);
   display: grid;
   place-items: center;
+  opacity: 1;
+  transition:
+    opacity var(--dur-fast) var(--ease-standard),
+    transform var(--dur-instant) var(--ease-spring-snappy),
+    background-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard);
+}
+
+.search-box__clear.is-exiting {
+  opacity: 0;
+  transform: translateY(-50%) scale(0.75);
+  pointer-events: none;
 }
 
 .search-box__clear[hidden] {
@@ -922,6 +1091,10 @@ button:disabled {
 .search-box__clear:hover {
   background: rgba(255, 255, 255, 0.08);
   color: var(--text-primary);
+}
+
+.search-box__clear:active {
+  transform: translateY(-50%) scale(0.88);
 }
 
 .search-box__clear svg {
@@ -952,12 +1125,20 @@ button:disabled {
   padding: 4px 11px;
   font-size: 0.77rem;
   font-weight: 500;
-  transition: background-color var(--t-fast), border-color var(--t-fast), color var(--t-fast);
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard),
+    transform var(--dur-instant) var(--ease-spring-snappy);
 }
 
 .filter-chip:hover {
   background: rgba(255, 255, 255, 0.06);
   color: var(--text-primary);
+}
+
+.filter-chip:active {
+  transform: scale(0.94);
 }
 
 .filter-chip[aria-pressed='true'] {
@@ -971,6 +1152,13 @@ button:disabled {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  transform-origin: right center;
+  animation: popIn var(--dur-fast) var(--ease-out-expo) both;
+}
+
+.clear-confirm.is-exiting {
+  animation: popOut var(--dur-instant) var(--ease-exit) forwards;
+  pointer-events: none;
 }
 
 .clear-confirm[hidden] {
@@ -1010,7 +1198,22 @@ button:disabled {
   align-items: center;
   padding: 12px 22px;
   border-bottom: 1px solid var(--border-subtle);
-  transition: background-color var(--t-fast) var(--ease-out);
+  transform-origin: center left;
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    opacity var(--dur-fast) var(--ease-exit),
+    transform var(--dur-fast) var(--ease-exit);
+}
+
+.login-row.is-entering {
+  animation: fadeUp var(--dur-normal) var(--ease-out-expo) both;
+  animation-delay: var(--stagger-delay, 0ms);
+}
+
+.login-row.is-removing {
+  opacity: 0;
+  transform: translateX(12px) scale(0.98);
+  pointer-events: none;
 }
 
 .login-row:last-child {
@@ -1114,12 +1317,20 @@ button:disabled {
   color: var(--text-muted);
   display: grid;
   place-items: center;
-  transition: background-color var(--t-fast), color var(--t-fast), border-color var(--t-fast);
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard),
+    transform var(--dur-instant) var(--ease-spring-snappy);
 }
 
 .icon-btn:hover {
   background: rgba(255, 255, 255, 0.08);
   color: var(--text-primary);
+}
+
+.icon-btn:active {
+  transform: scale(0.9);
 }
 
 .icon-btn--danger:hover {
@@ -1129,6 +1340,10 @@ button:disabled {
 
 .icon-btn--copied {
   color: #34d399;
+}
+
+.icon-btn--copied svg {
+  animation: checkPop var(--dur-normal) var(--ease-spring-snappy) both;
 }
 
 .icon-btn svg {
@@ -1144,6 +1359,7 @@ button:disabled {
   flex-direction: column;
   align-items: center;
   gap: 10px;
+  animation: fadeUp var(--dur-normal) var(--ease-out-expo) both;
 }
 
 .vault__empty[hidden] {
@@ -1196,14 +1412,16 @@ button:disabled {
   font-weight: 500;
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.48);
   opacity: 0;
-  transform: translateY(8px);
+  transform: translateY(8px) scale(0.96);
   pointer-events: none;
-  transition: opacity 180ms var(--ease-out), transform 180ms var(--ease-out);
+  transition:
+    opacity var(--dur-normal) var(--ease-out-expo),
+    transform var(--dur-normal) var(--ease-out-expo);
 }
 
 .toast.is-visible {
   opacity: 1;
-  transform: translateY(0);
+  transform: translateY(0) scale(1);
 }
 
 /* ==========================================================================

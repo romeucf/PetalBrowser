@@ -1,17 +1,20 @@
-//! Floating CPU-rendered "Save password?" / "Update password?" prompt (`WS_EX_NOACTIVATE`)
-//! anchored near the top-right corner of the browser chrome.
+//! Floating CPU-rendered "Save password?" / "Update password?" prompt
+//! (`WS_EX_NOACTIVATE | WS_EX_LAYERED`) anchored near the top-right corner of the browser
+//! chrome with smooth DWM-composited enter/exit fade+slide and tactile button states.
 
 use super::{
-    DT_LEFT_ELLIPSIS, SharedWindowState, color_from_u32, scale_px_for_dpi, to_i32, to_wide_null,
-    unpack_signed_coord,
+    DT_LEFT_ELLIPSIS, SharedWindowState, client_area_animations_enabled, color_from_u32,
+    scale_px_for_dpi, to_i32, to_wide_null, unpack_signed_coord,
 };
 use crate::model::{PasswordPromptModel, UiCommand, UiError};
+use crate::motion::{PopupTransition, durations};
 use crate::theme::{RectPx, colors};
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
 use std::ptr;
 use std::rc::{Rc, Weak};
 use std::sync::Once;
+use std::time::Instant;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen,
@@ -26,18 +29,21 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetClientRect, GetWindowLongPtrW, HWND_TOP, IDC_ARROW, LoadCursorW, MA_NOACTIVATE,
-    RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT,
-    WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    GetClientRect, GetWindowLongPtrW, HWND_TOP, IDC_ARROW, KillTimer, LWA_ALPHA, LoadCursorW,
+    MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_TIMER,
+    WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const PROMPT_ANIM_TIMER: usize = 0x5052;
 const DT_CENTER_VCENTER: u32 = 0x0000_0025;
 
 const PROMPT_WIDTH_PX: u32 = 336;
 const PROMPT_HEIGHT_PX: u32 = 178;
 const CORNER_DIAMETER_PX: u32 = 28;
+const SLIDE_OFFSET_LOGICAL_PX: i32 = -8;
 
 static REGISTER_PROMPT_CLASS: Once = Once::new();
 const PROMPT_CLASS_NAME: &[u16] = &[
@@ -112,16 +118,39 @@ impl PromptLayout {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct PromptState {
     parent_hwnd: HWND,
     parent_state: Weak<RefCell<SharedWindowState>>,
     model: Option<PasswordPromptModel>,
     reveal_password: bool,
     hovered: Option<PromptHit>,
+    pressed: Option<PromptHit>,
     ui_font: HFONT,
     dpi: u32,
     visible: bool,
     tracking_mouse: bool,
+    transition: PopupTransition,
+    rest_x: i32,
+    rest_y: i32,
+    rgn_applied: bool,
+    timer_armed: bool,
+}
+
+impl PromptState {
+    fn sync_timer(&mut self, hwnd: HWND) {
+        let active = self.transition.is_animating();
+        // SAFETY: Timer belongs to this owned popup HWND on the UI thread.
+        unsafe {
+            if active && !self.timer_armed {
+                self.timer_armed =
+                    SetTimer(hwnd, PROMPT_ANIM_TIMER, durations::FRAME_INTERVAL_MS, None) != 0;
+            } else if !active && self.timer_armed {
+                KillTimer(hwnd, PROMPT_ANIM_TIMER);
+                self.timer_armed = false;
+            }
+        }
+    }
 }
 
 pub(super) struct PasswordPromptPopup {
@@ -163,23 +192,34 @@ impl PasswordPromptPopup {
             ));
         }
 
+        let slide_phys = -to_i32(scale_px_for_dpi(
+            SLIDE_OFFSET_LOGICAL_PX.unsigned_abs(),
+            dpi,
+        ))
+        .unwrap_or(8);
         let state = Rc::new(RefCell::new(PromptState {
             parent_hwnd,
             parent_state: Rc::downgrade(parent_state),
             model: None,
             reveal_password: false,
             hovered: None,
+            pressed: None,
             ui_font,
             dpi,
             visible: false,
             tracking_mouse: false,
+            transition: PopupTransition::new(slide_phys),
+            rest_x: 0,
+            rest_y: 0,
+            rgn_applied: false,
+            timer_armed: false,
         }));
         let state_raw = Rc::into_raw(Rc::clone(&state));
 
-        // SAFETY: Owned tool-window popup (`WS_EX_NOACTIVATE`) created on the UI thread.
+        // SAFETY: Owned tool-window popup (`WS_EX_NOACTIVATE | WS_EX_LAYERED`) on UI thread.
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
                 PROMPT_CLASS_NAME.as_ptr(),
                 ptr::null(),
                 WS_POPUP | WS_CLIPSIBLINGS,
@@ -201,7 +241,10 @@ impl PasswordPromptPopup {
             ));
         }
         // SAFETY: Stores borrowed pointer to `state` until `Drop`.
-        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_raw as isize) };
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_raw as isize);
+            SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+        }
 
         Ok(Self {
             hwnd,
@@ -216,16 +259,21 @@ impl PasswordPromptPopup {
             return;
         };
 
-        let (parent_hwnd, dpi, changed) = {
+        let now = Instant::now();
+        let enabled = client_area_animations_enabled();
+        let (parent_hwnd, dpi, changed, apply_rgn) = {
             let mut st = self.state.borrow_mut();
-            let same = st.model.as_ref() == Some(prompt_model);
+            let same = st.visible && st.model.as_ref() == Some(prompt_model);
             if !same {
                 st.model = Some(prompt_model.clone());
                 st.reveal_password = false;
                 st.hovered = None;
+                st.pressed = None;
             }
             st.visible = true;
-            (st.parent_hwnd, st.dpi, !same)
+            let apply_rgn = !st.rgn_applied;
+            st.rgn_applied = true;
+            (st.parent_hwnd, st.dpi, !same, apply_rgn)
         };
 
         let mut client: RECT = unsafe { zeroed() };
@@ -242,18 +290,30 @@ impl PasswordPromptPopup {
         // SAFETY: Converts parent client coordinates into screen coordinates.
         unsafe { ClientToScreen(parent_hwnd, &raw mut anchor) };
 
+        let frame = {
+            let mut st = self.state.borrow_mut();
+            st.rest_x = anchor.x;
+            st.rest_y = anchor.y;
+            st.transition.show(now, enabled);
+            st.sync_timer(self.hwnd);
+            st.transition.sample(now)
+        };
+
         let corner = to_i32(scale_px_for_dpi(CORNER_DIAMETER_PX, dpi)).unwrap_or(28);
         // SAFETY: Configures rounded popup window region and shows without stealing focus.
         unsafe {
-            let rgn = CreateRoundRectRgn(0, 0, w_phys + 1, h_phys + 1, corner, corner);
-            if !rgn.is_null() && SetWindowRgn(self.hwnd, rgn, 1) == 0 {
-                DeleteObject(rgn.cast());
+            SetLayeredWindowAttributes(self.hwnd, 0, frame.alpha, LWA_ALPHA);
+            if apply_rgn {
+                let rgn = CreateRoundRectRgn(0, 0, w_phys + 1, h_phys + 1, corner, corner);
+                if !rgn.is_null() && SetWindowRgn(self.hwnd, rgn, 1) == 0 {
+                    DeleteObject(rgn.cast());
+                }
             }
             SetWindowPos(
                 self.hwnd,
                 HWND_TOP,
                 anchor.x,
-                anchor.y,
+                anchor.y + frame.y_offset_px,
                 w_phys,
                 h_phys,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -265,16 +325,26 @@ impl PasswordPromptPopup {
     }
 
     pub(super) fn hide(&self) {
-        let was_visible = {
+        let now = Instant::now();
+        let enabled = client_area_animations_enabled();
+        let hide_now = {
             let mut st = self.state.borrow_mut();
-            let prev = st.visible;
+            let was_open = st.visible || st.transition.is_window_shown();
             st.visible = false;
-            st.model = None;
             st.hovered = None;
+            st.pressed = None;
             st.tracking_mouse = false;
-            prev
+            if !was_open {
+                return;
+            }
+            let immediate = st.transition.hide(now, enabled);
+            if immediate {
+                st.model = None;
+            }
+            st.sync_timer(self.hwnd);
+            immediate
         };
-        if was_visible && !self.hwnd.is_null() {
+        if hide_now && !self.hwnd.is_null() {
             // SAFETY: Hides this owned popup window without affecting focus.
             unsafe { ShowWindow(self.hwnd, SW_HIDE) };
         }
@@ -284,8 +354,9 @@ impl PasswordPromptPopup {
 impl Drop for PasswordPromptPopup {
     fn drop(&mut self) {
         if !self.hwnd.is_null() {
-            // SAFETY: Clears user data pointer before destroying the popup window.
+            // SAFETY: Kills animation timer and clears user data pointer before destroying window.
             unsafe {
+                KillTimer(self.hwnd, PROMPT_ANIM_TIMER);
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                 DestroyWindow(self.hwnd);
             }
@@ -298,6 +369,7 @@ impl Drop for PasswordPromptPopup {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 unsafe extern "system" fn prompt_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -325,6 +397,9 @@ unsafe extern "system" fn prompt_wnd_proc(
             let next_hover = PromptLayout::compute().hit_test(lx, ly);
             let changed = {
                 let mut st = state.borrow_mut();
+                if !st.visible {
+                    return 0;
+                }
                 if !st.tracking_mouse {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: u32::try_from(size_of::<TRACKMOUSEEVENT>()).unwrap_or(0),
@@ -348,16 +423,36 @@ unsafe extern "system" fn prompt_wnd_proc(
             let changed = {
                 let mut st = state.borrow_mut();
                 st.tracking_mouse = false;
-                let prev = st.hovered;
-                st.hovered = None;
-                prev.is_some()
+                st.hovered.take().is_some() || st.pressed.take().is_some()
             };
             if changed {
                 unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
             }
             0
         }
-        WM_LBUTTONDOWN => 0,
+        WM_LBUTTONDOWN => {
+            let (px, py) = (
+                unpack_signed_coord(lparam),
+                unpack_signed_coord(lparam >> 16),
+            );
+            let dpi = state.borrow().dpi.max(96);
+            let lx = u32::try_from(px.max(0)).unwrap_or(0).saturating_mul(96) / dpi;
+            let ly = u32::try_from(py.max(0)).unwrap_or(0).saturating_mul(96) / dpi;
+            let hit = PromptLayout::compute().hit_test(lx, ly);
+            let changed = {
+                let mut st = state.borrow_mut();
+                if st.visible && st.pressed != hit {
+                    st.pressed = hit;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+            }
+            0
+        }
         WM_LBUTTONUP => {
             let (px, py) = (
                 unpack_signed_coord(lparam),
@@ -367,7 +462,44 @@ unsafe extern "system" fn prompt_wnd_proc(
             let lx = u32::try_from(px.max(0)).unwrap_or(0).saturating_mul(96) / dpi;
             let ly = u32::try_from(py.max(0)).unwrap_or(0).saturating_mul(96) / dpi;
             let hit = PromptLayout::compute().hit_test(lx, ly);
-            handle_prompt_hit(hwnd, state, hit);
+            let was_pressed = state.borrow_mut().pressed.take().is_some();
+            if was_pressed {
+                unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+            }
+            if state.borrow().visible {
+                handle_prompt_hit(hwnd, state, hit);
+            }
+            0
+        }
+        WM_TIMER if wparam == PROMPT_ANIM_TIMER => {
+            let now = Instant::now();
+            let (finished_exit, frame, rest_x, rest_y) = {
+                let mut st = state.borrow_mut();
+                let finished = st.transition.advance(now);
+                let frame = st.transition.sample(now);
+                if finished {
+                    st.model = None;
+                }
+                st.sync_timer(hwnd);
+                (finished, frame, st.rest_x, st.rest_y)
+            };
+            if finished_exit {
+                unsafe { ShowWindow(hwnd, SW_HIDE) };
+            } else {
+                // SAFETY: Animates layered alpha and subtle Y offset without stealing focus.
+                unsafe {
+                    SetLayeredWindowAttributes(hwnd, 0, frame.alpha, LWA_ALPHA);
+                    SetWindowPos(
+                        hwnd,
+                        ptr::null_mut(),
+                        rest_x,
+                        rest_y + frame.y_offset_px,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+                    );
+                }
+            }
             0
         }
         WM_PAINT => {
@@ -491,12 +623,27 @@ fn paint_prompt(hwnd: HWND, target_dc: windows_sys::Win32::Graphics::Gdi::HDC, s
         }
 
         // Close button (`X`).
-        if st.hovered == Some(PromptHit::Close) {
+        let close_pressed = st.pressed == Some(PromptHit::Close);
+        if st.hovered == Some(PromptHit::Close) || close_pressed {
             SelectObject(mem_dc, GetStockObject(NULL_PEN));
             SelectObject(mem_dc, GetStockObject(DC_BRUSH));
-            SetDCBrushColor(mem_dc, color_from_u32(0x0024_242D));
+            SetDCBrushColor(
+                mem_dc,
+                color_from_u32(if close_pressed {
+                    0x002E_2F3B
+                } else {
+                    0x0024_242D
+                }),
+            );
             let r = layout.close_btn;
-            Ellipse(mem_dc, scale(r.x1), scale(r.y1), scale(r.x2), scale(r.y2));
+            let inset = if close_pressed { scale(1) } else { 0 };
+            Ellipse(
+                mem_dc,
+                scale(r.x1) + inset,
+                scale(r.y1) + inset,
+                scale(r.x2) - inset,
+                scale(r.y2) - inset,
+            );
         }
         let x_pen = CreatePen(
             PS_SOLID,
@@ -541,22 +688,30 @@ fn paint_prompt(hwnd: HWND, target_dc: windows_sys::Win32::Graphics::Gdi::HDC, s
 
         // Reveal/Hide small pill button.
         let rev_hover = st.hovered == Some(PromptHit::ToggleReveal);
+        let rev_press = st.pressed == Some(PromptHit::ToggleReveal);
         let rev_pen = CreatePen(PS_SOLID, 1, color_from_u32(0x002C_2D38));
         if !rev_pen.is_null() {
             SelectObject(mem_dc, rev_pen.cast());
             SelectObject(mem_dc, GetStockObject(DC_BRUSH));
             SetDCBrushColor(
                 mem_dc,
-                color_from_u32(if rev_hover { 0x0026_2733 } else { 0x001A_1B24 }),
+                color_from_u32(if rev_press {
+                    0x002F_3040
+                } else if rev_hover {
+                    0x0026_2733
+                } else {
+                    0x001A_1B24
+                }),
             );
             let r = layout.reveal_btn;
+            let inset = if rev_press { scale(1) } else { 0 };
             let pill = scale(22);
             RoundRect(
                 mem_dc,
-                scale(r.x1),
-                scale(r.y1),
-                scale(r.x2),
-                scale(r.y2),
+                scale(r.x1) + inset,
+                scale(r.y1) + inset,
+                scale(r.x2) - inset,
+                scale(r.y2) - inset,
                 pill,
                 pill,
             );
@@ -565,26 +720,30 @@ fn paint_prompt(hwnd: HWND, target_dc: windows_sys::Win32::Graphics::Gdi::HDC, s
 
         // "Not now" secondary pill button.
         let not_now_hover = st.hovered == Some(PromptHit::NotNow);
+        let not_now_press = st.pressed == Some(PromptHit::NotNow);
         let nn_pen = CreatePen(PS_SOLID, 1, color_from_u32(0x0034_3544));
         if !nn_pen.is_null() {
             SelectObject(mem_dc, nn_pen.cast());
             SelectObject(mem_dc, GetStockObject(DC_BRUSH));
             SetDCBrushColor(
                 mem_dc,
-                color_from_u32(if not_now_hover {
+                color_from_u32(if not_now_press {
+                    0x002E_3040
+                } else if not_now_hover {
                     0x0025_2632
                 } else {
                     0x001A_1B24
                 }),
             );
             let r = layout.not_now_btn;
+            let inset = if not_now_press { scale(1) } else { 0 };
             let pill = scale(r.height());
             RoundRect(
                 mem_dc,
-                scale(r.x1),
-                scale(r.y1),
-                scale(r.x2),
-                scale(r.y2),
+                scale(r.x1) + inset,
+                scale(r.y1) + inset,
+                scale(r.x2) - inset,
+                scale(r.y2) - inset,
                 pill,
                 pill,
             );
@@ -593,20 +752,28 @@ fn paint_prompt(hwnd: HWND, target_dc: windows_sys::Win32::Graphics::Gdi::HDC, s
 
         // "Save" / "Update" primary light-gray pill button.
         let save_hover = st.hovered == Some(PromptHit::Save);
+        let save_press = st.pressed == Some(PromptHit::Save);
         SelectObject(mem_dc, GetStockObject(NULL_PEN));
         SelectObject(mem_dc, GetStockObject(DC_BRUSH));
         SetDCBrushColor(
             mem_dc,
-            color_from_u32(if save_hover { 0x00F4_F4F5 } else { 0x00E4_E4E7 }),
+            color_from_u32(if save_press {
+                0x00D4_D4D8
+            } else if save_hover {
+                0x00F4_F4F5
+            } else {
+                0x00E4_E4E7
+            }),
         );
         let sr = layout.save_btn;
+        let s_inset = if save_press { scale(1) } else { 0 };
         let sp = scale(sr.height());
         RoundRect(
             mem_dc,
-            scale(sr.x1),
-            scale(sr.y1),
-            scale(sr.x2),
-            scale(sr.y2),
+            scale(sr.x1) + s_inset,
+            scale(sr.y1) + s_inset,
+            scale(sr.x2) - s_inset,
+            scale(sr.y2) - s_inset,
             sp,
             sp,
         );

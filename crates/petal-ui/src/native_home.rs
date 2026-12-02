@@ -68,6 +68,8 @@ pub struct HistoryViewItem {
     pub url: String,
     /// Unix epoch seconds of the most recent visit.
     pub visited_at_secs: i64,
+    /// Optional 16x16 `RGBA8` site favicon (`1024` bytes) hydrated from the live favicon cache.
+    pub favicon_rgba_16x16: Option<Box<[u8; FAVICON_RGBA_BYTES]>>,
 }
 
 /// Supported external browser family for icon/badge rendering in the Password Importer.

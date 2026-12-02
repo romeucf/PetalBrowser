@@ -49,14 +49,48 @@ pub fn draw_chevron_down(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, color: 
 
 /// Draws a circular Reload (`↻`) icon with a crisp arrowhead.
 pub fn draw_reload(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, color: RgbHex) {
-    let radius = 6.5;
-    let tip_angle = 325.0_f32;
-    let stroke = 1.5;
-    canvas.draw_arc_aa(cx, cy, radius, 25.0, tip_angle, stroke, color);
-    let tip_x = cx + radius * tip_angle.to_radians().cos();
-    let tip_y = cy + radius * tip_angle.to_radians().sin();
-    canvas.draw_line_aa(tip_x - 4.0, tip_y, tip_x, tip_y, stroke, color, 255);
-    canvas.draw_line_aa(tip_x, tip_y - 4.0, tip_x, tip_y, stroke, color, 255);
+    draw_reload_rotated(canvas, cx, cy, 0.0, 1.0, color);
+}
+
+/// Draws a circular Reload (`↻`) icon rotated clockwise by `angle_deg` and scaled by `scale`.
+pub fn draw_reload_rotated(
+    canvas: &mut PixelCanvas<'_>,
+    cx: f32,
+    cy: f32,
+    angle_deg: f32,
+    scale: f32,
+    color: RgbHex,
+) {
+    let radius = 6.5 * scale;
+    let start_angle = 25.0 + angle_deg;
+    let tip_angle = 325.0_f32 + angle_deg;
+    let stroke = 1.5 * scale.clamp(0.85, 1.15);
+    canvas.draw_arc_aa(cx, cy, radius, start_angle, tip_angle, stroke, color);
+    let tip_rad = tip_angle.to_radians();
+    let (sin_a, cos_a) = tip_rad.sin_cos();
+    let tip_x = cx + radius * cos_a;
+    let tip_y = cy + radius * sin_a;
+    // Rotate the two 4 px arrowhead wings together with `angle_deg`.
+    let rot_rad = angle_deg.to_radians();
+    let (sr, cr) = rot_rad.sin_cos();
+    let wing = 4.0 * scale;
+    let (w1x, w1y) = (-wing * cr, -wing * sr);
+    let (w2x, w2y) = (wing * sr, -wing * cr);
+    canvas.draw_line_aa(tip_x + w1x, tip_y + w1y, tip_x, tip_y, stroke, color, 255);
+    canvas.draw_line_aa(tip_x + w2x, tip_y + w2y, tip_x, tip_y, stroke, color, 255);
+}
+
+/// Draws a smooth rotating loading arc spinner centered at `(cx, cy)`.
+pub fn draw_loading_spinner(
+    canvas: &mut PixelCanvas<'_>,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    angle_deg: f32,
+    color: RgbHex,
+) {
+    canvas.stroke_circle(cx, cy, radius, 1.5, color, 56);
+    canvas.draw_arc_aa(cx, cy, radius, angle_deg, angle_deg + 108.0, 1.7, color);
 }
 
 /// Draws a thin-stroke `×` / `✕` cross icon.
@@ -127,8 +161,20 @@ pub fn draw_maximize(
 
 /// Draws a 5-point bookmark star outline (or filled accent star).
 pub fn draw_star(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, filled: bool, color: RgbHex) {
-    let outer = 7.2_f32;
-    let inner = 3.0_f32;
+    draw_star_scaled(canvas, cx, cy, 1.0, filled, color);
+}
+
+/// Draws a scaled 5-point bookmark star outline (or filled accent star) for spring-pop motion.
+pub fn draw_star_scaled(
+    canvas: &mut PixelCanvas<'_>,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    filled: bool,
+    color: RgbHex,
+) {
+    let outer = 7.2_f32 * scale;
+    let inner = 3.0_f32 * scale;
     let mut pts = [(0.0_f32, 0.0_f32); 10];
     for (i, slot) in pts.iter_mut().enumerate() {
         let ang = (-90.0 + (i as f32) * 36.0).to_radians();
@@ -177,21 +223,6 @@ pub fn draw_hamburger(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, color: Rgb
     canvas.draw_line_aa(cx - 7.0, cy - 4.6, cx + 7.0, cy - 4.6, 1.5, color, 255);
     canvas.draw_line_aa(cx - 7.0, cy, cx + 7.0, cy, 1.5, color, 255);
     canvas.draw_line_aa(cx - 7.0, cy + 4.6, cx + 7.0, cy + 4.6, 1.5, color, 255);
-}
-
-/// Draws a `2x2` rounded grid / apps icon for the bookmarks bar.
-pub fn draw_apps_grid(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, color: RgbHex) {
-    for (dx, dy) in [(-3.0_f32, -3.0_f32), (3.0, -3.0), (-3.0, 3.0), (3.0, 3.0)] {
-        canvas.fill_rounded_rect(
-            cx + dx - 1.8,
-            cy + dy - 1.8,
-            cx + dx + 1.8,
-            cy + dy + 1.8,
-            0.9,
-            color,
-            255,
-        );
-    }
 }
 
 /// Draws a compact speaker / muted audio badge for a tab slot.
@@ -255,4 +286,20 @@ pub fn draw_eye(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, revealed: bool, 
     if !revealed {
         canvas.draw_line_aa(cx - 5.2, cy + 4.2, cx + 5.2, cy - 4.2, 1.4, color, 255);
     }
+}
+
+/// Draws a minimalist globe icon for history entries without a domain initial or favicon.
+pub fn draw_globe(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, color: RgbHex) {
+    canvas.stroke_circle(cx, cy, 6.0, 1.25, color, 255);
+    canvas.draw_line_aa(cx - 5.6, cy, cx + 5.6, cy, 1.05, color, 210);
+    canvas.draw_line_aa(cx, cy - 5.6, cx, cy + 5.6, 1.05, color, 210);
+    canvas.draw_arc_aa(cx - 4.8, cy, 7.0, -48.0, 48.0, 1.0, color);
+    canvas.draw_arc_aa(cx + 4.8, cy, 7.0, 132.0, 228.0, 1.0, color);
+}
+
+/// Draws a minimalist clock icon for the empty browsing history state.
+pub fn draw_history_clock(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, color: RgbHex) {
+    canvas.stroke_circle(cx, cy, 8.2, 1.5, color, 255);
+    canvas.draw_line_aa(cx, cy, cx, cy - 4.4, 1.5, color, 255);
+    canvas.draw_line_aa(cx, cy, cx + 3.4, cy + 2.2, 1.5, color, 255);
 }

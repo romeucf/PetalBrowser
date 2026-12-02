@@ -114,6 +114,8 @@ export component PetalChromeWindow inherits Window {
                 height: 28px;
                 border-radius: 8px;
                 background: slot.is-active ? #242429 : (slot.is-discarded ? #0f0f13 : #1a1a1f);
+                animate x, width { duration: 150ms; easing: ease-out; }
+                animate background { duration: 150ms; easing: ease-out; }
 
                 // Compact pinned indicator dot.
                 if slot.is-pinned: Rectangle {
@@ -297,8 +299,9 @@ export component PetalChromeWindow inherits Window {
                     height: 30px;
                     border-radius: 9px;
                     background: #08080a;
-                    border-width: 1px;
+                    border-width: addr-input.has-focus ? 1.5px : 1px;
                     border-color: addr-input.has-focus ? #6e7bf2 : #2a2a32;
+                    animate border-color, border-width { duration: 150ms; easing: ease-out; }
 
                     addr-input := TextInput {
                         x: 12px;

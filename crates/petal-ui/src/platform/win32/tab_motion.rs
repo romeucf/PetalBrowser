@@ -1,27 +1,64 @@
 //! Paint-only tab motion, using the same layout the browser uses for tab order.
+//!
+//! Powered by Petal's centralized [`crate::motion`] design tokens:
+//! - Interruptible FLIP position & width redistribution on open, close, pin, and reorder.
+//! - Multi-tab opening rise + alpha reveal (handles rapid `Ctrl+T` cleanly).
+//! - Smooth collapsing ghost tabs on close (handles rapid `Ctrl+W` cleanly).
+//! - Smooth per-tab hover pill fade & active-tab highlight transition.
 
 use std::time::{Duration, Instant};
 
 use petal_core::TabId;
 
-use crate::tab_strip::{TabStripHit, TabStripLayout, VirtualizedTabStrip, VisibleTabSlot};
+use crate::motion::{AnimatedFloat, EaseCurve, durations, lerp_f32, progress};
+use crate::tab_strip::{
+    NEW_TAB_BUTTON_WIDTH_PX, TabStripHit, TabStripLayout, VirtualizedTabStrip, VisibleTabSlot,
+};
 
 const DRAG_THRESHOLD_PX: u32 = 5;
-const SLIDE_DURATION: Duration = Duration::from_millis(140);
-const OPEN_DURATION: Duration = Duration::from_millis(160);
+const SLIDE_DURATION: Duration = durations::FAST;
+const OPEN_DURATION: Duration = durations::NORMAL;
+const CLOSE_DURATION: Duration = durations::FAST;
+const MAX_CLOSING_GHOSTS: usize = 6;
+const MAX_OPENING_TABS: usize = 8;
 
 pub(super) struct TabMotion {
     pub(super) enabled: bool,
     pub(super) drag: Option<TabDrag>,
-    opening: Option<(TabId, Instant)>,
+    opening: Vec<OpeningTab>,
+    closing: Vec<ClosingTab>,
     settling: Option<TabId>,
     slides: Vec<Slide>,
+    hover_levels: Vec<TabScalar>,
+    hovered_tab: Option<TabId>,
+    active_levels: Vec<TabScalar>,
+    active_tab: Option<TabId>,
+    new_tab_x: AnimatedFloat,
+    new_tab_x_seeded: bool,
+}
+
+struct OpeningTab {
+    id: TabId,
+    started: Instant,
+}
+
+struct ClosingTab {
+    x: i32,
+    width: u32,
+    was_active: bool,
+    started: Instant,
 }
 
 struct Slide {
     id: TabId,
-    offset: i32,
+    x_offset: i32,
+    width_offset: i32,
     started: Instant,
+}
+
+struct TabScalar {
+    id: TabId,
+    anim: AnimatedFloat,
 }
 
 pub(super) struct TabDrag {
@@ -41,8 +78,19 @@ pub(super) struct TabFrame<'a> {
 
 pub(super) struct TabVisual {
     pub(super) x: i32,
+    pub(super) width_px: u32,
     pub(super) y_offset: i32,
     pub(super) fill_alpha: u8,
+    pub(super) hover_t: f32,
+    pub(super) active_t: f32,
+}
+
+pub(super) struct ClosingGhostVisual {
+    pub(super) x: f32,
+    pub(super) width: f32,
+    pub(super) y_offset: f32,
+    pub(super) alpha: u8,
+    pub(super) was_active: bool,
 }
 
 impl TabMotion {
@@ -50,9 +98,16 @@ impl TabMotion {
         Self {
             enabled,
             drag: None,
-            opening: None,
+            opening: Vec::new(),
+            closing: Vec::new(),
             settling: None,
             slides: Vec::new(),
+            hover_levels: Vec::new(),
+            hovered_tab: None,
+            active_levels: Vec::new(),
+            active_tab: None,
+            new_tab_x: AnimatedFloat::new(0.0),
+            new_tab_x_seeded: false,
         }
     }
 
@@ -65,6 +120,36 @@ impl TabMotion {
             layout,
             motion: self,
             now,
+        }
+    }
+
+    pub(super) fn set_hovered_tab(&mut self, next: Option<TabId>, now: Instant) {
+        if self.hovered_tab == next {
+            return;
+        }
+        let prev = self.hovered_tab;
+        self.hovered_tab = next;
+        if let Some(id) = prev {
+            set_scalar(
+                &mut self.hover_levels,
+                id,
+                0.0,
+                now,
+                durations::FAST,
+                EaseCurve::Standard,
+                self.enabled,
+            );
+        }
+        if let Some(id) = next {
+            set_scalar(
+                &mut self.hover_levels,
+                id,
+                1.0,
+                now,
+                durations::INSTANT,
+                EaseCurve::OutExpo,
+                self.enabled,
+            );
         }
     }
 
@@ -94,7 +179,7 @@ impl TabMotion {
             .find(|slot| slot.tab_id == drag.id)?;
         if !drag.started {
             drag.started = true;
-            self.opening = self.opening.filter(|(id, _)| *id != drag.id);
+            self.opening.retain(|item| item.id != drag.id);
             self.settling = None;
             self.slides.retain(|slide| slide.id != drag.id);
         }
@@ -132,7 +217,7 @@ impl TabMotion {
             {
                 let offset = drag.x - coord(slot.x_px);
                 self.settling = (offset != 0).then_some(drag.id);
-                self.slide(drag.id, offset, now);
+                self.slide(drag.id, offset, 0, now);
             }
             None
         } else {
@@ -140,6 +225,7 @@ impl TabMotion {
         }
     }
 
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
     pub(super) fn sync_layout(
         &mut self,
         previous: &TabStripLayout,
@@ -147,25 +233,55 @@ impl TabMotion {
         opened: Option<TabId>,
         now: Instant,
     ) {
+        let next_active = layout
+            .visible_tabs
+            .iter()
+            .find(|slot| slot.is_active)
+            .map(|slot| slot.tab_id);
+
         if !self.enabled {
+            self.active_tab = next_active;
+            self.new_tab_x.snap(layout.new_tab_button_x_px as f32);
+            self.new_tab_x_seeded = true;
             return;
         }
         self.advance(now);
-        self.slides.retain(|slide| {
-            layout
-                .visible_tabs
-                .iter()
-                .any(|slot| slot.tab_id == slide.id)
-        });
+
+        let same_viewport = previous.viewport_width_px == layout.viewport_width_px
+            && previous.clamped_scroll_offset_px == layout.clamped_scroll_offset_px;
+
+        // Capture closing tab ghosts before pruning slides so closing tabs collapse smoothly.
+        if same_viewport {
+            for old in &previous.visible_tabs {
+                if !layout
+                    .visible_tabs
+                    .iter()
+                    .any(|slot| slot.tab_id == old.tab_id)
+                {
+                    let vis = self.frame(previous, now).visual(old);
+                    if self.closing.len() >= MAX_CLOSING_GHOSTS {
+                        self.closing.remove(0);
+                    }
+                    self.closing.push(ClosingTab {
+                        x: vis.x,
+                        width: vis.width_px,
+                        was_active: old.is_active,
+                        started: now,
+                    });
+                }
+            }
+        }
+
+        // Snapshot current visual positions & widths of surviving tabs BEFORE updating slides
+        // so FLIP redistribution handles tab open, tab close, reorder, and pin/unpin smoothly.
         let drag_id = self
             .drag
             .as_ref()
             .filter(|drag| drag.started)
             .map(|drag| drag.id);
-        if (drag_id.is_some() || self.settling.is_some())
-            && previous.viewport_width_px == layout.viewport_width_px
-            && previous.clamped_scroll_offset_px == layout.clamped_scroll_offset_px
-        {
+        let mut pending_slides = Vec::new();
+        if same_viewport {
+            let prev_frame = self.frame(previous, now);
             for slot in &layout.visible_tabs {
                 if Some(slot.tab_id) == drag_id {
                     continue;
@@ -174,26 +290,111 @@ impl TabMotion {
                     .visible_tabs
                     .iter()
                     .find(|old| old.tab_id == slot.tab_id)
-                    && old.x_px != slot.x_px
+                    && (old.x_px != slot.x_px || old.width_px != slot.width_px)
                 {
-                    let drawn = self.frame(previous, now).visual(old).x;
-                    self.slide(slot.tab_id, drawn - coord(slot.x_px), now);
+                    let vis = prev_frame.visual(old);
+                    let x_delta = vis.x - coord(slot.x_px);
+                    let w_delta = coord(vis.width_px) - coord(slot.width_px);
+                    if x_delta != 0 || w_delta != 0 {
+                        pending_slides.push((slot.tab_id, x_delta, w_delta));
+                    }
                 }
             }
         }
+
+        self.slides.retain(|slide| {
+            layout
+                .visible_tabs
+                .iter()
+                .any(|slot| slot.tab_id == slide.id)
+        });
+        for (id, x_delta, w_delta) in pending_slides {
+            self.slide(id, x_delta, w_delta, now);
+        }
+
+        // Smoothly glide the '+' new-tab button when tabs open/close/resize within the same viewport.
+        let target_plus_x = layout.new_tab_button_x_px as f32;
+        if !self.new_tab_x_seeded || !same_viewport {
+            self.new_tab_x.snap(target_plus_x);
+            self.new_tab_x_seeded = true;
+        } else if previous.new_tab_button_x_px != layout.new_tab_button_x_px {
+            self.new_tab_x.animate_to(
+                target_plus_x,
+                now,
+                SLIDE_DURATION,
+                EaseCurve::Standard,
+                self.enabled,
+            );
+        }
+
+        // Smooth active-tab pill highlight crossfade when switching tabs.
+        if self.active_tab != next_active {
+            if let Some(old_id) = self.active_tab
+                && layout.visible_tabs.iter().any(|slot| slot.tab_id == old_id)
+            {
+                ensure_scalar_seeded(&mut self.active_levels, old_id, 1.0);
+                set_scalar(
+                    &mut self.active_levels,
+                    old_id,
+                    0.0,
+                    now,
+                    durations::FAST,
+                    EaseCurve::Standard,
+                    self.enabled,
+                );
+            }
+            if let Some(new_id) = next_active {
+                // Only crossfade if we had a prior active tab and this isn't a freshly opened tab
+                // (newly opened tabs already have their own rise + alpha entrance).
+                if self.active_tab.is_some() && opened != Some(new_id) {
+                    ensure_scalar_seeded(&mut self.active_levels, new_id, 0.0);
+                    set_scalar(
+                        &mut self.active_levels,
+                        new_id,
+                        1.0,
+                        now,
+                        durations::FAST,
+                        EaseCurve::OutExpo,
+                        self.enabled,
+                    );
+                } else {
+                    self.active_levels.retain(|s| s.id != new_id);
+                }
+            }
+            self.active_tab = next_active;
+        }
+
+        self.hover_levels.retain(|entry| {
+            layout
+                .visible_tabs
+                .iter()
+                .any(|slot| slot.tab_id == entry.id)
+        });
+        self.active_levels.retain(|entry| {
+            layout
+                .visible_tabs
+                .iter()
+                .any(|slot| slot.tab_id == entry.id)
+        });
+
         if let Some(id) = opened
             && layout.visible_tabs.iter().any(|slot| slot.tab_id == id)
         {
-            self.opening = Some((id, now));
+            self.opening.retain(|item| item.id != id);
+            if self.opening.len() >= MAX_OPENING_TABS {
+                self.opening.remove(0);
+            }
+            self.opening.push(OpeningTab { id, started: now });
         }
     }
 
-    fn slide(&mut self, id: TabId, offset: i32, now: Instant) {
+    fn slide(&mut self, id: TabId, x_offset: i32, width_offset: i32, now: Instant) {
         self.slides.retain(|slide| slide.id != id);
-        if offset != 0 {
+        if x_offset != 0 || width_offset != 0 {
             self.slides.push(Slide {
                 id,
-                offset,
+                x_offset,
+                width_offset,
                 started: now,
             });
         }
@@ -201,29 +402,76 @@ impl TabMotion {
 
     pub(super) fn advance(&mut self, now: Instant) {
         self.slides
-            .retain(|slide| now.duration_since(slide.started) < SLIDE_DURATION);
-        if self
-            .opening
-            .is_some_and(|(_, started)| now.duration_since(started) >= OPEN_DURATION)
-        {
-            self.opening = None;
-        }
+            .retain(|slide| now.saturating_duration_since(slide.started) < SLIDE_DURATION);
+        self.opening
+            .retain(|item| now.saturating_duration_since(item.started) < OPEN_DURATION);
+        self.closing
+            .retain(|ghost| now.saturating_duration_since(ghost.started) < CLOSE_DURATION);
         if self
             .settling
             .is_some_and(|id| !self.slides.iter().any(|slide| slide.id == id))
         {
             self.settling = None;
         }
+        self.new_tab_x.advance(now);
+        for entry in &mut self.hover_levels {
+            entry.anim.advance(now);
+        }
+        self.hover_levels
+            .retain(|entry| entry.anim.is_active() || entry.anim.target() > 0.0);
+        for entry in &mut self.active_levels {
+            entry.anim.advance(now);
+        }
+        self.active_levels.retain(|entry| entry.anim.is_active());
     }
 
     pub(super) fn has_frames(&self) -> bool {
-        self.opening.is_some() || !self.slides.is_empty()
+        !self.opening.is_empty()
+            || !self.closing.is_empty()
+            || !self.slides.is_empty()
+            || self.new_tab_x.is_active()
+            || self.hover_levels.iter().any(|e| e.anim.is_active())
+            || self.active_levels.iter().any(|e| e.anim.is_active())
     }
 
     pub(super) fn clear_frames(&mut self) {
-        self.opening = None;
+        self.opening.clear();
+        self.closing.clear();
         self.settling = None;
         self.slides.clear();
+        self.new_tab_x.snap(self.new_tab_x.target());
+        for entry in &mut self.hover_levels {
+            entry.anim.snap(entry.anim.target());
+        }
+        self.hover_levels.retain(|entry| entry.anim.target() > 0.0);
+        self.active_levels.clear();
+    }
+}
+
+fn ensure_scalar_seeded(list: &mut Vec<TabScalar>, id: TabId, initial: f32) {
+    if !list.iter().any(|entry| entry.id == id) {
+        list.push(TabScalar {
+            id,
+            anim: AnimatedFloat::new(initial),
+        });
+    }
+}
+
+fn set_scalar(
+    list: &mut Vec<TabScalar>,
+    id: TabId,
+    target: f32,
+    now: Instant,
+    duration: Duration,
+    curve: EaseCurve,
+    enabled: bool,
+) {
+    if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
+        entry.anim.animate_to(target, now, duration, curve, enabled);
+    } else {
+        let mut anim = AnimatedFloat::new(1.0 - target);
+        anim.animate_to(target, now, duration, curve, enabled);
+        list.push(TabScalar { id, anim });
     }
 }
 
@@ -238,8 +486,12 @@ impl TabFrame<'_> {
         {
             return base_hit;
         }
-        let hit_slot =
-            |slot: &VisibleTabSlot| slot.hit_test(self.visual(slot).x.unsigned_abs(), x, y);
+        let hit_slot = |slot: &VisibleTabSlot| {
+            let vis = self.visual(slot);
+            let mut effective = *slot;
+            effective.width_px = vis.width_px;
+            effective.hit_test(vis.x.unsigned_abs(), x, y)
+        };
         self.layout
             .visible_tabs
             .iter()
@@ -265,8 +517,52 @@ impl TabFrame<'_> {
             .is_some_and(|drag| drag.started && drag.id == id)
     }
 
+    #[allow(clippy::cast_precision_loss)]
+    pub(super) fn new_tab_button_x(&self) -> f32 {
+        let max_x = self
+            .layout
+            .viewport_width_px
+            .saturating_sub(NEW_TAB_BUTTON_WIDTH_PX) as f32;
+        if self.motion.new_tab_x.is_active() {
+            self.motion.new_tab_x.value(self.now).clamp(0.0, max_x)
+        } else {
+            self.layout.new_tab_button_x_px as f32
+        }
+    }
+
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    pub(super) fn closing_ghosts(&self) -> Vec<ClosingGhostVisual> {
+        let mut out = Vec::with_capacity(self.motion.closing.len());
+        for ghost in &self.motion.closing {
+            let p = progress(ghost.started, self.now, CLOSE_DURATION);
+            if p >= 1.0 {
+                continue;
+            }
+            let eased = EaseCurve::Exit.sample(p);
+            let remain = 1.0 - eased;
+            let width = (ghost.width as f32 * lerp_f32(1.0, 0.25, eased)).max(8.0);
+            let alpha = ((if ghost.was_active { 190.0 } else { 145.0 }) * remain)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            out.push(ClosingGhostVisual {
+                x: ghost.x as f32,
+                width,
+                y_offset: eased * 3.0,
+                alpha,
+                was_active: ghost.was_active,
+            });
+        }
+        out
+    }
+
+    #[allow(clippy::cast_sign_loss)]
     pub(super) fn visual(&self, slot: &VisibleTabSlot) -> TabVisual {
         let mut x = coord(slot.x_px);
+        let mut width_px = slot.width_px;
         if let Some(drag) = &self.motion.drag
             && drag.started
             && drag.id == slot.tab_id
@@ -278,25 +574,51 @@ impl TabFrame<'_> {
             .iter()
             .find(|slide| slide.id == slot.tab_id)
         {
-            x = bounded_x(
-                self.layout,
-                slot,
-                x + ease_offset(slide.offset, slide.started, self.now, SLIDE_DURATION),
-            );
+            let left = if slot.is_pinned {
+                0
+            } else {
+                coord(self.layout.pinned_zone_width_px)
+            };
+            let max_x = coord(self.layout.viewport_width_px);
+            x = (x + ease_offset(slide.x_offset, slide.started, self.now, SLIDE_DURATION))
+                .clamp(left, max_x);
+            if slide.width_offset != 0 {
+                let w_off =
+                    ease_offset(slide.width_offset, slide.started, self.now, SLIDE_DURATION);
+                width_px = (coord(width_px) + w_off).max(24) as u32;
+            }
         }
         let (y_offset, fill_alpha) = self
             .motion
             .opening
-            .filter(|(id, _)| *id == slot.tab_id)
-            .map_or((0, 255), |(_, started)| {
-                let y = ease_offset(5, started, self.now, OPEN_DURATION);
-                let alpha = 255 - ease_offset(145, started, self.now, OPEN_DURATION);
+            .iter()
+            .find(|item| item.id == slot.tab_id)
+            .map_or((0, 255), |item| {
+                let y = ease_offset(5, item.started, self.now, OPEN_DURATION);
+                let alpha = 255 - ease_offset(145, item.started, self.now, OPEN_DURATION);
                 (y, u8::try_from(alpha).unwrap_or(255))
+            });
+        let hover_t = self
+            .motion
+            .hover_levels
+            .iter()
+            .find(|entry| entry.id == slot.tab_id)
+            .map_or(0.0, |entry| entry.anim.value(self.now).clamp(0.0, 1.0));
+        let active_t = self
+            .motion
+            .active_levels
+            .iter()
+            .find(|entry| entry.id == slot.tab_id)
+            .map_or(if slot.is_active { 1.0 } else { 0.0 }, |entry| {
+                entry.anim.value(self.now).clamp(0.0, 1.0)
             });
         TabVisual {
             x,
+            width_px,
             y_offset,
             fill_alpha,
+            hover_t,
+            active_t,
         }
     }
 }
@@ -322,9 +644,8 @@ fn coord(px: u32) -> i32 {
 
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 fn ease_offset(offset: i32, started: Instant, now: Instant, duration: Duration) -> i32 {
-    let remaining =
-        1.0 - (now.duration_since(started).as_secs_f32() / duration.as_secs_f32()).min(1.0);
-    (offset as f32 * remaining.powi(3)).round() as i32
+    let remaining = 1.0 - EaseCurve::Standard.sample(progress(started, now, duration));
+    (offset as f32 * remaining).round() as i32
 }
 
 #[cfg(test)]
@@ -333,7 +654,7 @@ mod tests {
     use crate::model::{AudioState, TabStripItem};
     use petal_core::TabLifecycleState;
 
-    fn layout(ids: &[u64]) -> TabStripLayout {
+    fn layout_with_active(ids: &[u64], active_id: u64) -> TabStripLayout {
         let tabs: Vec<_> = ids
             .iter()
             .map(|&id| TabStripItem {
@@ -342,13 +663,17 @@ mod tests {
                 favicon_rgba_16x16: None,
                 group_id: None,
                 is_pinned: id == 1,
-                is_active: true,
+                is_active: id == active_id,
                 lifecycle_state: TabLifecycleState::Active,
                 audio_state: AudioState::Silent,
                 is_keep_active: false,
             })
             .collect();
         VirtualizedTabStrip::compute_layout(1200, 0, &tabs, &[])
+    }
+
+    fn layout(ids: &[u64]) -> TabStripLayout {
+        layout_with_active(ids, ids.first().copied().unwrap_or(1))
     }
 
     #[test]
@@ -429,6 +754,60 @@ mod tests {
         motion.enabled = false;
         motion.sync_layout(&previous, &current, Some(opened.tab_id), now);
         assert_eq!(motion.frame(&current, now).visual(opened).y_offset, 0);
+        assert!(!motion.has_frames());
+    }
+
+    #[test]
+    fn closing_tab_spawns_ghost_and_slides_siblings_smoothly() {
+        let now = Instant::now();
+        let three = layout_with_active(&[1, 2, 3, 4], 3);
+        let two = layout_with_active(&[1, 2, 4], 4);
+        let mut motion = TabMotion::new(true);
+        motion.sync_layout(&three, &three, None, now);
+
+        // Close middle tab 3: tab 4 should smoothly slide left from its prior x, and ghost should fade out.
+        let t1 = now + Duration::from_millis(10);
+        let old_tab4_x = coord(three.visible_tabs[3].x_px);
+        motion.sync_layout(&three, &two, None, t1);
+        let frame = motion.frame(&two, t1);
+        assert_eq!(frame.closing_ghosts().len(), 1);
+        assert_eq!(frame.visual(&two.visible_tabs[2]).x, old_tab4_x);
+
+        let done = t1 + CLOSE_DURATION + SLIDE_DURATION;
+        motion.advance(done);
+        assert!(motion.frame(&two, done).closing_ghosts().is_empty());
+        assert_eq!(
+            motion.frame(&two, done).visual(&two.visible_tabs[2]).x,
+            coord(two.visible_tabs[2].x_px)
+        );
+        assert!(!motion.has_frames());
+    }
+
+    #[test]
+    fn rapid_open_and_close_burst_remains_bounded_and_settles() {
+        let mut t = Instant::now();
+        let mut motion = TabMotion::new(true);
+        let mut prev = layout(&[1, 2]);
+        for n in 3..=12_u64 {
+            let ids: Vec<u64> = (1..=n).collect();
+            let next = layout_with_active(&ids, n);
+            motion.sync_layout(&prev, &next, Some(TabId::new(n)), t);
+            t += Duration::from_millis(20);
+            prev = next;
+        }
+        assert!(motion.opening.len() <= MAX_OPENING_TABS);
+
+        for n in (3..=12_u64).rev() {
+            let ids: Vec<u64> = (1..n).collect();
+            let next = layout_with_active(&ids, n - 1);
+            motion.sync_layout(&prev, &next, None, t);
+            t += Duration::from_millis(15);
+            prev = next;
+        }
+        assert!(motion.closing.len() <= MAX_CLOSING_GHOSTS);
+
+        let settled = t + Duration::from_secs(1);
+        motion.advance(settled);
         assert!(!motion.has_frames());
     }
 }

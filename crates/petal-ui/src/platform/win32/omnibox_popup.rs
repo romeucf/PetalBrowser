@@ -1,16 +1,20 @@
-//! Floating CPU-rendered omnibox autocomplete popup (`WS_EX_NOACTIVATE`) anchored beneath the URL bar.
+//! Floating CPU-rendered omnibox autocomplete popup (`WS_EX_NOACTIVATE | WS_EX_LAYERED`)
+//! anchored beneath the URL bar with DWM-composited enter/exit fade+slide and smooth
+//! selection highlight glide.
 
 use super::{
-    DT_LEFT_ELLIPSIS, SharedWindowState, color_from_u32, scale_px_for_dpi, to_i32, to_wide_null,
-    unpack_signed_coord,
+    DT_LEFT_ELLIPSIS, SharedWindowState, client_area_animations_enabled, color_from_u32,
+    scale_px_for_dpi, to_i32, to_wide_null, unpack_signed_coord,
 };
 use crate::model::{OmniboxPopupItem, OmniboxPopupKind, UiCommand, UiError};
+use crate::motion::{AnimatedFloat, EaseCurve, PopupTransition, durations, lerp_rgb};
 use crate::theme::colors;
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
 use std::ptr;
 use std::rc::{Rc, Weak};
 use std::sync::Once;
+use std::time::Instant;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateRoundRectRgn,
@@ -24,17 +28,20 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetClientRect, GetWindowLongPtrW, HWND_TOP, IDC_ARROW, LoadCursorW, MA_NOACTIVATE,
-    RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT,
-    WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    GetClientRect, GetWindowLongPtrW, HWND_TOP, IDC_ARROW, KillTimer, LWA_ALPHA, LoadCursorW,
+    MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_TIMER,
+    WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const POPUP_ANIM_TIMER: usize = 0x5051;
 const ROW_HEIGHT_PX: u32 = 36;
 const EDGE_PADDING_PX: u32 = 6;
 const CORNER_DIAMETER_PX: u32 = 22;
 const PILL_CORNER_DIAMETER_PX: u32 = 16;
+const SLIDE_OFFSET_LOGICAL_PX: i32 = -6;
 
 static REGISTER_POPUP_CLASS: Once = Once::new();
 const POPUP_CLASS_NAME: &[u16] = &[
@@ -55,6 +62,7 @@ const POPUP_CLASS_NAME: &[u16] = &[
     0,
 ];
 
+#[allow(clippy::struct_excessive_bools)]
 struct PopupState {
     parent_hwnd: HWND,
     parent_state: Weak<RefCell<SharedWindowState>>,
@@ -66,6 +74,76 @@ struct PopupState {
     dpi: u32,
     visible: bool,
     tracking_mouse: bool,
+    transition: PopupTransition,
+    highlight_y: AnimatedFloat,
+    highlight_vis: AnimatedFloat,
+    highlight_selected: AnimatedFloat,
+    rest_x: i32,
+    rest_y: i32,
+    last_w: i32,
+    last_h: i32,
+    timer_armed: bool,
+}
+
+impl PopupState {
+    fn has_active_anim(&self) -> bool {
+        self.transition.is_animating()
+            || self.highlight_y.is_active()
+            || self.highlight_vis.is_active()
+            || self.highlight_selected.is_active()
+    }
+
+    fn sync_timer(&mut self, hwnd: HWND) {
+        let active = self.has_active_anim();
+        // SAFETY: Timer belongs to this owned popup HWND on the UI thread.
+        unsafe {
+            if active && !self.timer_armed {
+                self.timer_armed =
+                    SetTimer(hwnd, POPUP_ANIM_TIMER, durations::FRAME_INTERVAL_MS, None) != 0;
+            } else if !active && self.timer_armed {
+                KillTimer(hwnd, POPUP_ANIM_TIMER);
+                self.timer_armed = false;
+            }
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn update_highlight_target(&mut self, now: Instant) {
+        let enabled = client_area_animations_enabled();
+        let active_idx = self.selected.or(self.hovered);
+        let is_selected = self.selected.is_some();
+        if let Some(idx) = active_idx {
+            let row_top = row_top_px(idx, self.dpi) as f32;
+            if self.highlight_vis.target() <= 0.01 {
+                self.highlight_y.snap(row_top);
+            } else {
+                self.highlight_y.animate_to(
+                    row_top,
+                    now,
+                    durations::INSTANT,
+                    EaseCurve::Standard,
+                    enabled,
+                );
+            }
+            self.highlight_vis.animate_to(
+                1.0,
+                now,
+                durations::INSTANT,
+                EaseCurve::OutExpo,
+                enabled,
+            );
+            self.highlight_selected.animate_to(
+                if is_selected { 1.0 } else { 0.0 },
+                now,
+                durations::INSTANT,
+                EaseCurve::Standard,
+                enabled,
+            );
+        } else {
+            self.highlight_vis
+                .animate_to(0.0, now, durations::FAST, EaseCurve::Standard, enabled);
+        }
+    }
 }
 
 pub(super) struct OmniboxPopup {
@@ -96,6 +174,11 @@ impl OmniboxPopup {
             RegisterClassExW(&raw const wc);
         });
 
+        let slide_phys = -to_i32(scale_px_for_dpi(
+            SLIDE_OFFSET_LOGICAL_PX.unsigned_abs(),
+            dpi,
+        ))
+        .unwrap_or(6);
         let state = Rc::new(RefCell::new(PopupState {
             parent_hwnd,
             parent_state: Rc::downgrade(parent_state),
@@ -107,12 +190,21 @@ impl OmniboxPopup {
             dpi,
             visible: false,
             tracking_mouse: false,
+            transition: PopupTransition::new(slide_phys),
+            highlight_y: AnimatedFloat::new(0.0),
+            highlight_vis: AnimatedFloat::new(0.0),
+            highlight_selected: AnimatedFloat::new(0.0),
+            rest_x: 0,
+            rest_y: 0,
+            last_w: 0,
+            last_h: 0,
+            timer_armed: false,
         }));
         let state_raw = Rc::into_raw(Rc::clone(&state));
         // SAFETY: Popup window is owned by `parent_hwnd` and runs strictly on the UI thread.
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
                 POPUP_CLASS_NAME.as_ptr(),
                 ptr::null(),
                 WS_POPUP | WS_CLIPSIBLINGS,
@@ -134,7 +226,10 @@ impl OmniboxPopup {
             ));
         }
         // SAFETY: `state_raw` stays alive until `OmniboxPopup::drop`.
-        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_raw as isize) };
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_raw as isize);
+            SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+        }
 
         Ok(Self {
             hwnd,
@@ -158,59 +253,94 @@ impl OmniboxPopup {
             self.hide();
             return;
         }
-        let dpi = {
+        let now = Instant::now();
+        let enabled = client_area_animations_enabled();
+        let (rest_x, rest_y, width, height, radius, size_changed, frame) = {
             let mut st = self.state.borrow_mut();
             st.selected = (select_first && !items.is_empty()).then_some(0);
             st.hovered = None;
             typed_query.clone_into(&mut st.typed_query);
             st.items = items;
             st.visible = true;
-            st.dpi
-        };
-        let row_count = u32::try_from(self.state.borrow().items.len()).unwrap_or(1);
-        let logical_h = EDGE_PADDING_PX * 2 + row_count * ROW_HEIGHT_PX;
-        let width = (anchor.right - anchor.left).max(200);
-        let height = to_i32(scale_px_for_dpi(logical_h, dpi)).unwrap_or(120);
-        let gap = to_i32(scale_px_for_dpi(4, dpi)).unwrap_or(4);
-        let radius = to_i32(scale_px_for_dpi(CORNER_DIAMETER_PX, dpi)).unwrap_or(22);
 
-        // SAFETY: Positioning, rounding, and revealing owned `WS_EX_NOACTIVATE` popup window.
+            let row_count = u32::try_from(st.items.len()).unwrap_or(1);
+            let logical_h = EDGE_PADDING_PX * 2 + row_count * ROW_HEIGHT_PX;
+            let width = (anchor.right - anchor.left).max(200);
+            let height = to_i32(scale_px_for_dpi(logical_h, st.dpi)).unwrap_or(120);
+            let gap = to_i32(scale_px_for_dpi(4, st.dpi)).unwrap_or(4);
+            let radius = to_i32(scale_px_for_dpi(CORNER_DIAMETER_PX, st.dpi)).unwrap_or(22);
+            let size_changed = width != st.last_w || height != st.last_h;
+            st.rest_x = anchor.left;
+            st.rest_y = anchor.bottom + gap;
+            st.last_w = width;
+            st.last_h = height;
+
+            st.transition.show(now, enabled);
+            st.update_highlight_target(now);
+            st.sync_timer(self.hwnd);
+            let frame = st.transition.sample(now);
+            (
+                st.rest_x,
+                st.rest_y,
+                width,
+                height,
+                radius,
+                size_changed,
+                frame,
+            )
+        };
+
+        // SAFETY: Positioning, rounding, layering, and revealing owned `WS_EX_NOACTIVATE` popup.
         unsafe {
+            SetLayeredWindowAttributes(self.hwnd, 0, frame.alpha, LWA_ALPHA);
             SetWindowPos(
                 self.hwnd,
                 HWND_TOP,
-                anchor.left,
-                anchor.bottom + gap,
+                rest_x,
+                rest_y + frame.y_offset_px,
                 width,
                 height,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
-            let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius, radius);
-            if !region.is_null() && SetWindowRgn(self.hwnd, region, 1) == 0 {
-                DeleteObject(region);
+            if size_changed {
+                let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius, radius);
+                if !region.is_null() && SetWindowRgn(self.hwnd, region, 1) == 0 {
+                    DeleteObject(region);
+                }
             }
             InvalidateRect(self.hwnd, ptr::null(), 0);
         }
     }
 
     pub(super) fn hide(&self) {
-        let was_visible = {
+        let now = Instant::now();
+        let enabled = client_area_animations_enabled();
+        let hide_now = {
             let mut st = self.state.borrow_mut();
-            let prev = st.visible;
+            let was_open = st.visible || st.transition.is_window_shown();
             st.visible = false;
-            st.items.clear();
             st.selected = None;
             st.hovered = None;
             st.typed_query.clear();
-            prev
+            if !was_open {
+                return;
+            }
+            let immediate = st.transition.hide(now, enabled);
+            if immediate {
+                st.items.clear();
+                st.highlight_vis.snap(0.0);
+            }
+            st.sync_timer(self.hwnd);
+            immediate
         };
-        if was_visible {
+        if hide_now {
             // SAFETY: Hides live popup window owned by this thread.
             unsafe { ShowWindow(self.hwnd, SW_HIDE) };
         }
     }
 
     pub(super) fn move_selection(&self, delta: isize) -> Option<String> {
+        let now = Instant::now();
         let mut st = self.state.borrow_mut();
         if !st.visible || st.items.is_empty() {
             return None;
@@ -222,6 +352,8 @@ impl OmniboxPopup {
             (Some(i), true) => (i + 1 < len).then_some(i + 1),
             (Some(i), false) => i.checked_sub(1),
         };
+        st.update_highlight_target(now);
+        st.sync_timer(self.hwnd);
         let replacement = st
             .selected
             .and_then(|idx| st.items.get(idx).map(|item| item.edit_text.clone()))
@@ -241,8 +373,9 @@ impl OmniboxPopup {
 impl Drop for OmniboxPopup {
     fn drop(&mut self) {
         if !self.hwnd.is_null() {
-            // SAFETY: Clear user data before destroying popup window and freeing state clone.
+            // SAFETY: Kill timer and clear user data before destroying popup window.
             unsafe {
+                KillTimer(self.hwnd, POPUP_ANIM_TIMER);
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                 DestroyWindow(self.hwnd);
             }
@@ -256,6 +389,12 @@ impl Drop for OmniboxPopup {
     }
 }
 
+fn row_top_px(idx: usize, dpi: u32) -> i32 {
+    let top = to_i32(scale_px_for_dpi(EDGE_PADDING_PX, dpi)).unwrap_or(6);
+    let row_h = to_i32(scale_px_for_dpi(ROW_HEIGHT_PX, dpi)).unwrap_or(36);
+    top + i32::try_from(idx).unwrap_or(0).saturating_mul(row_h)
+}
+
 fn row_index_at(y: i32, dpi: u32, count: usize) -> Option<usize> {
     let top = to_i32(scale_px_for_dpi(EDGE_PADDING_PX, dpi)).unwrap_or(6);
     let row_h = to_i32(scale_px_for_dpi(ROW_HEIGHT_PX, dpi)).unwrap_or(36);
@@ -266,6 +405,7 @@ fn row_index_at(y: i32, dpi: u32, count: usize) -> Option<usize> {
     (idx < count).then_some(idx)
 }
 
+#[allow(clippy::too_many_lines)]
 unsafe extern "system" fn popup_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -287,7 +427,11 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_LBUTTONDOWN => 0,
         WM_MOUSEMOVE => {
             let y = unpack_signed_coord(lparam >> 16);
+            let now = Instant::now();
             let mut st = state.borrow_mut();
+            if !st.visible {
+                return 0;
+            }
             let next_hover = row_index_at(y, st.dpi, st.items.len());
             if !st.tracking_mouse {
                 st.tracking_mouse = true;
@@ -301,34 +445,53 @@ unsafe extern "system" fn popup_wnd_proc(
             }
             if st.hovered != next_hover {
                 st.hovered = next_hover;
+                st.update_highlight_target(now);
+                st.sync_timer(hwnd);
                 unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
             }
             0
         }
         WM_MOUSELEAVE => {
+            let now = Instant::now();
             let mut st = state.borrow_mut();
             st.tracking_mouse = false;
             if st.hovered.take().is_some() {
+                st.update_highlight_target(now);
+                st.sync_timer(hwnd);
                 unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
             }
             0
         }
         WM_LBUTTONUP => {
             let y = unpack_signed_coord(lparam >> 16);
-            let (clicked, parent_hwnd, parent_state) = {
+            let now = Instant::now();
+            let enabled = client_area_animations_enabled();
+            let (clicked, hide_now, parent_hwnd, parent_state) = {
                 let mut st = state.borrow_mut();
-                let item = row_index_at(y, st.dpi, st.items.len())
-                    .and_then(|idx| st.items.get(idx).cloned());
+                let item = if st.visible {
+                    row_index_at(y, st.dpi, st.items.len())
+                        .and_then(|idx| st.items.get(idx).cloned())
+                } else {
+                    None
+                };
+                let mut immediate = false;
                 if item.is_some() {
                     st.visible = false;
-                    st.items.clear();
                     st.selected = None;
                     st.hovered = None;
+                    immediate = st.transition.hide(now, enabled);
+                    if immediate {
+                        st.items.clear();
+                        st.highlight_vis.snap(0.0);
+                    }
+                    st.sync_timer(hwnd);
                 }
-                (item, st.parent_hwnd, st.parent_state.upgrade())
+                (item, immediate, st.parent_hwnd, st.parent_state.upgrade())
             };
             if let (Some(item), Some(ps)) = (clicked, parent_state) {
-                unsafe { ShowWindow(hwnd, SW_HIDE) };
+                if hide_now {
+                    unsafe { ShowWindow(hwnd, SW_HIDE) };
+                }
                 ps.borrow_mut()
                     .commands
                     .push_back(UiCommand::SelectOmniboxSuggestion(item));
@@ -338,15 +501,53 @@ unsafe extern "system" fn popup_wnd_proc(
             }
             0
         }
+        WM_TIMER if wparam == POPUP_ANIM_TIMER => {
+            let now = Instant::now();
+            let (finished_exit, frame, rest_x, rest_y, repaint_highlight) = {
+                let mut st = state.borrow_mut();
+                let finished = st.transition.advance(now);
+                let hl_active = st.highlight_y.advance(now)
+                    | st.highlight_vis.advance(now)
+                    | st.highlight_selected.advance(now);
+                let frame = st.transition.sample(now);
+                if finished {
+                    st.items.clear();
+                    st.highlight_vis.snap(0.0);
+                }
+                st.sync_timer(hwnd);
+                (finished, frame, st.rest_x, st.rest_y, hl_active)
+            };
+            if finished_exit {
+                unsafe { ShowWindow(hwnd, SW_HIDE) };
+            } else {
+                // SAFETY: Animating DWM-composited alpha and subtle Y offset without stealing focus.
+                unsafe {
+                    SetLayeredWindowAttributes(hwnd, 0, frame.alpha, LWA_ALPHA);
+                    SetWindowPos(
+                        hwnd,
+                        ptr::null_mut(),
+                        rest_x,
+                        rest_y + frame.y_offset_px,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+                    );
+                    if repaint_highlight {
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                }
+            }
+            0
+        }
         WM_PAINT => {
-            paint_popup(hwnd, &state.borrow());
+            paint_popup(hwnd, &state.borrow(), Instant::now());
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
 
-fn paint_popup(hwnd: HWND, state: &PopupState) {
+fn paint_popup(hwnd: HWND, state: &PopupState, now: Instant) {
     let mut ps: PAINTSTRUCT = unsafe { zeroed() };
     let hdc = unsafe { BeginPaint(hwnd, &raw mut ps) };
     if hdc.is_null() {
@@ -370,7 +571,7 @@ fn paint_popup(hwnd: HWND, state: &PopupState) {
         };
         let draw_dc = if !mem_dc.is_null() && !mem_bmp.is_null() {
             let old = SelectObject(mem_dc, mem_bmp.cast());
-            paint_popup_contents(mem_dc, rect, state);
+            paint_popup_contents(mem_dc, rect, state, now);
             BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
             SelectObject(mem_dc, old);
             DeleteObject(mem_bmp.cast());
@@ -383,16 +584,18 @@ fn paint_popup(hwnd: HWND, state: &PopupState) {
             Some(hdc)
         };
         if let Some(fallback_dc) = draw_dc {
-            paint_popup_contents(fallback_dc, rect, state);
+            paint_popup_contents(fallback_dc, rect, state, now);
         }
         EndPaint(hwnd, &raw const ps);
     }
 }
 
+#[allow(clippy::cast_possible_truncation)]
 unsafe fn paint_popup_contents(
     dc: windows_sys::Win32::Graphics::Gdi::HDC,
     rect: RECT,
     state: &PopupState,
+    now: Instant,
 ) {
     let scale = |v: u32| to_i32(scale_px_for_dpi(v, state.dpi)).unwrap_or(0);
     let saved = unsafe { SaveDC(dc) };
@@ -411,23 +614,58 @@ unsafe fn paint_popup_contents(
         RoundRect(dc, 0, 0, rect.right, rect.bottom, radius, radius);
         DeleteObject(pen.cast());
 
+        let row_h = scale(ROW_HEIGHT_PX);
+        // Paint gliding highlight pill behind icons & text for silky hover/keyboard navigation.
+        let hl_vis = state.highlight_vis.value(now).clamp(0.0, 1.0);
+        if hl_vis > 0.02 && !state.items.is_empty() {
+            let hl_sel = state.highlight_selected.value(now).clamp(0.0, 1.0);
+            let pill_top = state.highlight_y.value(now).round() as i32;
+            let inset_x = scale(6);
+            let inset_y = scale(2);
+            let pill_r = scale(PILL_CORNER_DIAMETER_PX);
+            let target_fill = lerp_rgb(0x26_26_2E, 0x30_32_49, hl_sel);
+            let pill_fill = lerp_rgb(colors::TAB_HOVER_FILL, target_fill, hl_vis);
+            SelectObject(dc, brush);
+            SelectObject(dc, GetStockObject(NULL_PEN));
+            SetDCBrushColor(dc, color_from_u32(pill_fill));
+            RoundRect(
+                dc,
+                inset_x,
+                pill_top + inset_y,
+                rect.right - inset_x,
+                pill_top + row_h - inset_y,
+                pill_r,
+                pill_r,
+            );
+            if hl_sel * hl_vis > 0.08 {
+                let accent = RECT {
+                    left: scale(11),
+                    right: scale(13),
+                    top: pill_top + scale(8),
+                    bottom: pill_top + row_h - scale(8),
+                };
+                SetDCBrushColor(
+                    dc,
+                    color_from_u32(lerp_rgb(pill_fill, colors::ACCENT_INDIGO, hl_sel * hl_vis)),
+                );
+                FillRect(dc, &raw const accent, brush);
+            }
+        }
+
         if !state.ui_font.is_null() {
             SelectObject(dc, state.ui_font.cast());
         }
         SetBkMode(dc, i32::try_from(TRANSPARENT).unwrap_or(1));
 
-        let row_h = scale(ROW_HEIGHT_PX);
         let mut row_y = scale(EDGE_PADDING_PX);
-        for (idx, item) in state.items.iter().enumerate() {
+        for item in &state.items {
             let row_rect = RECT {
                 left: 0,
                 top: row_y,
                 right: rect.right,
                 bottom: row_y + row_h,
             };
-            let is_selected = state.selected == Some(idx);
-            let is_hovered = state.hovered == Some(idx);
-            paint_popup_row(dc, row_rect, item, is_selected, is_hovered, scale);
+            paint_popup_row(dc, row_rect, item, scale);
             row_y += row_h;
         }
         RestoreDC(dc, saved);
@@ -438,43 +676,9 @@ unsafe fn paint_popup_row(
     dc: windows_sys::Win32::Graphics::Gdi::HDC,
     row_rect: RECT,
     item: &OmniboxPopupItem,
-    is_selected: bool,
-    is_hovered: bool,
     scale: impl Fn(u32) -> i32,
 ) {
     unsafe {
-        let brush = GetStockObject(DC_BRUSH);
-        if is_selected || is_hovered {
-            let inset_x = scale(6);
-            let inset_y = scale(2);
-            let pill_r = scale(PILL_CORNER_DIAMETER_PX);
-            SelectObject(dc, brush);
-            SelectObject(dc, GetStockObject(NULL_PEN));
-            SetDCBrushColor(
-                dc,
-                color_from_u32(if is_selected { 0x30_32_49 } else { 0x26_26_2E }),
-            );
-            RoundRect(
-                dc,
-                row_rect.left + inset_x,
-                row_rect.top + inset_y,
-                row_rect.right - inset_x,
-                row_rect.bottom - inset_y,
-                pill_r,
-                pill_r,
-            );
-            if is_selected {
-                let accent = RECT {
-                    left: row_rect.left + scale(11),
-                    right: row_rect.left + scale(13),
-                    top: row_rect.top + scale(8),
-                    bottom: row_rect.bottom - scale(8),
-                };
-                SetDCBrushColor(dc, color_from_u32(colors::ACCENT_INDIGO));
-                FillRect(dc, &raw const accent, brush);
-            }
-        }
-
         let icon_center_x = row_rect.left + scale(28);
         let icon_center_y = (row_rect.top + row_rect.bottom) / 2;
         paint_popup_icon(dc, item.kind, icon_center_x, icon_center_y, &scale);

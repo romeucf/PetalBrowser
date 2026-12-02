@@ -62,7 +62,7 @@ const ITEMS: &[MenuRow] = &[
         "Import Passwords & Logins...",
         UiCommand::OpenImportPasswords,
     ),
-    MenuRow::Item("Petal Shields\tCtrl+Shift+B", UiCommand::ToggleShields),
+    MenuRow::Item("Petal Shields (Always On)", UiCommand::ToggleShields),
     MenuRow::Divider,
     MenuRow::Item("Find in Page\tCtrl+F", UiCommand::OpenFindInPage),
     MenuRow::Item("Zoom In\tCtrl++", UiCommand::ZoomDelta(0.1)),

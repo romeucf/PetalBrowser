@@ -204,7 +204,7 @@ impl DesktopChrome {
                     bounds: (0, 0, 200, 22),
                     visible: false,
                     font,
-                    cue: "Search history by title or URL...",
+                    cue: "Search history...",
                     subclass_proc: Some(history_edit_proc),
                     subclass_id: 2,
                     subclass_data: 0,

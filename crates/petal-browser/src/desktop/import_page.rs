@@ -28,6 +28,11 @@ pub(super) enum ImportWebAction {
     ImportCsv,
     /// Open native save dialog and export all saved passwords to a local CSV file.
     ExportCsv,
+    /// Request Windows password verification to unlock viewing passwords in this tab.
+    UnlockPasswords {
+        /// Optional saved password ID to reveal once unlocked.
+        row_id: Option<i64>,
+    },
     /// Toggle global password visibility.
     ToggleReveal,
     /// Delete one saved password row by `SQLite` ID.
@@ -55,6 +60,8 @@ pub(super) fn serialize_import_state_json(
     import_feedback: Option<&ImportFeedback>,
     saved_passwords: &[SavedPasswordViewItem],
     reveal_passwords: bool,
+    passwords_unlocked: bool,
+    unlocked_row_id: Option<i64>,
 ) -> String {
     let mut out = String::with_capacity(512 + saved_passwords.len().saturating_mul(128));
     out.push_str("{\"detected_browsers\":[");
@@ -123,6 +130,15 @@ pub(super) fn serialize_import_state_json(
     }
     out.push_str("],\"reveal_passwords\":");
     out.push_str(if reveal_passwords { "true" } else { "false" });
+    out.push_str(",\"passwords_unlocked\":");
+    out.push_str(if passwords_unlocked { "true" } else { "false" });
+    out.push_str(",\"unlocked_row_id\":");
+    match unlocked_row_id {
+        Some(row_id) => {
+            let _ = write!(out, "{row_id}");
+        }
+        None => out.push_str("null"),
+    }
     out.push('}');
     out
 }
@@ -147,6 +163,9 @@ pub(super) fn parse_web_message(raw_json: &str) -> Option<ImportWebAction> {
         }
         "import_csv" => Some(ImportWebAction::ImportCsv),
         "export_csv" => Some(ImportWebAction::ExportCsv),
+        "unlock_passwords" => Some(ImportWebAction::UnlockPasswords {
+            row_id: extract_json_i64_field(trimmed, "id"),
+        }),
         "toggle_reveal" => Some(ImportWebAction::ToggleReveal),
         "delete_password" => {
             let id = extract_json_i64_field(trimmed, "id")?;
@@ -362,8 +381,15 @@ mod tests {
             source_browser: "CSV Import".to_owned(),
         }];
 
-        let json =
-            serialize_import_state_json(&browsers, Some(0), Some(&feedback), &passwords, true);
+        let json = serialize_import_state_json(
+            &browsers,
+            Some(0),
+            Some(&feedback),
+            &passwords,
+            true,
+            true,
+            Some(42),
+        );
         assert!(json.contains("\"accent_hex\":\"#0078D4\""));
         assert!(json.contains("\"kind\":\"edge\""));
         assert!(json.contains("\"detected_logins_hint\":404"));
@@ -372,6 +398,8 @@ mod tests {
         assert!(json.contains("Line 1\\nLine 2 \\u0026 C:\\\\csv"));
         assert!(json.contains("\"password\":\"p\\\"\\\\s\\u003C1\\u003E\""));
         assert!(json.contains("\"reveal_passwords\":true"));
+        assert!(json.contains("\"passwords_unlocked\":true"));
+        assert!(json.contains("\"unlocked_row_id\":42"));
     }
 
     #[test]
@@ -399,6 +427,14 @@ mod tests {
         assert_eq!(
             parse_web_message(r#"{"type":"export_csv"}"#),
             Some(ImportWebAction::ExportCsv)
+        );
+        assert_eq!(
+            parse_web_message(r#"{"type":"unlock_passwords"}"#),
+            Some(ImportWebAction::UnlockPasswords { row_id: None })
+        );
+        assert_eq!(
+            parse_web_message(r#"{"type":"unlock_passwords","id":99}"#),
+            Some(ImportWebAction::UnlockPasswords { row_id: Some(99) })
         );
         assert_eq!(
             parse_web_message(r#"{"type":"toggle_reveal"}"#),

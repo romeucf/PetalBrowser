@@ -5,19 +5,23 @@
 //! `BitBlt` with zero GPU, Direct3D, Vulkan, OpenGL, `wgpu`, or `WebView` contexts.
 
 mod branding;
+mod chrome_motion;
 mod default_browser;
 mod desktop;
+mod history_view;
 mod import_passwords_view;
 mod main_menu;
 mod omnibox_popup;
 mod password_prompt;
 mod tab_motion;
+mod win_auth;
 pub use default_browser::{
     is_default_browser, open_default_browser_settings, register_default_browser,
     try_forward_new_window_to_running_instance, try_forward_urls_to_running_instance,
 };
 pub use desktop::{DesktopChrome, attach_parent_console, dispatch_windows, show_launch_error};
 pub use import_passwords_view::{pick_password_csv_file, pick_password_csv_save_file};
+pub use win_auth::verify_windows_password;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -34,8 +38,8 @@ use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreateFontW,
     CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-    DrawFocusRect, DrawTextW, EndPaint, ExcludeClipRect, FF_SWISS, FW_NORMAL, FillRect, GdiFlush,
-    GetMonitorInfoW, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect,
+    DrawFocusRect, DrawTextW, EndPaint, ExcludeClipRect, FF_SWISS, FW_NORMAL, FW_SEMIBOLD,
+    FillRect, GdiFlush, GetMonitorInfoW, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
     RGBQUAD, RestoreDC, SRCCOPY, SaveDC, ScreenToClient, SelectObject, SetBkColor, SetBkMode,
     SetTextColor, SetViewportOrgEx, TRANSPARENT,
@@ -74,14 +78,17 @@ use crate::model::{
     AudioState, BOOKMARKS_BAR_HEIGHT_PX, CHROME_STRIP_HEIGHT_PX, CHROME_WITH_BOOKMARKS_HEIGHT_PX,
     ChromeViewModel, NativeSurfaceHandle, UiCommand, UiError,
 };
+use crate::motion::{AnimatedFloat, EaseCurve, durations, lerp_f32, lerp_rgb, lerp_u8};
 use crate::tab_strip::{
-    NEW_TAB_BUTTON_WIDTH_PX, TAB_ROW_HEIGHT_PX, TabStripHit, TabStripLayout, VirtualizedTabStrip,
-    VisibleTabSlot,
+    NEW_TAB_BUTTON_WIDTH_PX, TAB_CLOSE_BUTTON_MIN_WIDTH_PX, TAB_CLOSE_BUTTON_RADIUS_PX,
+    TAB_CLOSE_BUTTON_RIGHT_OFFSET_PX, TAB_ROW_HEIGHT_PX, TabStripHit, TabStripLayout,
+    VirtualizedTabStrip, VisibleTabSlot,
 };
 use crate::theme::{
     self, BookmarkChipSlot, ChromeGeometry, ICON_BUTTON_RADIUS_PX, OMNIBOX_RADIUS_PX,
     RIGHT_CONTROLS_WIDTH_PX, RgbHex, TAB_PILL_RADIUS_PX, TAB_PILL_VERTICAL_MARGIN_PX, colors,
 };
+use chrome_motion::ChromeMotion;
 use tab_motion::{TabFrame, TabMotion};
 
 const DEFAULT_DPI: u32 = 96;
@@ -99,13 +106,174 @@ fn chrome_logical_width(physical: u32, scale_dpi: u32) -> u32 {
 const INSTALL_ACCESSKIT: u32 = WM_APP + 1;
 const UIA_ROOT_OBJECT: i32 = -25;
 const DT_SINGLELINE_VCENTER: u32 = 0x0000_0024;
-const DT_LEFT_ELLIPSIS: u32 = 0x0000_8024;
+const DT_NOPREFIX_FLAG: u32 = 0x0000_0800;
+const DT_LEFT_ELLIPSIS: u32 = 0x0000_8024 | DT_NOPREFIX_FLAG;
 const EN_SETFOCUS_CODE: u32 = 0x0100;
 const EN_KILLFOCUS_CODE: u32 = 0x0200;
 const EN_CHANGE_CODE: u32 = 0x0300;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_MOUSEHWHEEL: u32 = 0x020E;
 const TAB_FRAME_TIMER: usize = 0x5046;
-const TAB_FRAME_INTERVAL_MS: u32 = 16;
+const SWIPE_IDLE_TIMER: usize = 0x5047;
+const TAB_FRAME_INTERVAL_MS: u32 = durations::FRAME_INTERVAL_MS;
+const SWIPE_IDLE_MS: u32 = 95;
+const SWIPE_INERTIA_UNLOCK_MS: u128 = 185;
+const SWIPE_THRESHOLD_PX: f32 = 92.0;
+const SWIPE_INSTANT_COMMIT_PX: f32 = 164.0;
+const PRIVATE_ACCENT_VIOLET: RgbHex = 0x8B_5C_F6;
+const LOADING_BAR_TIP: RgbHex = 0x9C_A6_FF;
+
+/// Tracks Precision Touchpad horizontal `WM_MOUSEHWHEEL` gestures on native GDI surfaces
+/// and drives the CPU-rendered edge swipe pill animation.
+struct NativeSwipeState {
+    dir: i8,
+    accum_px: f32,
+    last_event: Option<Instant>,
+    locked_until_idle: bool,
+    visual_dir: i8,
+    visual_armed: bool,
+    visual_progress: AnimatedFloat,
+    visual_alpha: AnimatedFloat,
+}
+
+impl NativeSwipeState {
+    const fn new() -> Self {
+        Self {
+            dir: 0,
+            accum_px: 0.0,
+            last_event: None,
+            locked_until_idle: false,
+            visual_dir: 0,
+            visual_armed: false,
+            visual_progress: AnimatedFloat::new(0.0),
+            visual_alpha: AnimatedFloat::new(0.0),
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn feed_delta(
+        &mut self,
+        delta: i32,
+        can_go_back: bool,
+        can_go_forward: bool,
+        enabled: bool,
+        now: Instant,
+    ) -> (bool, Option<bool>) {
+        if let Some(prev) = self.last_event
+            && now.saturating_duration_since(prev).as_millis() > SWIPE_INERTIA_UNLOCK_MS
+        {
+            self.locked_until_idle = false;
+            if self.dir != 0 && self.accum_px <= 0.0 {
+                self.dir = 0;
+            }
+        }
+        self.last_event = Some(now);
+
+        if delta == 0 || self.locked_until_idle {
+            return (false, None);
+        }
+
+        // Convert Win32 horizontal wheel delta (120 per notch) into logical swipe pixels.
+        let step_px = (delta as f32) * 0.45;
+        if self.dir == 0 {
+            let next_dir: i8 = if step_px < 0.0 { -1 } else { 1 };
+            let allowed = if next_dir < 0 {
+                can_go_back
+            } else {
+                can_go_forward
+            };
+            if !allowed {
+                self.locked_until_idle = true;
+                return (false, None);
+            }
+            self.dir = next_dir;
+            self.visual_dir = next_dir;
+            self.accum_px = step_px.abs();
+        } else {
+            let signed = step_px * f32::from(self.dir);
+            self.accum_px = (self.accum_px + signed).max(0.0);
+            if self.accum_px <= 0.0 && signed < -4.0 {
+                self.cancel(enabled, now);
+                return (true, None);
+            }
+        }
+
+        let p = (self.accum_px / SWIPE_THRESHOLD_PX).clamp(0.0, 1.25);
+        self.visual_armed = self.accum_px >= SWIPE_THRESHOLD_PX;
+        self.visual_progress.snap(p);
+        self.visual_alpha
+            .snap((0.40 + p.min(1.0) * 0.60).clamp(0.0, 1.0));
+
+        if self.accum_px >= SWIPE_INSTANT_COMMIT_PX {
+            let forward = self.dir > 0;
+            self.commit(enabled, now);
+            return (true, Some(forward));
+        }
+
+        (true, None)
+    }
+
+    fn finish_idle(&mut self, enabled: bool, now: Instant) -> Option<bool> {
+        if self.dir == 0 {
+            return None;
+        }
+        if self.accum_px >= SWIPE_THRESHOLD_PX {
+            let forward = self.dir > 0;
+            self.commit(enabled, now);
+            Some(forward)
+        } else {
+            self.cancel(enabled, now);
+            None
+        }
+    }
+
+    fn commit(&mut self, enabled: bool, now: Instant) {
+        self.dir = 0;
+        self.accum_px = 0.0;
+        self.locked_until_idle = true;
+        self.visual_armed = true;
+        self.visual_progress
+            .animate_to(1.25, now, durations::FAST, EaseCurve::OutExpo, enabled);
+        self.visual_alpha
+            .animate_to(0.0, now, durations::FAST, EaseCurve::Exit, enabled);
+    }
+
+    fn cancel(&mut self, enabled: bool, now: Instant) {
+        self.dir = 0;
+        self.accum_px = 0.0;
+        self.visual_armed = false;
+        self.visual_progress
+            .animate_to(0.0, now, durations::FAST, EaseCurve::OutExpo, enabled);
+        self.visual_alpha
+            .animate_to(0.0, now, durations::FAST, EaseCurve::Exit, enabled);
+    }
+
+    fn advance(&mut self, now: Instant) {
+        self.visual_progress.advance(now);
+        self.visual_alpha.advance(now);
+        if !self.visual_alpha.is_active() && self.visual_alpha.value(now) <= 0.01 && self.dir == 0 {
+            self.visual_dir = 0;
+            self.visual_armed = false;
+        }
+    }
+
+    const fn has_frames(&self) -> bool {
+        self.visual_progress.is_active() || self.visual_alpha.is_active()
+    }
+
+    fn clear_frames(&mut self) {
+        self.dir = 0;
+        self.accum_px = 0.0;
+        self.visual_dir = 0;
+        self.visual_armed = false;
+        self.visual_progress.snap(0.0);
+        self.visual_alpha.snap(0.0);
+    }
+
+    fn is_visible(&self, now: Instant) -> bool {
+        self.visual_dir != 0 && self.visual_alpha.value(now) > 0.02
+    }
+}
 
 static REGISTER_CLASS: Once = Once::new();
 const CLASS_NAME_UTF16: &[u16] = &[
@@ -152,7 +320,6 @@ enum ChromeHover {
     BookmarkStarButton,
     DownloadsButton,
     MenuButton,
-    BookmarksAppsButton,
     BookmarkChip(usize),
 }
 
@@ -171,7 +338,10 @@ struct SharedWindowState {
     last_layout: Option<TabStripLayout>,
     last_model: Option<ChromeViewModel>,
     tab_motion: TabMotion,
+    chrome_motion: ChromeMotion,
+    native_swipe: NativeSwipeState,
     tab_timer_armed: bool,
+    swipe_idle_armed: bool,
     bookmark_chips: Vec<BookmarkChipSlot>,
     active_tab: Option<TabId>,
     content_hwnd: HWND,
@@ -187,6 +357,8 @@ struct SharedWindowState {
     dib_bytes: usize,
     ui_font: HFONT,
     small_font: HFONT,
+    title_font: HFONT,
+    semibold_font: HFONT,
     omnibox_brush: HBRUSH,
     last_bitmap_delete_ok: bool,
     chrome_scale_dpi: u32,
@@ -222,16 +394,23 @@ struct SharedWindowState {
     reveal_passwords: bool,
     import_scroll_y: u32,
     import_hovered: Option<crate::import_layout::ImportPageHit>,
+    history_scroll_y: u32,
+    history_hovered: Option<crate::history_layout::HistoryPageHit>,
+    native_list_hovered: Option<usize>,
 }
 
 impl SharedWindowState {
     fn new(width_px: u32, height_px: u32, chrome_scale_dpi: u32) -> Self {
+        let animations = client_area_animations_enabled();
         Self {
             commands: VecDeque::new(),
             last_layout: None,
             last_model: None,
-            tab_motion: TabMotion::new(client_area_animations_enabled()),
+            tab_motion: TabMotion::new(animations),
+            chrome_motion: ChromeMotion::new(animations),
+            native_swipe: NativeSwipeState::new(),
             tab_timer_armed: false,
+            swipe_idle_armed: false,
             bookmark_chips: Vec::new(),
             active_tab: None,
             content_hwnd: ptr::null_mut(),
@@ -247,6 +426,8 @@ impl SharedWindowState {
             dib_bytes: 0,
             ui_font: ptr::null_mut(),
             small_font: ptr::null_mut(),
+            title_font: ptr::null_mut(),
+            semibold_font: ptr::null_mut(),
             omnibox_brush: ptr::null_mut(),
             last_bitmap_delete_ok: true,
             chrome_scale_dpi,
@@ -282,6 +463,9 @@ impl SharedWindowState {
             reveal_passwords: false,
             import_scroll_y: 0,
             import_hovered: None,
+            history_scroll_y: 0,
+            history_hovered: None,
+            native_list_hovered: None,
         }
     }
 
@@ -332,6 +516,18 @@ impl SharedWindowState {
                 -to_i32(scale_px_for_dpi(13, self.chrome_scale_dpi)).unwrap_or(13),
             );
         }
+        if self.title_font.is_null() {
+            self.title_font = create_segoe_font_with_weight(
+                -to_i32(scale_px_for_dpi(22, self.chrome_scale_dpi)).unwrap_or(22),
+                FW_SEMIBOLD,
+            );
+        }
+        if self.semibold_font.is_null() {
+            self.semibold_font = create_segoe_font_with_weight(
+                -to_i32(scale_px_for_dpi(15, self.chrome_scale_dpi)).unwrap_or(15),
+                FW_SEMIBOLD,
+            );
+        }
         if self.omnibox_brush.is_null() {
             // SAFETY: Creating cached `#08080A` solid brush for `WM_CTLCOLOREDIT`.
             self.omnibox_brush = unsafe { CreateSolidBrush(color_from_u32(colors::OMNIBOX_FILL)) };
@@ -377,6 +573,16 @@ impl SharedWindowState {
             unsafe { DeleteObject(self.small_font.cast()) };
             self.small_font = ptr::null_mut();
         }
+        if !self.title_font.is_null() {
+            // SAFETY: Owned HFONT created on this thread.
+            unsafe { DeleteObject(self.title_font.cast()) };
+            self.title_font = ptr::null_mut();
+        }
+        if !self.semibold_font.is_null() {
+            // SAFETY: Owned HFONT created on this thread.
+            unsafe { DeleteObject(self.semibold_font.cast()) };
+            self.semibold_font = ptr::null_mut();
+        }
         if !self.omnibox_brush.is_null() {
             // SAFETY: Owned HBRUSH created on this thread.
             unsafe { DeleteObject(self.omnibox_brush.cast()) };
@@ -399,16 +605,25 @@ impl SharedWindowState {
         self.tab_motion.frame(layout, Instant::now()).hit_test(x, y)
     }
 
+    fn has_motion_frames(&self) -> bool {
+        self.tab_motion.has_frames()
+            || self.chrome_motion.has_frames()
+            || self.native_swipe.has_frames()
+    }
+
     fn sync_tab_timer(&mut self, hwnd: HWND) {
+        let active = self.has_motion_frames();
         // SAFETY: This timer belongs to the current window and runs on the UI thread.
         unsafe {
-            if self.tab_motion.has_frames() && !self.tab_timer_armed {
+            if active && !self.tab_timer_armed {
                 self.tab_timer_armed =
                     SetTimer(hwnd, TAB_FRAME_TIMER, TAB_FRAME_INTERVAL_MS, None) != 0;
                 if !self.tab_timer_armed {
                     self.tab_motion.clear_frames();
+                    self.chrome_motion.clear_frames();
+                    self.native_swipe.clear_frames();
                 }
-            } else if !self.tab_motion.has_frames() && self.tab_timer_armed {
+            } else if !active && self.tab_timer_armed {
                 KillTimer(hwnd, TAB_FRAME_TIMER);
                 self.tab_timer_armed = false;
             }
@@ -442,7 +657,8 @@ impl SharedWindowState {
             return;
         }
         let scale = self.chrome_scale_dpi as f32 / DEFAULT_DPI as f32;
-        let tabs = self.tab_motion.frame(layout, Instant::now());
+        let now = Instant::now();
+        let tabs = self.tab_motion.frame(layout, now);
 
         // Flush GDI access before writing into the same DIB from the CPU.
         unsafe { GdiFlush() };
@@ -455,6 +671,8 @@ impl SharedWindowState {
             geom,
             model,
             &tabs,
+            &self.chrome_motion,
+            now,
             &self.bookmark_chips,
             self.hovered,
             self.omnibox_focused,
@@ -623,15 +841,15 @@ fn paint_tab_labels(
             && let Some(tab) = model.tabs.get(slot.tab_index)
         {
             let visual = tabs.visual(slot);
-            let x2 = visual.x + to_i32(slot.width_px).unwrap_or(0);
-            let has_audio = slot.audio_state != AudioState::Silent && slot.width_px >= 64;
+            let x2 = visual.x + to_i32(visual.width_px).unwrap_or(0);
+            let has_audio = slot.audio_state != AudioState::Silent && visual.width_px >= 64;
             let text_left = visual.x + if has_audio { 48 } else { 32 };
             let text_right = (x2 - 32).max(text_left);
-            let fg = if slot.is_active {
-                color_from_u32(colors::TEXT_PRIMARY)
-            } else {
-                color_from_u32(colors::TEXT_SECONDARY)
-            };
+            let fg = color_from_u32(lerp_rgb(
+                colors::TEXT_SECONDARY,
+                colors::TEXT_PRIMARY,
+                visual.active_t,
+            ));
             draw(
                 dc,
                 &tab.title,
@@ -883,6 +1101,17 @@ impl Win32ChromeWindow {
         }
     }
 
+    /// Triggers a brief indigo directional pulse on the Back or Forward toolbar button.
+    pub fn trigger_nav_pulse(&self, forward: bool) {
+        self.guard.assert_same_thread();
+        let mut state = self.state.borrow_mut();
+        state
+            .chrome_motion
+            .trigger_nav_pulse(forward, Instant::now());
+        state.sync_tab_timer(self.hwnd);
+        repaint_chrome_strip(self.hwnd, &state);
+    }
+
     /// Processes a synthetic or OS pointer click at `(x_px, y_px)` against the most recently
     /// rendered [`TabStripLayout`] and queues the resulting [`UiCommand`].
     pub fn handle_click_at(&mut self, x_px: u32, y_px: u32) -> Option<TabStripHit> {
@@ -1041,7 +1270,7 @@ impl Win32ChromeWindow {
                 );
             }
         }
-        let (history_hwnd, show_history, is_fullscreen, logical_w, dpi) = {
+        let (history_hwnd, show_history, is_fullscreen, logical_w, dpi, has_query) = {
             let state = self.state.borrow();
             (
                 state.history_search_hwnd,
@@ -1049,6 +1278,7 @@ impl Win32ChromeWindow {
                 state.is_fullscreen,
                 state.chrome_width(),
                 state.chrome_scale_dpi,
+                !state.native_home_search.is_empty(),
             )
         };
         if !history_hwnd.is_null() {
@@ -1058,11 +1288,12 @@ impl Win32ChromeWindow {
                 } else {
                     CHROME_STRIP_HEIGHT_PX
                 };
-                let (bx1, by1, bx2, by2) = history_search_box_logical(logical_w, top_logical);
-                let ex1 = scale_px_for_dpi(bx1 + 12, dpi);
-                let ey1 = scale_px_for_dpi(by1 + 8, dpi);
-                let ex2 = scale_px_for_dpi(bx2.saturating_sub(32), dpi);
-                let ey2 = scale_px_for_dpi(by2.saturating_sub(6), dpi);
+                let (_, edit_rect, _) =
+                    crate::history_layout::history_search_bounds(logical_w, top_logical, has_query);
+                let ex1 = scale_px_for_dpi(edit_rect.x1, dpi);
+                let ey1 = scale_px_for_dpi(edit_rect.y1, dpi);
+                let ex2 = scale_px_for_dpi(edit_rect.x2, dpi);
+                let ey2 = scale_px_for_dpi(edit_rect.y2, dpi);
                 if let (Ok(ex), Ok(ey), Ok(ew), Ok(eh)) = (
                     to_i32(ex1),
                     to_i32(ey1),
@@ -1180,12 +1411,19 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
         );
 
         let active_tab = model.tabs.iter().find(|t| t.is_active).map(|t| t.id);
+        let is_private = model
+            .tabs
+            .iter()
+            .find(|t| t.is_active)
+            .is_some_and(|t| t.title.starts_with("Private · "));
         let events = {
             let mut state = self.state.borrow_mut();
+            let now = Instant::now();
             let SharedWindowState {
                 last_layout,
                 last_model,
                 tab_motion,
+                chrome_motion,
                 ..
             } = &mut *state;
             if let Some(previous) = last_layout {
@@ -1195,8 +1433,14 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
                             && !old.tabs.iter().any(|tab| tab.id == *id)
                     })
                 });
-                tab_motion.sync_layout(previous, &layout, opened, Instant::now());
+                tab_motion.sync_layout(previous, &layout, opened, now);
             }
+            chrome_motion.sync_model_state(
+                model.current_url_bookmarked,
+                model.is_loading,
+                is_private,
+                now,
+            );
             state.sync_tab_timer(self.hwnd);
             state.last_layout = Some(layout.clone());
             state.last_model = Some(model.clone());
@@ -1249,6 +1493,18 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
             } else {
                 state.import_scroll_y = 0;
                 state.import_hovered = None;
+            }
+            if model.native_home.show_history_view {
+                let chrome_top = if state.is_fullscreen {
+                    0
+                } else {
+                    model.chrome_height_px()
+                };
+                let max_scroll = history_view::history_max_scroll(&state, chrome_top);
+                state.history_scroll_y = state.history_scroll_y.min(max_scroll);
+            } else {
+                state.history_scroll_y = 0;
+                state.history_hovered = None;
             }
             state.focus.configure(
                 model.show_bookmarks_bar,
@@ -1449,6 +1705,15 @@ impl Drop for Win32ChromeWindow {
         {
             let mut state = self.state.borrow_mut();
             state.tab_motion.clear_frames();
+            state.chrome_motion.clear_frames();
+            state.native_swipe.clear_frames();
+            if state.swipe_idle_armed {
+                // SAFETY: `self.hwnd` is still valid during Drop before `DestroyWindow`.
+                unsafe {
+                    KillTimer(self.hwnd, SWIPE_IDLE_TIMER);
+                }
+                state.swipe_idle_armed = false;
+            }
             state.sync_tab_timer(self.hwnd);
             state.access.deactivate();
             state.release_cached_resources();
@@ -1642,6 +1907,10 @@ unsafe fn set_dwm_window_attributes(hwnd: HWND, round_corners: bool, include_bor
 }
 
 fn create_segoe_font(height: i32) -> HFONT {
+    create_segoe_font_with_weight(height, FW_NORMAL)
+}
+
+fn create_segoe_font_with_weight(height: i32, weight: u32) -> HFONT {
     let face = to_wide_null("Segoe UI");
     // SAFETY: `CreateFontW` creates a standard ClearType GDI font owned by caller.
     unsafe {
@@ -1650,7 +1919,7 @@ fn create_segoe_font(height: i32) -> HFONT {
             0,
             0,
             0,
-            i32::try_from(FW_NORMAL).unwrap_or(400),
+            i32::try_from(weight).unwrap_or(400),
             0,
             0,
             0,
@@ -1866,9 +2135,6 @@ fn hit_test_chrome(state: &SharedWindowState, x: u32, y: u32) -> Option<ChromeHo
     }
 
     if state.show_bookmarks_bar && y < geom.total_height_px {
-        if geom.bookmarks_apps_btn.contains(x, y) {
-            return Some(ChromeHover::BookmarksAppsButton);
-        }
         for chip in &state.bookmark_chips {
             if chip.rect.contains(x, y) {
                 return Some(ChromeHover::BookmarkChip(chip.tile_index));
@@ -1897,6 +2163,40 @@ fn repaint_tab_row(hwnd: HWND, state: &SharedWindowState) {
     };
     // SAFETY: Invalidate only the tab row on the owning HWND.
     unsafe { InvalidateRect(hwnd, &raw const rect, 0) };
+}
+
+fn repaint_chrome_strip(hwnd: HWND, state: &SharedWindowState) {
+    state.repaint_from_cached();
+    let rect = RECT {
+        left: 0,
+        top: 0,
+        right: to_i32(state.strip_width_px).unwrap_or(0),
+        bottom: to_i32(state.chrome_height()).unwrap_or(0),
+    };
+    // SAFETY: Invalidate only the top chrome strip band on the owning HWND.
+    unsafe { InvalidateRect(hwnd, &raw const rect, 0) };
+}
+
+fn hovered_tab_id(hover: Option<ChromeHover>) -> Option<TabId> {
+    match hover {
+        Some(ChromeHover::Tab(id) | ChromeHover::MuteTab(id) | ChromeHover::CloseTab(id)) => {
+            Some(id)
+        }
+        _ => None,
+    }
+}
+
+fn press_chrome_control(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, x: i32, y: i32) {
+    let (Ok(ux), Ok(uy)) = (u32::try_from(x), u32::try_from(y)) else {
+        return;
+    };
+    let mut state = state_cell.borrow_mut();
+    if let Some(hit) = hit_test_chrome(&state, ux, uy) {
+        let now = Instant::now();
+        state.chrome_motion.press(hit, now);
+        state.sync_tab_timer(hwnd);
+        repaint_chrome_strip(hwnd, &state);
+    }
 }
 
 fn press_tab(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, x: i32, y: i32) -> bool {
@@ -2114,14 +2414,19 @@ fn handle_row2_click(
 ) -> ClickAction {
     if geom.back_btn.contains(x, y) {
         if state.last_model.as_ref().is_none_or(|m| m.can_go_back) {
+            state.chrome_motion.trigger_nav_pulse(false, Instant::now());
             state.commands.push_back(UiCommand::GoBack);
         }
     } else if geom.forward_btn.contains(x, y) {
         if state.last_model.as_ref().is_none_or(|m| m.can_go_forward) {
+            state.chrome_motion.trigger_nav_pulse(true, Instant::now());
             state.commands.push_back(UiCommand::GoForward);
         }
     } else if geom.reload_btn.contains(x, y) {
         let cmd = state.reload_action.clone();
+        if !matches!(cmd, UiCommand::Stop) {
+            state.chrome_motion.trigger_reload_spin(Instant::now());
+        }
         state.commands.push_back(cmd);
     } else if geom.bookmark_star_btn.contains(x, y) {
         state.commands.push_back(UiCommand::ToggleBookmark);
@@ -2139,10 +2444,8 @@ fn handle_row2_click(
     ClickAction::None
 }
 
-fn handle_row3_click(state: &mut SharedWindowState, geom: &ChromeGeometry, x: u32, y: u32) {
-    if geom.bookmarks_apps_btn.contains(x, y) {
-        state.commands.push_back(UiCommand::OpenBookmarks);
-    } else if let Some(chip) = state.bookmark_chips.iter().find(|c| c.rect.contains(x, y))
+fn handle_row3_click(state: &mut SharedWindowState, _geom: &ChromeGeometry, x: u32, y: u32) {
+    if let Some(chip) = state.bookmark_chips.iter().find(|c| c.rect.contains(x, y))
         && let Some(url) = state
             .last_model
             .as_ref()
@@ -2174,7 +2477,7 @@ fn queue_click(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, x: u32, y: u
             handle_downloads_page_click(&mut state, x, y, geom.total_height_px);
             ClickAction::None
         } else if state.showing_native_home && state.native_home_show_history {
-            handle_history_page_click(&mut state, x, y, geom.total_height_px, geom.width_px)
+            history_view::handle_history_page_click(&mut state, x, y, geom.total_height_px)
         } else if state.showing_native_home && state.native_home_show_import_passwords {
             import_passwords_view::handle_import_page_click(&mut state, x, y, geom.total_height_px);
             ClickAction::None
@@ -2303,71 +2606,6 @@ fn format_download_subtitle(item: &crate::DownloadViewItem) -> String {
     }
 }
 
-fn history_search_box_logical(chrome_width: u32, chrome_top: u32) -> (u32, u32, u32, u32) {
-    let x1 = 32;
-    let x2 = chrome_width.saturating_sub(32).min(x1 + 640).max(x1 + 120);
-    let y1 = chrome_top + 64;
-    let y2 = chrome_top + 100;
-    (x1, y1, x2, y2)
-}
-
-fn handle_history_page_click(
-    state: &mut SharedWindowState,
-    x: u32,
-    y: u32,
-    chrome_top: u32,
-    chrome_width: u32,
-) -> ClickAction {
-    // "Clear History" button on the top-right of the History header.
-    let clear_x1 = chrome_width.saturating_sub(148);
-    let clear_x2 = chrome_width.saturating_sub(32);
-    if !state.history.is_empty()
-        && x >= clear_x1
-        && x < clear_x2
-        && y >= chrome_top + 22
-        && y < chrome_top + 52
-    {
-        state.commands.push_back(UiCommand::ClearHistory);
-        return ClickAction::None;
-    }
-
-    // History search input bar (including clear-search "×" button).
-    let (sx1, sy1, sx2, sy2) = history_search_box_logical(chrome_width, chrome_top);
-    if x >= sx1 && x < sx2 && y >= sy1 && y < sy2 {
-        if !state.native_home_search.is_empty() && x >= sx2.saturating_sub(32) {
-            state.native_home_search.clear();
-            state
-                .commands
-                .push_back(UiCommand::SearchHistory(String::new()));
-            return ClickAction::ClearHistorySearch(state.history_search_hwnd);
-        }
-        if !state.history_search_hwnd.is_null() {
-            return ClickAction::FocusEdit(state.history_search_hwnd);
-        }
-        return ClickAction::None;
-    }
-
-    let list_top = chrome_top + 140;
-    let right = chrome_width.saturating_sub(32);
-    let remove_x1 = chrome_width.saturating_sub(60);
-    if x < 32 || x >= right || y < list_top {
-        return ClickAction::None;
-    }
-    let idx = usize::try_from((y - list_top) / 52).unwrap_or(usize::MAX);
-    if let Some(item) = state.history.get(idx) {
-        if x >= remove_x1 {
-            state
-                .commands
-                .push_back(UiCommand::DeleteHistoryEntry(item.url.clone()));
-        } else {
-            state
-                .commands
-                .push_back(UiCommand::Navigate(item.url.clone()));
-        }
-    }
-    ClickAction::None
-}
-
 fn handle_downloads_page_click(state: &mut SharedWindowState, x: u32, y: u32, chrome_top: u32) {
     let list_top = chrome_top + 104;
     if x < 32 || y < list_top {
@@ -2479,6 +2717,57 @@ unsafe fn handle_wm_nccalcsize(hwnd: HWND, lparam: LPARAM, is_fullscreen: bool) 
     0
 }
 
+fn update_native_surface_hover(state: &mut SharedWindowState, x: u32, y: u32) -> bool {
+    let lx = chrome_logical_px(x, state.chrome_scale_dpi);
+    let ly = chrome_logical_px(y, state.chrome_scale_dpi);
+    let chrome_top =
+        ChromeGeometry::compute(state.chrome_width(), state.show_bookmarks_bar).total_height_px;
+
+    let next_import_hover = if state.showing_native_home
+        && state.native_home_show_import_passwords
+        && !state.is_fullscreen
+    {
+        import_passwords_view::hit_test_import_page(state, lx, ly, chrome_top)
+    } else {
+        None
+    };
+    let import_changed = next_import_hover != state.import_hovered;
+    if import_changed {
+        state.import_hovered = next_import_hover;
+    }
+
+    let next_history_hover =
+        if state.showing_native_home && state.native_home_show_history && !state.is_fullscreen {
+            history_view::hit_test_history_page(state, lx, ly, chrome_top)
+        } else {
+            None
+        };
+    let history_changed = next_history_hover != state.history_hovered;
+    if history_changed {
+        state.history_hovered = next_history_hover;
+    }
+
+    let next_list_hover =
+        if state.showing_native_home && !state.is_fullscreen && state.native_home_show_downloads {
+            let right = state.chrome_width().saturating_sub(32);
+            let list_top = chrome_top + 104;
+            if lx >= 32 && lx < right && ly >= list_top {
+                let idx = usize::try_from((ly - list_top) / 52).unwrap_or(usize::MAX);
+                (idx < state.downloads.len()).then_some(idx)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+    let list_changed = next_list_hover != state.native_list_hovered;
+    if list_changed {
+        state.native_list_hovered = next_list_hover;
+    }
+
+    import_changed || history_changed || list_changed
+}
+
 unsafe fn handle_wm_mousemove(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, lparam: LPARAM) {
     {
         let mut state = state_cell.borrow_mut();
@@ -2500,34 +2789,24 @@ unsafe fn handle_wm_mousemove(hwnd: HWND, state_cell: &RefCell<SharedWindowState
     let y = u32::try_from((lparam >> 16) & 0xFFFF).unwrap_or(0);
     let (needs_repaint, need_track) = {
         let mut state = state_cell.borrow_mut();
+        let now = Instant::now();
         let next_hover = hit_test_chrome(&state, x, y);
         let chrome_changed = next_hover != state.hovered;
         if chrome_changed {
             state.hovered = next_hover;
+            state.chrome_motion.set_hovered(next_hover, now);
+            state
+                .tab_motion
+                .set_hovered_tab(hovered_tab_id(next_hover), now);
+            state.sync_tab_timer(hwnd);
             state.repaint_from_cached();
         }
-        let next_import_hover = if state.showing_native_home
-            && state.native_home_show_import_passwords
-            && !state.is_fullscreen
-        {
-            let lx = chrome_logical_px(x, state.chrome_scale_dpi);
-            let ly = chrome_logical_px(y, state.chrome_scale_dpi);
-            let chrome_top =
-                ChromeGeometry::compute(state.chrome_width(), state.show_bookmarks_bar)
-                    .total_height_px;
-            import_passwords_view::hit_test_import_page(&state, lx, ly, chrome_top)
-        } else {
-            None
-        };
-        let import_changed = next_import_hover != state.import_hovered;
-        if import_changed {
-            state.import_hovered = next_import_hover;
-        }
+        let surface_changed = update_native_surface_hover(&mut state, x, y);
         let track = !state.tracking_mouse;
         if track {
             state.tracking_mouse = true;
         }
-        (chrome_changed || import_changed, track)
+        (chrome_changed || surface_changed, track)
     };
     if need_track {
         let mut tme = TRACKMOUSEEVENT {
@@ -2651,6 +2930,17 @@ unsafe fn handle_wm_keydown(
         return false;
     }
     if let Some(cmd) = translate_accelerator(vk, ctrl, shift, alt, state.active_tab) {
+        match cmd {
+            UiCommand::GoBack => {
+                state.chrome_motion.trigger_nav_pulse(false, Instant::now());
+                state.sync_tab_timer(hwnd);
+            }
+            UiCommand::GoForward => {
+                state.chrome_motion.trigger_nav_pulse(true, Instant::now());
+                state.sync_tab_timer(hwnd);
+            }
+            _ => {}
+        }
         state.commands.push_back(cmd);
         return true;
     }
@@ -2692,6 +2982,10 @@ unsafe fn handle_wm_command(
                         false
                     } else {
                         state.omnibox_focused = focused;
+                        state
+                            .chrome_motion
+                            .set_omnibox_focused(focused, Instant::now());
+                        state.sync_tab_timer(hwnd);
                         state.repaint_from_cached();
                         true
                     }
@@ -2756,18 +3050,64 @@ unsafe fn handle_wm_command(
 unsafe fn handle_wm_mouseleave(hwnd: HWND, state_cell: &RefCell<SharedWindowState>) {
     let needs_repaint = {
         let mut state = state_cell.borrow_mut();
+        let now = Instant::now();
         state.tracking_mouse = false;
         let chrome_cleared = state.hovered.take().is_some();
         let import_cleared = state.import_hovered.take().is_some();
+        let history_cleared = state.history_hovered.take().is_some();
+        let list_cleared = state.native_list_hovered.take().is_some();
         if chrome_cleared {
+            state.chrome_motion.set_hovered(None, now);
+            state.tab_motion.set_hovered_tab(None, now);
+            state.sync_tab_timer(hwnd);
             state.repaint_from_cached();
         }
-        chrome_cleared || import_cleared
+        chrome_cleared || import_cleared || history_cleared || list_cleared
     };
     if needs_repaint {
         // SAFETY: `hwnd` is live on this thread.
         unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
     }
+}
+
+unsafe fn handle_wm_mousehwheel(
+    hwnd: HWND,
+    state_cell: &RefCell<SharedWindowState>,
+    delta: i32,
+) -> bool {
+    let mut state = state_cell.borrow_mut();
+    if !state.showing_native_home || state.is_fullscreen {
+        return false;
+    }
+    let now = Instant::now();
+    let enabled = state.chrome_motion.enabled;
+    let (can_go_back, can_go_forward) = state
+        .last_model
+        .as_ref()
+        .map_or((false, false), |m| (m.can_go_back, m.can_go_forward));
+    let (engaged, committed) =
+        state
+            .native_swipe
+            .feed_delta(delta, can_go_back, can_go_forward, enabled, now);
+    if let Some(forward) = committed {
+        if state.swipe_idle_armed {
+            // SAFETY: `hwnd` owns `SWIPE_IDLE_TIMER` on this thread.
+            unsafe { KillTimer(hwnd, SWIPE_IDLE_TIMER) };
+            state.swipe_idle_armed = false;
+        }
+        state.chrome_motion.trigger_nav_pulse(forward, now);
+        state.commands.push_back(if forward {
+            UiCommand::GoForward
+        } else {
+            UiCommand::GoBack
+        });
+    } else if engaged {
+        // SAFETY: Setting/resetting one-shot idle release timer for the active horizontal swipe.
+        state.swipe_idle_armed =
+            unsafe { SetTimer(hwnd, SWIPE_IDLE_TIMER, SWIPE_IDLE_MS, None) } != 0;
+    }
+    state.sync_tab_timer(hwnd);
+    engaged || committed.is_some()
 }
 
 fn handle_tab_input(
@@ -2778,36 +3118,88 @@ fn handle_tab_input(
     lparam: LPARAM,
 ) -> Option<LRESULT> {
     Some(match msg {
-        WM_LBUTTONDOWN
-            if press_tab(
-                hwnd,
-                state,
-                unpack_signed_coord(lparam),
-                unpack_signed_coord(lparam >> 16),
-            ) =>
-        {
-            0
+        WM_LBUTTONDOWN => {
+            let x = unpack_signed_coord(lparam);
+            let y = unpack_signed_coord(lparam >> 16);
+            if press_tab(hwnd, state, x, y) {
+                return Some(0);
+            }
+            press_chrome_control(hwnd, state, x, y);
+            return None;
         }
         WM_LBUTTONUP => {
             let x = unpack_signed_coord(lparam);
             let y = unpack_signed_coord(lparam >> 16);
-            if !finish_tab_press(hwnd, state, Some((x, y)))
-                && let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y))
-            {
-                queue_click(hwnd, state, x, y);
+            if !finish_tab_press(hwnd, state, Some((x, y))) {
+                if let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) {
+                    queue_click(hwnd, state, x, y);
+                }
+                let mut st = state.borrow_mut();
+                st.chrome_motion.release_press(Instant::now());
+                st.sync_tab_timer(hwnd);
+                repaint_chrome_strip(hwnd, &st);
             }
             0
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
             finish_tab_press(hwnd, state, None);
+            {
+                let mut st = state.borrow_mut();
+                st.chrome_motion.release_press(Instant::now());
+                st.sync_tab_timer(hwnd);
+            }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_TIMER if wparam == TAB_FRAME_TIMER => {
-            let mut state = state.borrow_mut();
-            if state.tab_timer_armed {
-                state.tab_motion.advance(Instant::now());
-                state.sync_tab_timer(hwnd);
-                repaint_tab_row(hwnd, &state);
+            let (showing_native, swipe_animating) = {
+                let mut state = state.borrow_mut();
+                if state.tab_timer_armed {
+                    let now = Instant::now();
+                    state.tab_motion.advance(now);
+                    state.chrome_motion.advance(now);
+                    let was_swipe_active = state.native_swipe.has_frames();
+                    state.native_swipe.advance(now);
+                    state.sync_tab_timer(hwnd);
+                    repaint_chrome_strip(hwnd, &state);
+                    (
+                        state.showing_native_home,
+                        was_swipe_active || state.native_swipe.has_frames(),
+                    )
+                } else {
+                    (false, false)
+                }
+            };
+            if showing_native && swipe_animating {
+                // SAFETY: `hwnd` is valid on the UI thread.
+                unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+            }
+            0
+        }
+        WM_TIMER if wparam == SWIPE_IDLE_TIMER => {
+            let need_repaint = {
+                let mut st = state.borrow_mut();
+                if st.swipe_idle_armed {
+                    // SAFETY: `hwnd` owns `SWIPE_IDLE_TIMER` on this thread.
+                    unsafe { KillTimer(hwnd, SWIPE_IDLE_TIMER) };
+                    st.swipe_idle_armed = false;
+                }
+                let now = Instant::now();
+                let enabled = st.chrome_motion.enabled;
+                let was_visible = st.native_swipe.is_visible(now);
+                if let Some(forward) = st.native_swipe.finish_idle(enabled, now) {
+                    st.chrome_motion.trigger_nav_pulse(forward, now);
+                    st.commands.push_back(if forward {
+                        UiCommand::GoForward
+                    } else {
+                        UiCommand::GoBack
+                    });
+                }
+                st.sync_tab_timer(hwnd);
+                was_visible || st.native_swipe.has_frames()
+            };
+            if need_repaint {
+                // SAFETY: `hwnd` is valid on the UI thread.
+                unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
             }
             0
         }
@@ -2815,10 +3207,13 @@ fn handle_tab_input(
             let enabled = client_area_animations_enabled();
             let mut state = state.borrow_mut();
             state.tab_motion.enabled = enabled;
+            state.chrome_motion.enabled = enabled;
             if !enabled {
                 state.tab_motion.clear_frames();
+                state.chrome_motion.clear_frames();
+                state.native_swipe.clear_frames();
                 state.sync_tab_timer(hwnd);
-                repaint_tab_row(hwnd, &state);
+                repaint_chrome_strip(hwnd, &state);
             }
             0
         }
@@ -2931,11 +3326,12 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         0x020A if !state_ptr.is_null() => {
-            // WM_MOUSEWHEEL: scroll the native Import Passwords view cleanly.
+            // WM_MOUSEWHEEL: scroll the native Import Passwords or History view cleanly.
             #[allow(clippy::cast_possible_wrap)]
             let delta = i32::from(u16::try_from((wparam >> 16) & 0xFFFF).unwrap_or(0) as i16);
             let scrolled = {
                 let mut state = unsafe { (*state_ptr).borrow_mut() };
+                let step = (delta.abs() / 3).max(36).unsigned_abs();
                 if state.showing_native_home && state.native_home_show_import_passwords {
                     let model = import_passwords_view::build_import_home_model(&state);
                     let chrome_top = if state.is_fullscreen {
@@ -2952,7 +3348,6 @@ unsafe extern "system" fn wnd_proc(
                     let view_h = chrome_logical_px(state.client_height_px, state.chrome_scale_dpi)
                         .saturating_sub(chrome_top);
                     let max_scroll = layout.total_content_height.saturating_sub(view_h);
-                    let step = (delta.abs() / 3).max(32).unsigned_abs();
                     let next = if delta < 0 {
                         state.import_scroll_y.saturating_add(step).min(max_scroll)
                     } else {
@@ -2964,11 +3359,41 @@ unsafe extern "system" fn wnd_proc(
                         state.import_scroll_y = next;
                         true
                     }
+                } else if state.showing_native_home && state.native_home_show_history {
+                    let chrome_top = if state.is_fullscreen {
+                        0
+                    } else {
+                        ChromeGeometry::compute(state.chrome_width(), state.show_bookmarks_bar)
+                            .total_height_px
+                    };
+                    let max_scroll = history_view::history_max_scroll(&state, chrome_top);
+                    let next = if delta < 0 {
+                        state.history_scroll_y.saturating_add(step).min(max_scroll)
+                    } else {
+                        state.history_scroll_y.saturating_sub(step)
+                    };
+                    if next == state.history_scroll_y {
+                        false
+                    } else {
+                        state.history_scroll_y = next;
+                        true
+                    }
                 } else {
                     false
                 }
             };
             if scrolled {
+                unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+            }
+            0
+        }
+        WM_MOUSEHWHEEL if !state_ptr.is_null() => {
+            #[allow(clippy::cast_possible_wrap)]
+            let delta = i32::from(u16::try_from((wparam >> 16) & 0xFFFF).unwrap_or(0) as i16);
+            // SAFETY: `state_ptr` is valid on the UI thread.
+            let need_repaint = unsafe { handle_wm_mousehwheel(hwnd, &*state_ptr, delta) };
+            if need_repaint {
+                // SAFETY: `hwnd` is valid on the UI thread.
                 unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
             }
             0
@@ -3013,6 +3438,8 @@ fn paint_chrome_pixels(
     geom: &ChromeGeometry,
     model: &ChromeViewModel,
     tabs: &TabFrame<'_>,
+    motion: &ChromeMotion,
+    now: Instant,
     chips: &[BookmarkChipSlot],
     hovered: Option<ChromeHover>,
     omnibox_focused: bool,
@@ -3020,46 +3447,121 @@ fn paint_chrome_pixels(
 ) {
     let w = i32::try_from(geom.width_px).unwrap_or(0);
     let row1_h = i32::try_from(TAB_ROW_HEIGHT_PX).unwrap_or(38);
-    canvas.fill_rect(0, 0, w, row1_h, colors::TAB_STRIP_BG);
+    let is_private = model
+        .tabs
+        .iter()
+        .find(|t| t.is_active)
+        .is_some_and(|t| t.title.starts_with("Private · "));
+    let private_t = motion.private_tint_t(is_private, now);
+    let strip_bg = lerp_rgb(colors::TAB_STRIP_BG, 0x000E_0B16, private_t);
+    let toolbar_bg = lerp_rgb(colors::TOOLBAR_BG, 0x0015_121E, private_t);
+
+    canvas.fill_rect(0, 0, w, row1_h, strip_bg);
     canvas.fill_rect(
         0,
         row1_h,
         w,
         i32::try_from(geom.total_height_px).unwrap_or(72),
-        colors::TOOLBAR_BG,
+        toolbar_bg,
     );
 
-    paint_tab_strip_row(canvas, geom, model, tabs, hovered, is_maximized);
-    paint_toolbar_row(canvas, geom, model, hovered, omnibox_focused);
+    let load_bar = motion.load_bar(now);
+    let spinner_deg = load_bar.and_then(|bar| bar.spinner_deg);
+    paint_tab_strip_row(
+        canvas,
+        geom,
+        model,
+        tabs,
+        motion,
+        now,
+        hovered,
+        is_maximized,
+        private_t,
+        spinner_deg,
+    );
+    paint_toolbar_row(
+        canvas,
+        geom,
+        model,
+        motion,
+        now,
+        hovered,
+        omnibox_focused,
+        private_t,
+    );
 
     if model.show_bookmarks_bar {
-        paint_bookmarks_row(canvas, geom, model, chips, hovered);
+        paint_bookmarks_row(canvas, geom, model, motion, now, chips, hovered);
+    }
+
+    // Smooth thin top-chrome loading progress bar positioned cleanly above the bottom hairline.
+    if let Some(bar) = load_bar
+        && bar.alpha > 0
+        && bar.fraction > 0.0
+    {
+        let bar_y2 = geom.total_height_px.saturating_sub(1) as f32;
+        let bar_y1 = (bar_y2 - 2.0).max(0.0);
+        let bar_w = (geom.width_px as f32 * bar.fraction).clamp(2.0, geom.width_px as f32);
+        let accent = lerp_rgb(colors::ACCENT_INDIGO, PRIVATE_ACCENT_VIOLET, private_t);
+        canvas.fill_rounded_rect(0.0, bar_y1, bar_w, bar_y2, 1.0, accent, bar.alpha);
+        let tip_start = (bar_w - 32.0).max(0.0);
+        canvas.fill_rounded_rect(
+            tip_start,
+            bar_y1,
+            bar_w,
+            bar_y2,
+            1.0,
+            LOADING_BAR_TIP,
+            lerp_u8(0, 175, f32::from(bar.alpha) / 255.0),
+        );
     }
 
     // Bottom 1px hairline border (`#222228`) separating chrome from web viewport.
     let bottom_y = i32::try_from(geom.total_height_px.saturating_sub(1)).unwrap_or(71);
-    canvas.h_line(0, bottom_y, w, colors::BORDER_SUBTLE);
+    canvas.h_line(
+        0,
+        bottom_y,
+        w,
+        lerp_rgb(colors::BORDER_SUBTLE, 0x2F_27_47, private_t),
+    );
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
 fn paint_tab_strip_row(
     canvas: &mut PixelCanvas<'_>,
     geom: &ChromeGeometry,
     model: &ChromeViewModel,
     tabs: &TabFrame<'_>,
+    motion: &ChromeMotion,
+    now: Instant,
     hovered: Option<ChromeHover>,
     is_maximized: bool,
+    private_t: f32,
+    spinner_deg: Option<f32>,
 ) {
-    paint_tab_strip_tabs(canvas, model, tabs, hovered);
-    paint_window_controls(canvas, geom, hovered, is_maximized);
+    paint_tab_strip_tabs(
+        canvas,
+        model,
+        tabs,
+        motion,
+        now,
+        hovered,
+        private_t,
+        spinner_deg,
+    );
+    paint_window_controls(canvas, geom, motion, now, hovered, is_maximized);
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
 fn paint_tab_strip_tabs(
     canvas: &mut PixelCanvas<'_>,
     model: &ChromeViewModel,
     tabs: &TabFrame<'_>,
+    motion: &ChromeMotion,
+    now: Instant,
     hovered: Option<ChromeHover>,
+    private_t: f32,
+    spinner_deg: Option<f32>,
 ) {
     let layout = tabs.layout;
     for pill in &layout.visible_group_pills {
@@ -3079,10 +3581,35 @@ fn paint_tab_strip_tabs(
         );
     }
 
+    // Paint collapsing closing-tab ghosts behind live tabs so siblings glide cleanly over them.
+    for ghost in tabs.closing_ghosts() {
+        let gx1 = ghost.x + 3.0;
+        let gx2 = (ghost.x + ghost.width - 1.0).max(gx1 + 4.0);
+        let gy1 = TAB_PILL_VERTICAL_MARGIN_PX as f32 + ghost.y_offset;
+        let gy2 = ((TAB_ROW_HEIGHT_PX - TAB_PILL_VERTICAL_MARGIN_PX) as f32 + ghost.y_offset)
+            .min(TAB_ROW_HEIGHT_PX as f32);
+        let fill = if ghost.was_active {
+            colors::TAB_ACTIVE_FILL
+        } else {
+            colors::TAB_HOVER_FILL
+        };
+        canvas.fill_rounded_rect(gx1, gy1, gx2, gy2, TAB_PILL_RADIUS_PX, fill, ghost.alpha);
+    }
+
     let foreground = tabs.foreground();
     for slot in &layout.visible_tabs {
         if Some(slot.tab_id) != foreground {
-            paint_tab_slot(canvas, model, slot, tabs, hovered);
+            paint_tab_slot(
+                canvas,
+                model,
+                slot,
+                tabs,
+                motion,
+                now,
+                hovered,
+                private_t,
+                spinner_deg,
+            );
         }
     }
     if let Some(slot) = layout
@@ -3090,56 +3617,75 @@ fn paint_tab_strip_tabs(
         .iter()
         .find(|slot| Some(slot.tab_id) == foreground)
     {
-        paint_tab_slot(canvas, model, slot, tabs, None);
+        paint_tab_slot(
+            canvas,
+            model,
+            slot,
+            tabs,
+            motion,
+            now,
+            None,
+            private_t,
+            spinner_deg,
+        );
     }
 
-    let plus_x1 = layout.new_tab_button_x_px as f32;
-    let plus_x2 = (layout.new_tab_button_x_px + NEW_TAB_BUTTON_WIDTH_PX) as f32;
+    let plus_x1 = tabs.new_tab_button_x();
+    let plus_x2 = plus_x1 + NEW_TAB_BUTTON_WIDTH_PX as f32;
     let plus_center_x = (plus_x1 + plus_x2) * 0.5;
     let plus_center_y = (TAB_ROW_HEIGHT_PX as f32) * 0.5;
-    if hovered == Some(ChromeHover::NewTabButton) {
+    let plus_hover_t = motion.hover_t(ChromeHover::NewTabButton, hovered, now);
+    let plus_press_t = motion.press_t(ChromeHover::NewTabButton, now);
+    let plus_scale = motion.press_scale(ChromeHover::NewTabButton, now);
+    if plus_hover_t > 0.005 || plus_press_t > 0.005 {
+        let alpha = lerp_u8(0, colors::HOVER_OVERLAY_ALPHA, plus_hover_t).saturating_add(lerp_u8(
+            0,
+            14,
+            plus_press_t,
+        ));
         canvas.fill_circle(
             plus_center_x,
             plus_center_y,
-            14.0,
+            14.0 * plus_scale,
             colors::WHITE,
-            colors::HOVER_OVERLAY_ALPHA,
+            alpha,
         );
     }
     icons::draw_plus(
         canvas,
         plus_center_x,
         plus_center_y,
-        6.0,
-        if hovered == Some(ChromeHover::NewTabButton) {
-            colors::TEXT_PRIMARY
-        } else {
-            colors::TEXT_SECONDARY
-        },
+        6.0 * plus_scale,
+        lerp_rgb(colors::TEXT_SECONDARY, colors::TEXT_PRIMARY, plus_hover_t),
     );
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::cast_precision_loss
+)]
 fn paint_tab_slot(
     canvas: &mut PixelCanvas<'_>,
     model: &ChromeViewModel,
     slot: &VisibleTabSlot,
     tabs: &TabFrame<'_>,
+    motion: &ChromeMotion,
+    now: Instant,
     hovered: Option<ChromeHover>,
+    private_t: f32,
+    spinner_deg: Option<f32>,
 ) {
     let visual = tabs.visual(slot);
     let x = visual.x as f32;
     let y = visual.y_offset as f32;
     let x1 = x + 3.0;
-    let x2 = x + slot.width_px.saturating_sub(1) as f32;
+    let x2 = x + visual.width_px.saturating_sub(1) as f32;
     let y1 = TAB_PILL_VERTICAL_MARGIN_PX as f32 + y;
     let y2 = ((TAB_ROW_HEIGHT_PX - TAB_PILL_VERTICAL_MARGIN_PX) as f32 + y)
         .min(TAB_ROW_HEIGHT_PX as f32);
 
-    let is_hovered = hovered == Some(ChromeHover::Tab(slot.tab_id))
-        || hovered == Some(ChromeHover::MuteTab(slot.tab_id))
-        || hovered == Some(ChromeHover::CloseTab(slot.tab_id));
-
+    let active_fill = lerp_rgb(colors::TAB_ACTIVE_FILL, 0x2B_24_3C, private_t);
     if tabs.is_dragging(slot.tab_id) {
         canvas.fill_rounded_rect(
             x1,
@@ -3150,17 +3696,41 @@ fn paint_tab_slot(
             colors::TAB_DRAG_FILL,
             255,
         );
-    } else if slot.is_active {
-        canvas.fill_rounded_rect(
-            x1,
-            y1,
-            x2,
-            y2,
-            TAB_PILL_RADIUS_PX,
-            colors::TAB_ACTIVE_FILL,
-            visual.fill_alpha,
-        );
-    } else if is_hovered || tabs.foreground() == Some(slot.tab_id) {
+    } else if visual.active_t > 0.01 {
+        let pill_color = if visual.active_t >= 0.995 {
+            active_fill
+        } else {
+            let base = if visual.hover_t > 0.01 {
+                colors::TAB_HOVER_FILL
+            } else {
+                colors::TAB_STRIP_BG
+            };
+            lerp_rgb(base, active_fill, visual.active_t)
+        };
+        let alpha = if slot.is_active {
+            visual.fill_alpha
+        } else {
+            lerp_u8(0, 255, visual.active_t.max(visual.hover_t))
+        };
+        canvas.fill_rounded_rect(x1, y1, x2, y2, TAB_PILL_RADIUS_PX, pill_color, alpha);
+        // Subtle private-mode accent indicator bar along top of active tab pill.
+        if slot.is_active && private_t > 0.02 && x2 - x1 > 20.0 {
+            canvas.fill_rounded_rect(
+                x1 + 12.0,
+                y1 + 1.0,
+                x2 - 12.0,
+                y1 + 2.6,
+                1.0,
+                PRIVATE_ACCENT_VIOLET,
+                lerp_u8(0, 210, private_t),
+            );
+        }
+    } else if visual.hover_t > 0.005 || tabs.foreground() == Some(slot.tab_id) {
+        let hover_alpha = if tabs.foreground() == Some(slot.tab_id) {
+            255
+        } else {
+            lerp_u8(0, 255, visual.hover_t)
+        };
         canvas.fill_rounded_rect(
             x1,
             y1,
@@ -3168,7 +3738,7 @@ fn paint_tab_slot(
             y2,
             TAB_PILL_RADIUS_PX,
             colors::TAB_HOVER_FILL,
-            255,
+            hover_alpha,
         );
     }
 
@@ -3176,23 +3746,36 @@ fn paint_tab_slot(
     if let Some(tab) = model.tabs.get(slot.tab_index) {
         let fav_x = visual.x + if slot.is_pinned { 10 } else { 12 };
         let fav_top = to_i32(TAB_ROW_HEIGHT_PX / 2).unwrap_or(19) - 8;
-        if let Some(ref rgba) = tab.favicon_rgba_16x16 {
+        if slot.is_active
+            && let Some(angle) = spinner_deg
+        {
+            let spin_color = lerp_rgb(colors::ACCENT_INDIGO, PRIVATE_ACCENT_VIOLET, private_t);
+            icons::draw_loading_spinner(
+                canvas,
+                (fav_x + 8) as f32,
+                center_y + y,
+                6.2,
+                angle,
+                spin_color,
+            );
+        } else if let Some(ref rgba) = tab.favicon_rgba_16x16 {
             canvas.blit_rgba_16x16(fav_x, fav_top + visual.y_offset, rgba);
         } else {
             icons::draw_petal_favicon(canvas, (fav_x + 8) as f32, center_y + y, slot.is_active);
         }
 
         if !slot.is_pinned {
-            if slot.audio_state != AudioState::Silent && slot.width_px >= 64 {
+            if slot.audio_state != AudioState::Silent && visual.width_px >= 64 {
                 let mute_pos_x = x + 36.0;
                 let mute_pos_y = center_y + y;
-                if hovered == Some(ChromeHover::MuteTab(slot.tab_id)) {
+                let mute_hover_t = motion.hover_t(ChromeHover::MuteTab(slot.tab_id), hovered, now);
+                if mute_hover_t > 0.005 {
                     canvas.fill_circle(
                         mute_pos_x,
                         mute_pos_y,
                         9.0,
                         colors::WHITE,
-                        colors::CLOSE_TAB_HOVER_ALPHA,
+                        lerp_u8(0, colors::CLOSE_TAB_HOVER_ALPHA, mute_hover_t),
                     );
                 }
                 icons::draw_audio_badge(
@@ -3203,27 +3786,35 @@ fn paint_tab_slot(
                 );
             }
 
-            if slot.width_px >= 48 {
-                let close_pos_x = x + (slot.width_px - 18) as f32;
+            if visual.width_px >= TAB_CLOSE_BUTTON_MIN_WIDTH_PX {
+                let close_pos_x = x + (visual.width_px - TAB_CLOSE_BUTTON_RIGHT_OFFSET_PX) as f32;
                 let close_pos_y = center_y + y;
-                let close_hovered = hovered == Some(ChromeHover::CloseTab(slot.tab_id));
-                if close_hovered {
+                let close_hover_t =
+                    motion.hover_t(ChromeHover::CloseTab(slot.tab_id), hovered, now);
+                let close_scale = motion.press_scale(ChromeHover::CloseTab(slot.tab_id), now);
+                if close_hover_t > 0.005 {
                     canvas.fill_circle(
                         close_pos_x,
                         close_pos_y,
-                        8.5,
+                        TAB_CLOSE_BUTTON_RADIUS_PX * close_scale,
                         colors::WHITE,
-                        colors::CLOSE_TAB_HOVER_ALPHA,
+                        lerp_u8(0, colors::CLOSE_TAB_HOVER_ALPHA, close_hover_t),
                     );
                 }
-                let icon_color = if close_hovered {
-                    colors::TEXT_PRIMARY
-                } else if slot.is_active {
+                let base_color = if slot.is_active {
                     colors::TEXT_SECONDARY
                 } else {
                     colors::ICON_MUTED
                 };
-                icons::draw_close(canvas, close_pos_x, close_pos_y, 4.5, 1.4, icon_color);
+                let icon_color = lerp_rgb(base_color, colors::TEXT_PRIMARY, close_hover_t);
+                icons::draw_close(
+                    canvas,
+                    close_pos_x,
+                    close_pos_y,
+                    4.5 * close_scale,
+                    1.4,
+                    icon_color,
+                );
             }
         }
     }
@@ -3233,45 +3824,53 @@ fn paint_tab_slot(
 fn paint_window_controls(
     canvas: &mut PixelCanvas<'_>,
     geom: &ChromeGeometry,
+    motion: &ChromeMotion,
+    now: Instant,
     hovered: Option<ChromeHover>,
     is_maximized: bool,
 ) {
-    paint_hover_pill(
-        canvas,
-        geom.tab_list_btn,
-        hovered == Some(ChromeHover::TabListButton),
-    );
+    let tab_list_hover = motion.hover_t(ChromeHover::TabListButton, hovered, now);
+    let tab_list_press = motion.press_t(ChromeHover::TabListButton, now);
+    paint_hover_pill_animated(canvas, geom.tab_list_btn, tab_list_hover, tab_list_press);
     icons::draw_chevron_down(
         canvas,
         geom.tab_list_btn.center_x() as f32,
         geom.tab_list_btn.center_y() as f32,
-        colors::TEXT_SECONDARY,
+        lerp_rgb(colors::TEXT_SECONDARY, colors::TEXT_PRIMARY, tab_list_hover),
     );
 
-    let row1_h = i32::try_from(TAB_ROW_HEIGHT_PX).unwrap_or(38);
-    if hovered == Some(ChromeHover::MinButton) {
-        canvas.fill_rect(
-            i32::try_from(geom.min_btn.x1).unwrap_or(0),
-            0,
-            i32::try_from(geom.min_btn.x2).unwrap_or(0),
+    let row1_h = TAB_ROW_HEIGHT_PX as f32;
+    let min_hover = motion.hover_t(ChromeHover::MinButton, hovered, now);
+    let min_press = motion.press_t(ChromeHover::MinButton, now);
+    if min_hover > 0.005 || min_press > 0.005 {
+        canvas.fill_rounded_rect(
+            geom.min_btn.x1 as f32,
+            0.0,
+            geom.min_btn.x2 as f32,
             row1_h,
+            0.0,
             0x001F_1F24,
+            lerp_u8(0, 255, (min_hover + min_press * 0.25).min(1.0)),
         );
     }
     icons::draw_minimize(
         canvas,
         geom.min_btn.center_x() as f32,
         geom.min_btn.center_y() as f32,
-        colors::TEXT_SECONDARY,
+        lerp_rgb(colors::TEXT_SECONDARY, colors::TEXT_PRIMARY, min_hover),
     );
 
-    if hovered == Some(ChromeHover::MaxButton) {
-        canvas.fill_rect(
-            i32::try_from(geom.max_btn.x1).unwrap_or(0),
-            0,
-            i32::try_from(geom.max_btn.x2).unwrap_or(0),
+    let max_hover = motion.hover_t(ChromeHover::MaxButton, hovered, now);
+    let max_press = motion.press_t(ChromeHover::MaxButton, now);
+    if max_hover > 0.005 || max_press > 0.005 {
+        canvas.fill_rounded_rect(
+            geom.max_btn.x1 as f32,
+            0.0,
+            geom.max_btn.x2 as f32,
             row1_h,
+            0.0,
             0x001F_1F24,
+            lerp_u8(0, 255, (max_hover + max_press * 0.25).min(1.0)),
         );
     }
     icons::draw_maximize(
@@ -3279,44 +3878,111 @@ fn paint_window_controls(
         geom.max_btn.center_x() as f32,
         geom.max_btn.center_y() as f32,
         is_maximized,
-        colors::TEXT_SECONDARY,
+        lerp_rgb(colors::TEXT_SECONDARY, colors::TEXT_PRIMARY, max_hover),
     );
 
-    let close_hovered = hovered == Some(ChromeHover::CloseButton);
-    if close_hovered {
-        canvas.fill_rect(
-            i32::try_from(geom.close_btn.x1).unwrap_or(0),
-            0,
-            i32::try_from(geom.close_btn.x2).unwrap_or(0),
+    let close_hover = motion.hover_t(ChromeHover::CloseButton, hovered, now);
+    let close_press = motion.press_t(ChromeHover::CloseButton, now);
+    if close_hover > 0.005 || close_press > 0.005 {
+        let close_bg = lerp_rgb(colors::WINDOW_CLOSE_HOVER_FILL, 0xC5_0E_1F, close_press);
+        canvas.fill_rounded_rect(
+            geom.close_btn.x1 as f32,
+            0.0,
+            geom.close_btn.x2 as f32,
             row1_h,
-            colors::WINDOW_CLOSE_HOVER_FILL,
+            0.0,
+            close_bg,
+            lerp_u8(0, 255, close_hover.max(close_press)),
         );
     }
+    let close_scale = motion.press_scale(ChromeHover::CloseButton, now);
     icons::draw_close(
         canvas,
         geom.close_btn.center_x() as f32,
         geom.close_btn.center_y() as f32,
-        5.6,
+        5.6 * close_scale,
         1.35,
-        if close_hovered {
-            colors::WHITE
-        } else {
-            colors::TEXT_SECONDARY
-        },
+        lerp_rgb(colors::TEXT_SECONDARY, colors::WHITE, close_hover),
     );
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
 fn paint_toolbar_row(
     canvas: &mut PixelCanvas<'_>,
     geom: &ChromeGeometry,
     model: &ChromeViewModel,
+    motion: &ChromeMotion,
+    now: Instant,
     hovered: Option<ChromeHover>,
     omnibox_focused: bool,
+    private_t: f32,
 ) {
-    paint_toolbar_nav_and_star(canvas, geom, model, hovered);
-    paint_toolbar_omnibox(canvas, geom, model, omnibox_focused);
-    paint_toolbar_utility_cluster(canvas, geom, hovered);
+    paint_toolbar_nav_and_star(canvas, geom, model, motion, now, hovered);
+    paint_toolbar_omnibox(canvas, geom, model, motion, now, omnibox_focused, private_t);
+    paint_toolbar_utility_cluster(canvas, geom, motion, now, hovered);
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn paint_nav_direction_button(
+    canvas: &mut PixelCanvas<'_>,
+    rect: theme::RectPx,
+    enabled: bool,
+    forward: bool,
+    motion: &ChromeMotion,
+    now: Instant,
+    hovered: Option<ChromeHover>,
+) {
+    let target = if forward {
+        ChromeHover::ForwardButton
+    } else {
+        ChromeHover::BackButton
+    };
+    let hover = if enabled {
+        motion.hover_t(target, hovered, now)
+    } else {
+        0.0
+    };
+    let press = if enabled {
+        motion.press_t(target, now)
+    } else {
+        0.0
+    };
+    let pulse = motion.nav_pulse_t(forward, now);
+    paint_hover_pill_animated(canvas, rect, hover, press);
+    if pulse > 0.005 {
+        canvas.fill_rounded_rect(
+            rect.x1 as f32,
+            rect.y1 as f32,
+            rect.x2 as f32,
+            rect.y2 as f32,
+            ICON_BUTTON_RADIUS_PX,
+            colors::ACCENT_INDIGO,
+            lerp_u8(0, 72, pulse),
+        );
+    }
+    let dir_sign = if forward { 1.0 } else { -1.0 };
+    let nudge = dir_sign * (1.2 * press + 2.4 * pulse);
+    let base = if enabled {
+        lerp_rgb(colors::TEXT_SECONDARY, colors::TEXT_PRIMARY, hover)
+    } else {
+        colors::ICON_MUTED
+    };
+    let color = lerp_rgb(base, colors::WHITE, pulse * 0.8);
+    if forward {
+        icons::draw_chevron_right(
+            canvas,
+            rect.center_x() as f32 + nudge,
+            rect.center_y() as f32,
+            color,
+        );
+    } else {
+        icons::draw_chevron_left(
+            canvas,
+            rect.center_x() as f32 + nudge,
+            rect.center_y() as f32,
+            color,
+        );
+    }
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -3324,78 +3990,68 @@ fn paint_toolbar_nav_and_star(
     canvas: &mut PixelCanvas<'_>,
     geom: &ChromeGeometry,
     model: &ChromeViewModel,
+    motion: &ChromeMotion,
+    now: Instant,
     hovered: Option<ChromeHover>,
 ) {
-    paint_hover_pill(
+    paint_nav_direction_button(
         canvas,
         geom.back_btn,
-        model.can_go_back && hovered == Some(ChromeHover::BackButton),
+        model.can_go_back,
+        false,
+        motion,
+        now,
+        hovered,
     );
-    icons::draw_chevron_left(
-        canvas,
-        geom.back_btn.center_x() as f32,
-        geom.back_btn.center_y() as f32,
-        if model.can_go_back {
-            colors::TEXT_SECONDARY
-        } else {
-            colors::ICON_MUTED
-        },
-    );
-
-    paint_hover_pill(
+    paint_nav_direction_button(
         canvas,
         geom.forward_btn,
-        model.can_go_forward && hovered == Some(ChromeHover::ForwardButton),
-    );
-    icons::draw_chevron_right(
-        canvas,
-        geom.forward_btn.center_x() as f32,
-        geom.forward_btn.center_y() as f32,
-        if model.can_go_forward {
-            colors::TEXT_SECONDARY
-        } else {
-            colors::ICON_MUTED
-        },
+        model.can_go_forward,
+        true,
+        motion,
+        now,
+        hovered,
     );
 
-    paint_hover_pill(
-        canvas,
-        geom.reload_btn,
-        hovered == Some(ChromeHover::ReloadButton),
-    );
+    let reload_hover = motion.hover_t(ChromeHover::ReloadButton, hovered, now);
+    let reload_press = motion.press_t(ChromeHover::ReloadButton, now);
+    let reload_scale = motion.press_scale(ChromeHover::ReloadButton, now);
+    paint_hover_pill_animated(canvas, geom.reload_btn, reload_hover, reload_press);
+    let reload_color = lerp_rgb(colors::TEXT_SECONDARY, colors::TEXT_PRIMARY, reload_hover);
     if model.is_loading {
         icons::draw_close(
             canvas,
             geom.reload_btn.center_x() as f32,
             geom.reload_btn.center_y() as f32,
-            4.5,
+            4.5 * reload_scale,
             1.3,
-            colors::TEXT_SECONDARY,
+            reload_color,
         );
     } else {
-        icons::draw_reload(
+        icons::draw_reload_rotated(
             canvas,
             geom.reload_btn.center_x() as f32,
             geom.reload_btn.center_y() as f32,
-            colors::TEXT_SECONDARY,
+            motion.reload_angle_deg(now),
+            reload_scale,
+            reload_color,
         );
     }
 
-    paint_hover_pill(
-        canvas,
-        geom.bookmark_star_btn,
-        hovered == Some(ChromeHover::BookmarkStarButton),
-    );
-    icons::draw_star(
+    let star_hover = motion.hover_t(ChromeHover::BookmarkStarButton, hovered, now);
+    let star_press = motion.press_t(ChromeHover::BookmarkStarButton, now);
+    let star_press_scale = motion.press_scale(ChromeHover::BookmarkStarButton, now);
+    paint_hover_pill_animated(canvas, geom.bookmark_star_btn, star_hover, star_press);
+    let (pop_scale, star_color_t) = motion.star_visual(model.current_url_bookmarked, now);
+    let star_base = lerp_rgb(colors::TEXT_SECONDARY, colors::TEXT_PRIMARY, star_hover);
+    let star_color = lerp_rgb(star_base, colors::ACCENT_INDIGO, star_color_t);
+    icons::draw_star_scaled(
         canvas,
         geom.bookmark_star_btn.center_x() as f32,
         geom.bookmark_star_btn.center_y() as f32,
+        pop_scale * star_press_scale,
         model.current_url_bookmarked,
-        if model.current_url_bookmarked {
-            colors::ACCENT_INDIGO
-        } else {
-            colors::TEXT_SECONDARY
-        },
+        star_color,
     );
 }
 
@@ -3404,9 +4060,13 @@ fn paint_toolbar_omnibox(
     canvas: &mut PixelCanvas<'_>,
     geom: &ChromeGeometry,
     model: &ChromeViewModel,
+    motion: &ChromeMotion,
+    now: Instant,
     omnibox_focused: bool,
+    private_t: f32,
 ) {
     let omni = geom.omnibox_rect;
+    let focus_t = motion.omnibox_focus_t(omnibox_focused, now);
     canvas.fill_rounded_rect(
         omni.x1 as f32,
         omni.y1 as f32,
@@ -3416,11 +4076,26 @@ fn paint_toolbar_omnibox(
         colors::OMNIBOX_FILL,
         255,
     );
-    let (stroke_w, border_color) = if omnibox_focused {
-        (1.5, colors::OMNIBOX_BORDER_FOCUSED)
-    } else {
-        (1.0, colors::OMNIBOX_BORDER_UNFOCUSED)
-    };
+    let focused_border = lerp_rgb(
+        colors::OMNIBOX_BORDER_FOCUSED,
+        PRIVATE_ACCENT_VIOLET,
+        private_t,
+    );
+    let stroke_w = lerp_f32(1.0, 1.5, focus_t);
+    let border_color = lerp_rgb(colors::OMNIBOX_BORDER_UNFOCUSED, focused_border, focus_t);
+    // Soft expanding inner halo while focused (drawn strictly inside the pill so outer pixels match).
+    if focus_t > 0.02 {
+        canvas.stroke_rounded_rect(
+            omni.x1 as f32 + 1.0,
+            omni.y1 as f32 + 1.0,
+            omni.x2 as f32 - 1.0,
+            omni.y2 as f32 - 1.0,
+            (OMNIBOX_RADIUS_PX - 1.0).max(2.0),
+            2.2,
+            focused_border,
+            lerp_u8(0, 46, focus_t),
+        );
+    }
     canvas.stroke_rounded_rect(
         omni.x1 as f32,
         omni.y1 as f32,
@@ -3435,19 +4110,25 @@ fn paint_toolbar_omnibox(
     let icon_pos_x = geom.omnibox_left_icon_rect.center_x() as f32;
     let icon_pos_y = geom.omnibox_left_icon_rect.center_y() as f32;
     if model.address_bar_text.is_empty() || model.showing_native_home {
-        icons::draw_search(canvas, icon_pos_x, icon_pos_y, colors::TEXT_SECONDARY);
+        icons::draw_search(
+            canvas,
+            icon_pos_x,
+            icon_pos_y,
+            lerp_rgb(colors::TEXT_SECONDARY, focused_border, focus_t * 0.65),
+        );
     } else {
         let is_https = model.address_bar_text.starts_with("https://");
+        let base_lock = if is_https {
+            colors::TEXT_SECONDARY
+        } else {
+            colors::ICON_MUTED
+        };
         icons::draw_lock(
             canvas,
             icon_pos_x,
             icon_pos_y,
             is_https,
-            if is_https {
-                colors::TEXT_SECONDARY
-            } else {
-                colors::ICON_MUTED
-            },
+            lerp_rgb(base_lock, colors::TEXT_PRIMARY, focus_t * 0.5),
         );
     }
 }
@@ -3456,70 +4137,56 @@ fn paint_toolbar_omnibox(
 fn paint_toolbar_utility_cluster(
     canvas: &mut PixelCanvas<'_>,
     geom: &ChromeGeometry,
+    motion: &ChromeMotion,
+    now: Instant,
     hovered: Option<ChromeHover>,
 ) {
-    paint_hover_pill(
-        canvas,
-        geom.downloads_btn,
-        hovered == Some(ChromeHover::DownloadsButton),
-    );
+    let dl_hover = motion.hover_t(ChromeHover::DownloadsButton, hovered, now);
+    let dl_press = motion.press_t(ChromeHover::DownloadsButton, now);
+    paint_hover_pill_animated(canvas, geom.downloads_btn, dl_hover, dl_press);
     icons::draw_downloads(
         canvas,
         geom.downloads_btn.center_x() as f32,
-        geom.downloads_btn.center_y() as f32,
-        colors::TEXT_SECONDARY,
+        geom.downloads_btn.center_y() as f32 + dl_press * 0.8,
+        lerp_rgb(colors::TEXT_SECONDARY, colors::TEXT_PRIMARY, dl_hover),
     );
 
-    paint_hover_pill(
-        canvas,
-        geom.menu_btn,
-        hovered == Some(ChromeHover::MenuButton),
-    );
+    let menu_hover = motion.hover_t(ChromeHover::MenuButton, hovered, now);
+    let menu_press = motion.press_t(ChromeHover::MenuButton, now);
+    paint_hover_pill_animated(canvas, geom.menu_btn, menu_hover, menu_press);
     icons::draw_hamburger(
         canvas,
         geom.menu_btn.center_x() as f32,
         geom.menu_btn.center_y() as f32,
-        colors::TEXT_SECONDARY,
+        lerp_rgb(colors::TEXT_SECONDARY, colors::TEXT_PRIMARY, menu_hover),
     );
 }
 
 #[allow(clippy::cast_precision_loss)]
 fn paint_bookmarks_row(
     canvas: &mut PixelCanvas<'_>,
-    geom: &ChromeGeometry,
+    _geom: &ChromeGeometry,
     model: &ChromeViewModel,
+    motion: &ChromeMotion,
+    now: Instant,
     chips: &[BookmarkChipSlot],
     hovered: Option<ChromeHover>,
 ) {
-    paint_hover_pill(
-        canvas,
-        geom.bookmarks_apps_btn,
-        hovered == Some(ChromeHover::BookmarksAppsButton),
-    );
-    icons::draw_apps_grid(
-        canvas,
-        geom.bookmarks_apps_btn.center_x() as f32,
-        geom.bookmarks_apps_btn.center_y() as f32,
-        colors::TEXT_SECONDARY,
-    );
-    canvas.v_line(
-        i32::try_from(geom.bookmarks_divider_x).unwrap_or(38),
-        79,
-        99,
-        colors::BORDER_SUBTLE,
-    );
-
     for chip in chips {
-        let is_chip_hovered = hovered == Some(ChromeHover::BookmarkChip(chip.tile_index));
-        if is_chip_hovered {
+        let chip_hover = motion.hover_t(ChromeHover::BookmarkChip(chip.tile_index), hovered, now);
+        let chip_press = motion.press_t(ChromeHover::BookmarkChip(chip.tile_index), now);
+        if chip_hover > 0.005 || chip_press > 0.005 {
+            let inset = chip_press * 1.0;
+            let alpha = lerp_u8(0, colors::HOVER_OVERLAY_ALPHA, chip_hover)
+                .saturating_add(lerp_u8(0, 12, chip_press));
             canvas.fill_rounded_rect(
-                chip.rect.x1 as f32,
-                chip.rect.y1 as f32,
-                chip.rect.x2 as f32,
-                chip.rect.y2 as f32,
+                chip.rect.x1 as f32 + inset,
+                chip.rect.y1 as f32 + inset,
+                chip.rect.x2 as f32 - inset,
+                chip.rect.y2 as f32 - inset,
                 6.0,
                 colors::WHITE,
-                colors::HOVER_OVERLAY_ALPHA,
+                alpha,
             );
         }
         let tile = model.native_home.pinned_tiles.get(chip.tile_index);
@@ -3541,18 +4208,26 @@ fn paint_bookmarks_row(
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn paint_hover_pill(canvas: &mut PixelCanvas<'_>, rect: theme::RectPx, is_hovered: bool) {
-    if !is_hovered {
+fn paint_hover_pill_animated(
+    canvas: &mut PixelCanvas<'_>,
+    rect: theme::RectPx,
+    hover_t: f32,
+    press_t: f32,
+) {
+    if hover_t <= 0.005 && press_t <= 0.005 {
         return;
     }
+    let inset = press_t * 1.25;
+    let alpha =
+        lerp_u8(0, colors::HOVER_OVERLAY_ALPHA, hover_t).saturating_add(lerp_u8(0, 14, press_t));
     canvas.fill_rounded_rect(
-        rect.x1 as f32,
-        rect.y1 as f32,
-        rect.x2 as f32,
-        rect.y2 as f32,
+        rect.x1 as f32 + inset,
+        rect.y1 as f32 + inset,
+        rect.x2 as f32 - inset,
+        rect.y2 as f32 - inset,
         ICON_BUTTON_RADIUS_PX,
         colors::WHITE,
-        colors::HOVER_OVERLAY_ALPHA,
+        alpha,
     );
 }
 
@@ -3570,13 +4245,18 @@ fn paint_native_home_cpu(hdc: HDC, state: &SharedWindowState) {
 
     if state.native_home_show_import_passwords {
         import_passwords_view::paint_native_import_passwords_cpu(hdc, state, top, w, h);
+        paint_native_swipe_pill(hdc, state, top, w, h);
+        return;
+    }
+
+    if state.native_home_show_history {
+        history_view::paint_native_history_cpu(hdc, state, top, w, h);
+        paint_native_swipe_pill(hdc, state, top, w, h);
         return;
     }
 
     fill_solid_rect(hdc, 0, top, w, h, color_from_u32(colors::NATIVE_HOME_BG));
-    let heading = if state.native_home_show_history {
-        "Petal History (0 Blink Renderers)"
-    } else if state.native_home_show_downloads {
+    let heading = if state.native_home_show_downloads {
         "Petal Downloads (0 Blink Renderers)"
     } else if state.native_home_show_bookmarks {
         "Petal Bookmarks (0 Blink Renderers)"
@@ -3585,7 +4265,6 @@ fn paint_native_home_cpu(hdc: HDC, state: &SharedWindowState) {
     };
     let branded = !state.native_home_show_bookmarks
         && !state.native_home_show_downloads
-        && !state.native_home_show_history
         && branding::paint_home_logo(hdc, w, h, top);
     let old_font = if state.ui_font.is_null() {
         ptr::null_mut()
@@ -3597,11 +4276,7 @@ fn paint_native_home_cpu(hdc: HDC, state: &SharedWindowState) {
         let sx = to_i32(scale_px_for_dpi(32, state.chrome_scale_dpi)).unwrap_or(32);
         let sy1 = top + to_i32(scale_px_for_dpi(24, state.chrome_scale_dpi)).unwrap_or(24);
         let sy2 = top + to_i32(scale_px_for_dpi(56, state.chrome_scale_dpi)).unwrap_or(56);
-        let right = if state.native_home_show_history {
-            w - to_i32(scale_px_for_dpi(160, state.chrome_scale_dpi)).unwrap_or(160)
-        } else {
-            w - sx
-        };
+        let right = w - sx;
         draw_text_line(
             hdc,
             heading,
@@ -3612,9 +4287,7 @@ fn paint_native_home_cpu(hdc: HDC, state: &SharedWindowState) {
             color_from_u32(colors::TEXT_PRIMARY),
         );
     }
-    if state.native_home_show_history {
-        paint_native_history_cpu(hdc, state, top, w, h);
-    } else if state.native_home_show_downloads {
+    if state.native_home_show_downloads {
         paint_native_downloads_cpu(hdc, state, top, w, h);
     } else {
         let summary_top = if branded { top + 156 } else { top + 64 };
@@ -3636,210 +4309,140 @@ fn paint_native_home_cpu(hdc: HDC, state: &SharedWindowState) {
         // SAFETY: Restoring previous font on `hdc`.
         unsafe { SelectObject(hdc, old_font) };
     }
+    paint_native_swipe_pill(hdc, state, top, w, h);
 }
 
-fn format_history_age(visited_at_secs: i64) -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_secs()).ok())
-        .unwrap_or(visited_at_secs);
-    let delta = (now - visited_at_secs).max(0);
-    if delta < 60 {
-        "Just now".to_owned()
-    } else if delta < 3_600 {
-        format!("{}m ago", delta / 60)
-    } else if delta < 86_400 {
-        format!("{}h ago", delta / 3_600)
-    } else {
-        format!("{}d ago", delta / 86_400)
-    }
-}
-
-fn paint_native_history_cpu(hdc: HDC, state: &SharedWindowState, top: i32, w: i32, h: i32) {
-    let chrome_w = state.chrome_width();
-    paint_history_controls(hdc, state, top, w, chrome_w);
-    paint_history_rows(hdc, state, top, w, h, chrome_w);
-}
-
-fn paint_history_controls(hdc: HDC, state: &SharedWindowState, top: i32, w: i32, chrome_w: u32) {
-    let scale = |v: u32| to_i32(scale_px_for_dpi(v, state.chrome_scale_dpi)).unwrap_or(0);
-    let chrome_top_logical = if state.is_fullscreen {
-        0
-    } else if state.show_bookmarks_bar {
-        CHROME_WITH_BOOKMARKS_HEIGHT_PX
-    } else {
-        CHROME_STRIP_HEIGHT_PX
-    };
-    let pad_x = scale(32);
-
-    if !state.history.is_empty() {
-        let cx1 = scale(chrome_w.saturating_sub(148));
-        let cx2 = scale(chrome_w.saturating_sub(32));
-        let cy1 = scale(22) + top;
-        let cy2 = scale(52) + top;
-        fill_solid_rect(
-            hdc,
-            cx1,
-            cy1,
-            cx2,
-            cy2,
-            color_from_u32(colors::BORDER_SUBTLE),
-        );
-        draw_text_line(
-            hdc,
-            "Clear History",
-            cx1 + scale(14),
-            cy1,
-            cx2 - scale(10),
-            cy2,
-            color_from_u32(colors::TEXT_PRIMARY),
-        );
-    }
-
-    let (bx1, by1, bx2, by2) = history_search_box_logical(chrome_w, chrome_top_logical);
-    let (sx1, sy1, sx2, sy2) = (scale(bx1), scale(by1), scale(bx2), scale(by2));
-    let border_color = if state.history_search_focused {
-        colors::OMNIBOX_BORDER_FOCUSED
-    } else {
-        colors::OMNIBOX_BORDER_UNFOCUSED
-    };
-    fill_solid_rect(hdc, sx1, sy1, sx2, sy2, color_from_u32(border_color));
-    fill_solid_rect(
-        hdc,
-        sx1 + 1,
-        sy1 + 1,
-        sx2 - 1,
-        sy2 - 1,
-        color_from_u32(colors::OMNIBOX_FILL),
-    );
-    if state.history_search_hwnd.is_null() {
-        let (text, color) = if state.native_home_search.is_empty() {
-            (
-                "Search history by title or URL...",
-                color_from_u32(colors::ICON_MUTED),
-            )
-        } else {
-            (
-                state.native_home_search.as_str(),
-                color_from_u32(colors::TEXT_PRIMARY),
-            )
-        };
-        draw_text_line(hdc, text, sx1 + scale(12), sy1, sx2 - scale(36), sy2, color);
-    }
-    if !state.native_home_search.is_empty() {
-        draw_text_line(
-            hdc,
-            "×",
-            sx2 - scale(24),
-            sy1,
-            sx2 - scale(6),
-            sy2,
-            color_from_u32(colors::TEXT_SECONDARY),
-        );
-    }
-
-    let query = state.native_home_search.trim();
-    let subtitle = if state.history.is_empty() {
-        if query.is_empty() {
-            "No browsing history recorded yet.".to_owned()
-        } else {
-            format!("No history matching \"{query}\"")
-        }
-    } else if query.is_empty() {
-        format!(
-            "{} visited page(s) — Click an entry to open",
-            state.history.len()
-        )
-    } else {
-        format!(
-            "{} match(es) for \"{query}\" — Click an entry to open",
-            state.history.len()
-        )
-    };
-    draw_text_line(
-        hdc,
-        &subtitle,
-        pad_x,
-        top + scale(106),
-        w - pad_x,
-        top + scale(134),
-        color_from_u32(colors::TEXT_SECONDARY),
-    );
-}
-
-fn paint_history_rows(
-    hdc: HDC,
-    state: &SharedWindowState,
-    top: i32,
-    w: i32,
-    h: i32,
-    chrome_w: u32,
+#[allow(clippy::cast_precision_loss)]
+fn draw_swipe_pill_pixels(
+    pixels: &mut [u8],
+    size_px: u32,
+    eased: f32,
+    alpha_t: f32,
+    is_back: bool,
+    armed: bool,
 ) {
-    let scale = |v: u32| to_i32(scale_px_for_dpi(v, state.chrome_scale_dpi)).unwrap_or(0);
-    let pad_x = scale(32);
-    let row_h = scale(52).max(1);
-    let mut row_y = top + scale(140);
-    let remove_x1 = scale(chrome_w.saturating_sub(60));
-    let remove_x2 = scale(chrome_w.saturating_sub(32));
-    for item in &state.history {
-        if row_y + row_h > h {
-            break;
+    let mut canvas = PixelCanvas::new(pixels, size_px, size_px);
+    canvas.clear(colors::NATIVE_HOME_BG);
+
+    let center = (size_px as f32) * 0.5;
+    let radius = if armed { 24.0 } else { 21.0 + 1.5 * eased };
+    let ring_color = if armed {
+        colors::WHITE
+    } else {
+        colors::ACCENT_INDIGO
+    };
+    let fill_color = if armed {
+        colors::ACCENT_INDIGO
+    } else {
+        colors::SURFACE_CARD
+    };
+    canvas.fill_circle(
+        center,
+        center,
+        radius + 1.5,
+        ring_color,
+        lerp_u8(0, 220, alpha_t),
+    );
+    canvas.fill_circle(center, center, radius, fill_color, lerp_u8(0, 245, alpha_t));
+
+    let chevron_color = if armed {
+        colors::WHITE
+    } else {
+        lerp_rgb(colors::NATIVE_HOME_BG, colors::TEXT_PRIMARY, alpha_t)
+    };
+    if is_back {
+        icons::draw_chevron_left(&mut canvas, center, center, chevron_color);
+    } else {
+        icons::draw_chevron_right(&mut canvas, center, center, chevron_color);
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn paint_native_swipe_pill(hdc: HDC, state: &SharedWindowState, top: i32, w: i32, h: i32) {
+    let now = Instant::now();
+    if !state.native_swipe.is_visible(now) {
+        return;
+    }
+    let size_px = 56_i32;
+    let progress = state
+        .native_swipe
+        .visual_progress
+        .value(now)
+        .clamp(0.0, 1.25);
+    let alpha_t = state.native_swipe.visual_alpha.value(now).clamp(0.0, 1.0);
+    let is_back = state.native_swipe.visual_dir < 0;
+    let armed = state.native_swipe.visual_armed || progress >= 1.0;
+
+    let eased = 1.0 - (1.0 - progress.min(1.0)).powf(2.2);
+    let over = (progress - 1.0).max(0.0);
+    let edge_inset = (-44.0 + eased * 66.0 + over * 24.0).round() as i32;
+    let dest_x = if is_back {
+        edge_inset
+    } else {
+        w - size_px - edge_inset
+    };
+    let dest_y = top + (h - top - size_px) / 2;
+    if dest_x + size_px <= 0 || dest_x >= w || dest_y + size_px <= top || dest_y >= h {
+        return;
+    }
+
+    // SAFETY: Creating a small transient 56x56 top-down DIB for anti-aliased pill compositing.
+    unsafe {
+        let mem_dc = CreateCompatibleDC(hdc);
+        if mem_dc.is_null() {
+            return;
         }
-        fill_solid_rect(
-            hdc,
-            pad_x,
-            row_y,
-            w - pad_x,
-            row_y + 1,
-            color_from_u32(colors::BORDER_SUBTLE),
-        );
-        let heading = if item.title.is_empty() {
-            &item.url
-        } else {
-            &item.title
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: u32::try_from(size_of::<BITMAPINFOHEADER>()).unwrap_or(40),
+                biWidth: size_px,
+                biHeight: -size_px,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [RGBQUAD {
+                rgbBlue: 0,
+                rgbGreen: 0,
+                rgbRed: 0,
+                rgbReserved: 0,
+            }],
         };
-        draw_text_line(
-            hdc,
-            heading,
-            pad_x,
-            row_y + scale(6),
-            remove_x1 - scale(8),
-            row_y + scale(28),
-            color_from_u32(colors::TEXT_PRIMARY),
+        let mut bits_ptr: *mut c_void = ptr::null_mut();
+        let bmp = CreateDIBSection(
+            mem_dc,
+            &raw const bmi,
+            DIB_RGB_COLORS,
+            &raw mut bits_ptr,
+            ptr::null_mut(),
+            0,
         );
-        let detail = format!(
-            "{}  ·  {}",
-            format_history_age(item.visited_at_secs),
-            item.url
-        );
-        if !state.small_font.is_null() {
-            // SAFETY: Switching to cached small font for URL/timestamp subtitle.
-            unsafe { SelectObject(hdc, state.small_font.cast()) };
+        if bmp.is_null() || bits_ptr.is_null() {
+            if !bmp.is_null() {
+                DeleteObject(bmp.cast());
+            }
+            DeleteDC(mem_dc);
+            return;
         }
-        draw_text_line(
-            hdc,
-            &detail,
-            pad_x,
-            row_y + scale(28),
-            remove_x1 - scale(8),
-            row_y + scale(48),
-            color_from_u32(colors::TEXT_SECONDARY),
-        );
-        if !state.ui_font.is_null() {
-            // SAFETY: Restoring cached UI font for entry titles and next rows.
-            unsafe { SelectObject(hdc, state.ui_font.cast()) };
-        }
-        draw_text_line(
-            hdc,
-            "×",
-            remove_x1 + scale(8),
-            row_y + scale(12),
-            remove_x2,
-            row_y + scale(38),
-            color_from_u32(colors::TEXT_SECONDARY),
-        );
-        row_y += row_h;
+        let old_bmp = SelectObject(mem_dc, bmp.cast());
+        let byte_len = (size_px as usize) * (size_px as usize) * 4;
+        let pixels = std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), byte_len);
+        draw_swipe_pill_pixels(pixels, size_px as u32, eased, alpha_t, is_back, armed);
+
+        GdiFlush();
+        BitBlt(hdc, dest_x, dest_y, size_px, size_px, mem_dc, 0, 0, SRCCOPY);
+        SelectObject(mem_dc, old_bmp);
+        DeleteObject(bmp.cast());
+        DeleteDC(mem_dc);
     }
 }
 
@@ -3863,9 +4466,19 @@ fn paint_native_downloads_cpu(hdc: HDC, state: &SharedWindowState, top: i32, w: 
     );
     let row_h = to_i32(scale_px_for_dpi(52, state.chrome_scale_dpi)).unwrap_or(52);
     let mut row_y = top + to_i32(scale_px_for_dpi(104, state.chrome_scale_dpi)).unwrap_or(104);
-    for item in &state.downloads {
+    for (idx, item) in state.downloads.iter().enumerate() {
         if row_y + row_h > h {
             break;
+        }
+        if state.native_list_hovered == Some(idx) {
+            fill_solid_rect(
+                hdc,
+                24,
+                row_y + 1,
+                w - 24,
+                row_y + row_h,
+                color_from_u32(colors::TAB_HOVER_FILL),
+            );
         }
         fill_solid_rect(
             hdc,
@@ -4246,8 +4859,14 @@ mod tests {
             win.handle_click_at(normal.x_px + 36, 16),
             Some(TabStripHit::MuteToggle(TabId::new(2)))
         );
+        let close_x = normal.x_px + normal.width_px - TAB_CLOSE_BUTTON_RIGHT_OFFSET_PX;
+        let close_y = TAB_ROW_HEIGHT_PX / 2;
         assert_eq!(
-            win.handle_click_at(normal.x_px + normal.width_px - 5, 16),
+            win.handle_click_at(normal.x_px + normal.width_px - 3, 4),
+            Some(TabStripHit::Tab(TabId::new(2)))
+        );
+        assert_eq!(
+            win.handle_click_at(close_x, close_y),
             Some(TabStripHit::CloseButton(TabId::new(2)))
         );
         assert_eq!(
@@ -4261,6 +4880,7 @@ mod tests {
             vec![
                 UiCommand::SelectTab(TabId::new(1)),
                 UiCommand::ToggleMute(TabId::new(2)),
+                UiCommand::SelectTab(TabId::new(2)),
                 UiCommand::CloseTab(TabId::new(2)),
                 UiCommand::NewTab,
             ]
@@ -4590,10 +5210,6 @@ mod tests {
             geom.bookmark_star_btn.center_x(),
             geom.bookmark_star_btn.center_y(),
         );
-        click(
-            geom.bookmarks_apps_btn.center_x(),
-            geom.bookmarks_apps_btn.center_y(),
-        );
         let chips = geom.bookmark_chips(&model.native_home.pinned_tiles);
         assert_eq!(chips.len(), 1);
         click(chips[0].rect.center_x(), chips[0].rect.center_y());
@@ -4605,7 +5221,6 @@ mod tests {
                 UiCommand::GoForward,
                 UiCommand::Reload(ReloadMode::Normal),
                 UiCommand::ToggleBookmark,
-                UiCommand::OpenBookmarks,
                 UiCommand::Navigate("https://petal.invalid/docs".to_owned()),
             ]
         );
@@ -4646,39 +5261,192 @@ mod tests {
         model.native_home.show_history_view = true;
         model.native_home.search_query = "rust".to_owned();
         model.native_home.history = vec![crate::HistoryViewItem {
-            title: "The Rust Programming Language".to_owned(),
-            url: "https://www.rust-lang.org/".to_owned(),
+            title: "Rust & Cargo Documentation".to_owned(),
+            url: "https://www.rust-lang.org/?a=1&b=2".to_owned(),
             visited_at_secs: 1_700_000_000,
+            favicon_rgba_16x16: Some(Box::new([0xFF_u8; FAVICON_RGBA_BYTES])),
         }];
         win.render(&model).expect("render history view");
+        unsafe {
+            windows_sys::Win32::Graphics::Gdi::UpdateWindow(win.hwnd);
+        }
         win.drain_commands();
 
+        let layout = history_view::compute_history_layout(&win.state.borrow(), 72);
+        let row = &layout.sections[0].rows[0];
+
         // Click on the history row -> Navigate to URL.
-        queue_click(win.hwnd, &win.state, 120, 72 + 156);
+        queue_click(
+            win.hwnd,
+            &win.state,
+            row.row_rect.x1 + 80,
+            row.row_rect.center_y(),
+        );
         assert_eq!(
             win.drain_commands(),
-            vec![UiCommand::Navigate("https://www.rust-lang.org/".to_owned())]
+            vec![UiCommand::Navigate(
+                "https://www.rust-lang.org/?a=1&b=2".to_owned()
+            )]
         );
 
-        // Click on the row's remove "×" button -> DeleteHistoryEntry.
-        queue_click(win.hwnd, &win.state, 960 - 44, 72 + 156);
+        // Click on the row's trailing delete "×" button -> DeleteHistoryEntry.
+        queue_click(
+            win.hwnd,
+            &win.state,
+            row.delete_btn.center_x(),
+            row.delete_btn.center_y(),
+        );
         assert_eq!(
             win.drain_commands(),
             vec![UiCommand::DeleteHistoryEntry(
-                "https://www.rust-lang.org/".to_owned()
+                "https://www.rust-lang.org/?a=1&b=2".to_owned()
             )]
         );
 
         // Click the search bar clear button -> SearchHistory("").
-        queue_click(win.hwnd, &win.state, 32 + 640 - 12, 72 + 80);
+        let search_clear = layout.search_clear_btn.expect("search clear visible");
+        queue_click(
+            win.hwnd,
+            &win.state,
+            search_clear.center_x(),
+            search_clear.center_y(),
+        );
         assert_eq!(
             win.drain_commands(),
             vec![UiCommand::SearchHistory(String::new())]
         );
 
-        // Click "Clear History" in the header -> ClearHistory.
-        queue_click(win.hwnd, &win.state, 960 - 60, 72 + 36);
+        // Click "Clear History" in the sticky header -> ClearHistory.
+        let clear_btn = layout.clear_btn.expect("clear history visible");
+        queue_click(
+            win.hwnd,
+            &win.state,
+            clear_btn.center_x(),
+            clear_btn.center_y(),
+        );
         assert_eq!(win.drain_commands(), vec![UiCommand::ClearHistory]);
+    }
+
+    #[test]
+    fn history_page_scrolls_and_empty_search_state_clears_query() {
+        let mut win = Win32ChromeWindow::new("Petal History Scroll Test", 1040, 640, false)
+            .expect("hidden Win32ChromeWindow should create cleanly");
+        let now = history_view::current_unix_secs();
+        let mut model = sample_model(false, true);
+        model.native_home.show_history_view = true;
+        model.native_home.history = (0..24)
+            .map(|i| crate::HistoryViewItem {
+                title: format!("Site & Page {i}"),
+                url: format!("https://site{i}.example/?x=1&y={i}"),
+                visited_at_secs: now - i64::from(i) * 14_400,
+                favicon_rgba_16x16: None,
+            })
+            .collect();
+        win.render(&model).expect("render scrollable history view");
+        win.drain_commands();
+
+        let wheel_down = usize::from((-120_i16).cast_unsigned()) << 16;
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                win.hwnd, 0x020A, wheel_down, 0,
+            );
+            windows_sys::Win32::Graphics::Gdi::UpdateWindow(win.hwnd);
+        }
+        let scrolled_y = win.state.borrow().history_scroll_y;
+        assert!(
+            scrolled_y > 0,
+            "WM_MOUSEWHEEL must advance history_scroll_y"
+        );
+
+        let layout = history_view::compute_history_layout(&win.state.borrow(), 72);
+        // Find a row comfortably visible in the scrolled viewport and click its delete button.
+        let target_row = layout
+            .sections
+            .iter()
+            .flat_map(|s| s.rows.iter())
+            .find(|r| {
+                r.row_rect.y1 >= layout.header_bottom_y + scrolled_y + 20
+                    && r.row_rect.y2 < 640 + scrolled_y
+            })
+            .expect("should find a visible scrolled history row");
+        queue_click(
+            win.hwnd,
+            &win.state,
+            target_row.delete_btn.center_x(),
+            target_row.delete_btn.center_y() - scrolled_y,
+        );
+        assert_eq!(
+            win.drain_commands(),
+            vec![UiCommand::DeleteHistoryEntry(
+                model.native_home.history[target_row.entry_index]
+                    .url
+                    .clone()
+            )]
+        );
+
+        // Render no-matches empty state and verify "Clear search" CTA clears query.
+        model.native_home.history.clear();
+        model.native_home.search_query = "unmatched-token".to_owned();
+        win.render(&model).expect("render empty search state");
+        unsafe {
+            windows_sys::Win32::Graphics::Gdi::UpdateWindow(win.hwnd);
+        }
+        win.drain_commands();
+        let empty_layout = history_view::compute_history_layout(&win.state.borrow(), 72);
+        let reset = empty_layout
+            .empty_clear_search_btn
+            .expect("empty search CTA visible");
+        queue_click(win.hwnd, &win.state, reset.center_x(), reset.center_y());
+        assert_eq!(
+            win.drain_commands(),
+            vec![UiCommand::SearchHistory(String::new())]
+        );
+    }
+
+    #[test]
+    fn draw_text_left_ellipsis_preserves_literal_ampersands_without_mnemonic_parsing() {
+        const DT_CALCRECT: u32 = 0x0000_0400;
+        const DT_NOPREFIX: u32 = 0x0000_0800;
+
+        assert_ne!(
+            DT_LEFT_ELLIPSIS & DT_NOPREFIX,
+            0,
+            "DT_LEFT_ELLIPSIS must include DT_NOPREFIX so '&' is never parsed as a mnemonic"
+        );
+
+        let measure_width = |text: &str| -> i32 {
+            let mut wide: Vec<u16> = text.encode_utf16().collect();
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 2000,
+                bottom: 40,
+            };
+            let len = i32::try_from(wide.len()).unwrap_or(i32::MAX);
+            unsafe {
+                let dc = CreateCompatibleDC(ptr::null_mut());
+                let font = create_segoe_font(-16);
+                let old = SelectObject(dc, font.cast());
+                DrawTextW(
+                    dc,
+                    wide.as_mut_ptr(),
+                    len,
+                    &raw mut rect,
+                    DT_LEFT_ELLIPSIS | DT_CALCRECT,
+                );
+                SelectObject(dc, old);
+                DeleteObject(font.cast());
+                DeleteDC(dc);
+            }
+            rect.right - rect.left
+        };
+
+        let with_amp = measure_width("Barnes & Noble — Books?a=1&b=2");
+        let without_amp = measure_width("Barnes  Noble — Books?a=1b=2");
+        assert!(
+            with_amp > without_amp,
+            "literal '&' glyphs must contribute pixel width ({with_amp} > {without_amp})"
+        );
     }
 
     #[test]
@@ -4895,5 +5663,56 @@ mod tests {
         assert_eq!(restored_rect.right, initial_rect.right);
         assert_eq!(restored_rect.bottom, initial_rect.bottom);
         assert_eq!(win.content_bounds_px(false).1, 72);
+    }
+
+    #[test]
+    fn win32_trackpad_hwheel_swipe_navigates_and_animates_on_native_surface() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+        let mut win = Win32ChromeWindow::new("Petal Swipe Test", 960, 640, false)
+            .expect("hidden Win32ChromeWindow should create cleanly");
+        let mut model = sample_model(false, true);
+        model.can_go_back = true;
+        model.can_go_forward = true;
+        win.render(&model).expect("render native home");
+        win.drain_commands();
+
+        let pack_delta =
+            |d: i16| -> WPARAM { usize::from(u16::from_ne_bytes(d.to_ne_bytes())) << 16 };
+
+        // 1. Small horizontal deltas engage visual swipe indicator without firing yet.
+        unsafe { SendMessageW(win.hwnd, WM_MOUSEHWHEEL, pack_delta(-80), 0) };
+        assert!(win.drain_commands().is_empty());
+        assert!(win.state.borrow().native_swipe.is_visible(Instant::now()));
+
+        // 2. Continuing past high-water distance commits GoBack immediately.
+        unsafe { SendMessageW(win.hwnd, WM_MOUSEHWHEEL, pack_delta(-180), 0) };
+        unsafe { SendMessageW(win.hwnd, WM_MOUSEHWHEEL, pack_delta(-180), 0) };
+        assert_eq!(win.drain_commands(), vec![UiCommand::GoBack]);
+
+        // 3. Leftover inertia events right after commit are ignored until gap elapses.
+        unsafe { SendMessageW(win.hwnd, WM_MOUSEHWHEEL, pack_delta(-120), 0) };
+        assert!(win.drain_commands().is_empty());
+
+        // 4. Idle timer release above threshold commits GoForward when swiping left (positive delta).
+        let now = Instant::now();
+        {
+            let mut st = win.state.borrow_mut();
+            st.native_swipe.clear_frames();
+            st.native_swipe.locked_until_idle = false;
+            st.native_swipe.last_event = None;
+            let (engaged, _) = st.native_swipe.feed_delta(240, true, true, true, now);
+            assert!(engaged);
+            assert_eq!(st.native_swipe.finish_idle(true, now), Some(true));
+        }
+
+        // 5. Swiping in a disabled direction is ignored.
+        model.can_go_back = false;
+        win.render(&model).expect("render without back history");
+        win.drain_commands();
+        win.state.borrow_mut().native_swipe.clear_frames();
+        win.state.borrow_mut().native_swipe.locked_until_idle = false;
+        unsafe { SendMessageW(win.hwnd, WM_MOUSEHWHEEL, pack_delta(-240), 0) };
+        assert!(win.drain_commands().is_empty());
     }
 }

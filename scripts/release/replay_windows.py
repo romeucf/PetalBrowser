@@ -191,6 +191,8 @@ class Trial:
             ], check=True, stdout=sys.stderr)
         env = dict(os.environ, LOCALAPPDATA=str(self.profile),
                    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=f"--proxy-server=127.0.0.1:{self.server.server_port}")
+        if not filtering:
+            env["PETAL_DISABLE_SHIELDS"] = "1"
         self.browser = subprocess.Popen([self.paths.browser], env=env, stdout=sys.stderr)
         self.hwnd = self.wait(lambda: self.find_window("PetalChromeWnd"), "finding native Home")
         self.edit = self.wait(lambda: user.FindWindowExW(self.hwnd, None, "Edit", None),
@@ -204,8 +206,6 @@ class Trial:
                 if self.urls:
                     self.chord(ord("T"))
                     self.wait(lambda: not self.address(), "opening a tab")
-                if filtering:
-                    self.chord(ord("B"), shift=True)
                 self.urls[tab] = http_fixture(action["url"])
                 self.active = tab
                 self.navigate(self.urls[tab])

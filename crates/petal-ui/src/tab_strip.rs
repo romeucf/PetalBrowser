@@ -21,6 +21,15 @@ const NEW_TAB_BUTTON_GAP_PX: u32 = 4;
 /// Height in pixels of the interactive tab row within the 72 px chrome strip.
 pub const TAB_ROW_HEIGHT_PX: u32 = 38;
 
+/// Minimum width in logical pixels of a normal tab slot that displays a close (`×`) button.
+pub const TAB_CLOSE_BUTTON_MIN_WIDTH_PX: u32 = 48;
+
+/// Horizontal offset in logical pixels from a normal tab slot's right edge to the close button center.
+pub const TAB_CLOSE_BUTTON_RIGHT_OFFSET_PX: u32 = 18;
+
+/// Radius in logical pixels of the circular tab close (`×`) button and its hit-test region.
+pub const TAB_CLOSE_BUTTON_RADIUS_PX: f32 = 8.5;
+
 /// Visible tab slot emitted by [`VirtualizedTabStrip::compute_layout`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VisibleTabSlot {
@@ -249,7 +258,7 @@ impl VisibleTabSlot {
         let id = self.tab_id;
         Some(if self.is_pinned && y < 12 && relative_x < 12 {
             TabStripHit::PinToggle(id)
-        } else if !self.is_pinned && self.width_px >= 48 && relative_x >= self.width_px - 26 {
+        } else if self.is_close_button_hit(relative_x, y) {
             TabStripHit::CloseButton(id)
         } else if !self.is_pinned
             && self.audio_state != AudioState::Silent
@@ -260,6 +269,17 @@ impl VisibleTabSlot {
         } else {
             TabStripHit::Tab(id)
         })
+    }
+
+    fn is_close_button_hit(self, relative_x: u32, y: u32) -> bool {
+        if self.is_pinned || self.width_px < TAB_CLOSE_BUTTON_MIN_WIDTH_PX {
+            return false;
+        }
+        let center_x = self.width_px - TAB_CLOSE_BUTTON_RIGHT_OFFSET_PX;
+        let dx = f64::from(relative_x) - f64::from(center_x);
+        let dy = f64::from(y) - f64::from(TAB_ROW_HEIGHT_PX) * 0.5;
+        let radius = f64::from(TAB_CLOSE_BUTTON_RADIUS_PX);
+        dx * dx + dy * dy <= radius * radius
     }
 }
 
@@ -540,8 +560,14 @@ mod tests {
             strip.hit_test(&layout, normal_slot.x_px + 54, 16),
             Some(TabStripHit::Tab(TabId::new(2)))
         );
+        let close_x = normal_slot.x_px + normal_slot.width_px - TAB_CLOSE_BUTTON_RIGHT_OFFSET_PX;
+        let close_y = TAB_ROW_HEIGHT_PX / 2;
         assert_eq!(
             strip.hit_test(&layout, normal_slot.x_px + normal_slot.width_px - 5, 16),
+            Some(TabStripHit::Tab(TabId::new(2)))
+        );
+        assert_eq!(
+            strip.hit_test(&layout, close_x, close_y),
             Some(TabStripHit::CloseButton(TabId::new(2)))
         );
 
@@ -556,5 +582,50 @@ mod tests {
         assert_eq!(strip.hit_test(&layout, 790, 16), None);
         // Below tab row returns None.
         assert_eq!(strip.hit_test(&layout, 50, 50), None);
+    }
+
+    #[test]
+    fn close_button_hitbox_matches_exact_circle_only() {
+        let tabs = vec![make_tab(1, false, None)];
+        let strip = VirtualizedTabStrip::new();
+        let layout = VirtualizedTabStrip::compute_layout(800, 0, &tabs, &[]);
+        let slot = layout.visible_tabs[0];
+        let cx = slot.x_px + slot.width_px - TAB_CLOSE_BUTTON_RIGHT_OFFSET_PX;
+        let cy = TAB_ROW_HEIGHT_PX / 2;
+
+        // Points inside the 8.5 px radius circle must hit CloseButton.
+        for (x, y) in [
+            (cx, cy),
+            (cx - 8, cy),
+            (cx + 8, cy),
+            (cx, cy - 8),
+            (cx, cy + 8),
+            (cx + 6, cy - 6), // 6^2 + 6^2 = 72 <= 72.25
+        ] {
+            assert_eq!(
+                strip.hit_test(&layout, x, y),
+                Some(TabStripHit::CloseButton(TabId::new(1))),
+                "expected ({x}, {y}) inside close circle ({cx}, {cy}) to hit CloseButton"
+            );
+        }
+
+        // Points outside the circle (including bounding-box corners and upper-right tab edge)
+        // must resolve to the tab body instead of closing the tab.
+        for (x, y) in [
+            (cx - 9, cy),
+            (cx + 9, cy),
+            (cx, cy - 9),
+            (cx, cy + 9),
+            (cx + 8, cy - 8), // bounding-box corner: 8^2 + 8^2 = 128 > 72.25
+            (cx - 7, cy + 5), // 7^2 + 5^2 = 74 > 72.25
+            (slot.x_px + slot.width_px - 3, 4),
+            (slot.x_px + slot.width_px - 1, TAB_ROW_HEIGHT_PX - 1),
+        ] {
+            assert_eq!(
+                strip.hit_test(&layout, x, y),
+                Some(TabStripHit::Tab(TabId::new(1))),
+                "expected ({x}, {y}) outside close circle ({cx}, {cy}) to hit Tab"
+            );
+        }
     }
 }

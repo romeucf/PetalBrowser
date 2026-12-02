@@ -4,28 +4,56 @@ mod import_page;
 mod reclaim;
 use petal_adblock::{AdblockEngine, parse_verifying_key_bytes};
 use petal_engine_webview2::ResourcePolicy;
+use std::cell::OnceCell;
 use std::rc::Rc;
 
-struct Shields(AdblockEngine);
-impl ResourcePolicy for Shields {
-    fn enabled(&self, document: &str) -> bool {
-        !document.is_empty() && !self.0.is_domain_allowlisted(document)
-    }
-    fn blocks(&self, url: &str, document: &str, kind: &str, method: &str) -> bool {
-        self.0
-            .check_canonical_subresource(url, document, kind, method)
-            .action
-            == petal_core::FilterAction::Block
-    }
+struct Shields {
+    profile: PathBuf,
+    engine: OnceCell<AdblockEngine>,
 }
+
 impl Shields {
-    fn load(profile: &std::path::Path) -> Result<Self> {
-        let key = parse_verifying_key_bytes(&std::fs::read(profile.join("filters.pub"))?)?;
-        let sig = std::fs::read(profile.join("filters.dat.sig"))?;
-        let engine = petal_engine_webview2::with_mapped_filter_bundle(
-            &profile.join("filters.dat"),
-            |data| AdblockEngine::from_verified_dat_bytes(data, &sig, &key),
-        )??;
+    const fn new(profile: PathBuf) -> Self {
+        Self {
+            profile,
+            engine: OnceCell::new(),
+        }
+    }
+
+    fn load_profile_bundle(
+        dat_path: &std::path::Path,
+        sig_path: &std::path::Path,
+        pub_path: &std::path::Path,
+    ) -> Result<AdblockEngine> {
+        let key = parse_verifying_key_bytes(&std::fs::read(pub_path)?)?;
+        let sig = std::fs::read(sig_path)?;
+        let engine = petal_engine_webview2::with_mapped_filter_bundle(dat_path, |data| {
+            AdblockEngine::from_verified_dat_bytes(data, &sig, &key)
+        })??;
+        Ok(engine)
+    }
+
+    fn load_builtin_engine() -> AdblockEngine {
+        AdblockEngine::from_builtin_bundle().unwrap_or_else(|err| {
+            eprintln!("petal-browser: built-in filter bundle failed to load: {err}");
+            AdblockEngine::empty()
+        })
+    }
+
+    fn load_engine(profile: &std::path::Path) -> AdblockEngine {
+        let custom_dat = profile.join("filters.dat");
+        let custom_sig = profile.join("filters.dat.sig");
+        let custom_pub = profile.join("filters.pub");
+        let engine = if custom_dat.is_file() && custom_sig.is_file() && custom_pub.is_file() {
+            Self::load_profile_bundle(&custom_dat, &custom_sig, &custom_pub).unwrap_or_else(|err| {
+                eprintln!(
+                    "petal-browser: custom filter bundle failed ({err}); falling back to built-in filters"
+                );
+                Self::load_builtin_engine()
+            })
+        } else {
+            Self::load_builtin_engine()
+        };
         match std::fs::read_to_string(profile.join("shields-allowlist.txt")) {
             Ok(list) => {
                 for domain in list.lines().map(str::trim).filter(|d| !d.is_empty()) {
@@ -33,9 +61,40 @@ impl Shields {
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+            Err(e) => eprintln!("petal-browser: failed reading shields-allowlist.txt: {e}"),
         }
-        Ok(Self(engine))
+        engine
+    }
+
+    fn engine(&self) -> &AdblockEngine {
+        self.engine.get_or_init(|| Self::load_engine(&self.profile))
+    }
+}
+
+impl ResourcePolicy for Shields {
+    fn enabled(&self, document: &str) -> bool {
+        !document.is_empty() && !self.engine().is_domain_allowlisted(document)
+    }
+
+    fn blocks(&self, url: &str, document: &str, kind: &str, method: &str) -> bool {
+        self.engine()
+            .check_canonical_subresource(url, document, kind, method)
+            .action
+            == petal_core::FilterAction::Block
+    }
+
+    fn cosmetic_css(&self, document: &str) -> Option<(String, bool)> {
+        let sheet = self.engine().cosmetic_stylesheet_for_url(document);
+        Some((sheet.css, sheet.generichide))
+    }
+
+    fn generic_cosmetic_css(
+        &self,
+        document: &str,
+        classes: &[String],
+        ids: &[String],
+    ) -> Option<String> {
+        self.engine().hidden_class_id_css(document, classes, ids)
     }
 }
 use petal_core::{
@@ -54,6 +113,7 @@ use petal_ui::{
     OmniboxPopupKind, PasswordPromptModel, SavedPasswordViewItem, TabStripItem, UiCommand,
     platform::win32::{
         DesktopChrome, dispatch_windows, pick_password_csv_file, pick_password_csv_save_file,
+        verify_windows_password,
     },
 };
 use std::time::Instant;
@@ -119,7 +179,6 @@ struct BrowserWindow {
     chrome: DesktopChrome,
     content_hwnd: isize,
     tabs: TabManager,
-    filtered: BTreeSet<TabId>,
     hidden: BTreeMap<TabId, Instant>,
     keep: BTreeSet<TabId>,
     scroll: BTreeMap<TabId, u32>,
@@ -140,7 +199,6 @@ impl BrowserWindow {
             chrome,
             content_hwnd,
             tabs: TabManager::new(),
-            filtered: BTreeSet::new(),
             hidden: BTreeMap::new(),
             keep: BTreeSet::new(),
             scroll: BTreeMap::new(),
@@ -214,7 +272,8 @@ struct Browser {
     selected_browser_index: Option<usize>,
     import_feedback: Option<ImportFeedback>,
     saved_passwords: Vec<SavedPasswordViewItem>,
-    reveal_passwords: bool,
+    unlocked_password_tabs: BTreeSet<TabId>,
+    revealed_password_tabs: BTreeSet<TabId>,
 }
 
 pub(super) fn run(initial_urls: &[String]) -> Result<()> {
@@ -228,8 +287,18 @@ pub(super) fn run(initial_urls: &[String]) -> Result<()> {
     let NativeSurfaceHandle::Win32Hwnd(hwnd) = chrome.window.surface_handle() else {
         return Err("Missing Win32 content HWND".into());
     };
-    let engine =
+    let mut engine =
         WebView2EngineAdapter::new(hwnd, profile.join("WebView2"), chrome.shortcut_sink())?;
+    let shields = if std::env::var_os("PETAL_DISABLE_SHIELDS")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        None
+    } else {
+        Some(Rc::new(Shields::new(profile.clone())))
+    };
+    if let Some(policy) = &shields {
+        engine.set_default_resource_policy(Some(Rc::clone(policy) as Rc<dyn ResourcePolicy>))?;
+    }
     let bookmarks = storage.list_bookmarks().unwrap_or_default();
     let history = storage
         .recent_history(200)
@@ -239,6 +308,7 @@ pub(super) fn run(initial_urls: &[String]) -> Result<()> {
             title: h.title,
             url: h.url,
             visited_at_secs: h.visited_at_secs,
+            favicon_rgba_16x16: None,
         })
         .collect();
     let downloads = storage
@@ -266,7 +336,7 @@ pub(super) fn run(initial_urls: &[String]) -> Result<()> {
         windows: vec![BrowserWindow::new(chrome, hwnd)],
         storage,
         profile,
-        shields: None,
+        shields,
         started: Instant::now(),
         trimmed: false,
         pressured: false,
@@ -282,7 +352,8 @@ pub(super) fn run(initial_urls: &[String]) -> Result<()> {
         selected_browser_index: None,
         import_feedback: None,
         saved_passwords: Vec::new(),
-        reveal_passwords: false,
+        unlocked_password_tabs: BTreeSet::new(),
+        revealed_password_tabs: BTreeSet::new(),
     };
     let _ = browser.refresh_saved_passwords();
     browser.seed_initial_tabs(0, initial_urls)?;
@@ -365,9 +436,6 @@ impl Browser {
         for id in tab_ids {
             let _ = self.engine.destroy_tab(id);
         }
-        if self.windows.iter().all(|w| w.filtered.is_empty()) {
-            self.shields = None;
-        }
         drop(closing);
     }
 
@@ -394,9 +462,6 @@ impl Browser {
             let target = &mut self.windows[new_target];
             if source.loading.remove(&id) {
                 target.loading.insert(id);
-            }
-            if source.filtered.remove(&id) {
-                target.filtered.insert(id);
             }
             if source.keep.remove(&id) {
                 target.keep.insert(id);
@@ -604,23 +669,15 @@ impl Browser {
         }
         Ok(())
     }
-    fn toggle_shields_in(&mut self, w_idx: usize, active: TabId) -> Result<()> {
-        if self.windows[w_idx].filtered.contains(&active) {
-            self.engine.set_resource_policy(active, None)?;
-            self.windows[w_idx].filtered.remove(&active);
-        } else {
-            if self.shields.is_none() {
-                self.shields = Some(Rc::new(Shields::load(&self.profile)?));
-            }
-            self.engine.set_resource_policy(
-                active,
-                self.shields.clone().map(|s| s as Rc<dyn ResourcePolicy>),
-            )?;
-            self.windows[w_idx].filtered.insert(active);
-        }
-        if self.windows.iter().all(|w| w.filtered.is_empty()) {
-            self.shields = None;
-        }
+    fn toggle_shields_in(&mut self, _w_idx: usize, active: TabId) -> Result<()> {
+        let policy = self
+            .shields
+            .get_or_insert_with(|| Rc::new(Shields::new(self.profile.clone())))
+            .clone();
+        self.engine
+            .set_default_resource_policy(Some(Rc::clone(&policy) as Rc<dyn ResourcePolicy>))?;
+        self.engine
+            .set_resource_policy(active, Some(policy as Rc<dyn ResourcePolicy>))?;
         Ok(())
     }
     fn resize_in(&mut self, w_idx: usize) -> Result<()> {
@@ -669,10 +726,18 @@ impl Browser {
             .storage
             .search_history(&self.history_query, 200)?
             .into_iter()
-            .map(|h| HistoryViewItem {
-                title: h.title,
-                url: h.url,
-                visited_at_secs: h.visited_at_secs,
+            .map(|h| {
+                let favicon_rgba_16x16 = self.site_favicons.get(&h.url).cloned().or_else(|| {
+                    self.host_favicons
+                        .get(&extract_host_from_url(&h.url))
+                        .cloned()
+                });
+                HistoryViewItem {
+                    title: h.title,
+                    url: h.url,
+                    visited_at_secs: h.visited_at_secs,
+                    favicon_rgba_16x16,
+                }
             })
             .collect();
         Ok(())
@@ -752,18 +817,22 @@ impl Browser {
         }
         let _ = self.refresh_saved_passwords();
     }
-    fn import_state_json(&self) -> String {
+    fn import_state_json_for_tab(&self, tab_id: TabId, unlocked_row_id: Option<i64>) -> String {
         let browsers: Vec<_> = self
             .detected_browsers
             .iter()
             .map(|b| b.item.clone())
             .collect();
+        let unlocked = self.unlocked_password_tabs.contains(&tab_id);
+        let reveal = unlocked && self.revealed_password_tabs.contains(&tab_id);
         import_page::serialize_import_state_json(
             &browsers,
             self.selected_browser_index,
             self.import_feedback.as_ref(),
             &self.saved_passwords,
-            self.reveal_passwords,
+            reveal,
+            unlocked,
+            unlocked.then_some(unlocked_row_id).flatten(),
         )
     }
     fn mount_import_page_if_needed(&mut self, id: TabId) -> Result<()> {
@@ -774,22 +843,41 @@ impl Browser {
         Ok(())
     }
     fn push_import_state_to_tab(&self, id: TabId) -> Result<()> {
+        self.push_import_state_to_tab_with_reveal(id, None)
+    }
+    fn push_import_state_to_tab_with_reveal(
+        &self,
+        id: TabId,
+        unlocked_row_id: Option<i64>,
+    ) -> Result<()> {
         if self.engine.is_internal_html_loaded(id) {
-            let json = self.import_state_json();
+            let json = self.import_state_json_for_tab(id, unlocked_row_id);
             self.engine.post_web_message_json(id, &json)?;
         }
         Ok(())
     }
     fn push_import_state_to_open_tabs(&self) {
-        let json = self.import_state_json();
         for win in &self.windows {
             for tab in win.tabs.tabs() {
                 if tab.target == NavigationTarget::NativeImportPasswords
                     && self.engine.is_internal_html_loaded(tab.id)
                 {
+                    let json = self.import_state_json_for_tab(tab.id, None);
                     let _ = self.engine.post_web_message_json(tab.id, &json);
                 }
             }
+        }
+    }
+    fn ensure_tab_passwords_unlocked(&mut self, w_idx: usize, id: TabId) -> bool {
+        if self.unlocked_password_tabs.contains(&id) {
+            return true;
+        }
+        let owner_hwnd = self.windows[w_idx].chrome.window.parent_hwnd();
+        if verify_windows_password(owner_hwnd) {
+            self.unlocked_password_tabs.insert(id);
+            true
+        } else {
+            false
         }
     }
     fn reload_active_tab_in(
@@ -847,9 +935,20 @@ impl Browser {
                 self.run_export_to_csv(w_idx)?;
                 self.push_import_state_to_open_tabs();
             }
+            import_page::ImportWebAction::UnlockPasswords { row_id } => {
+                if self.ensure_tab_passwords_unlocked(w_idx, id) {
+                    self.push_import_state_to_tab_with_reveal(id, row_id)?;
+                } else {
+                    self.push_import_state_to_tab(id)?;
+                }
+            }
             import_page::ImportWebAction::ToggleReveal => {
-                self.reveal_passwords = !self.reveal_passwords;
-                self.push_import_state_to_open_tabs();
+                if self.revealed_password_tabs.contains(&id) {
+                    self.revealed_password_tabs.remove(&id);
+                } else if self.ensure_tab_passwords_unlocked(w_idx, id) {
+                    self.revealed_password_tabs.insert(id);
+                }
+                self.push_import_state_to_tab(id)?;
             }
             import_page::ImportWebAction::DeletePassword(pw_id) => {
                 self.storage
@@ -1208,7 +1307,14 @@ impl Browser {
                 });
             }
             UiCommand::ToggleShowPasswords => {
-                self.reveal_passwords = !self.reveal_passwords;
+                if self.revealed_password_tabs.contains(&active) {
+                    self.revealed_password_tabs.remove(&active);
+                } else if self.ensure_tab_passwords_unlocked(w_idx, active) {
+                    self.revealed_password_tabs.insert(active);
+                }
+                if self.engine.is_internal_html_loaded(active) {
+                    self.push_import_state_to_tab(active)?;
+                }
             }
             UiCommand::SaveCapturedPassword {
                 origin_url,
@@ -1495,11 +1601,12 @@ impl Browser {
 
     fn close_tab_in(&mut self, w_idx: usize, id: TabId) -> Result<bool> {
         self.engine.destroy_tab(id)?;
+        self.unlocked_password_tabs.remove(&id);
+        self.revealed_password_tabs.remove(&id);
         let empty = {
             let win = &mut self.windows[w_idx];
             win.tabs.close_tab(id, timestamp())?;
             win.loading.remove(&id);
-            win.filtered.remove(&id);
             win.icons.remove(&id);
             win.hidden.remove(&id);
             win.keep.remove(&id);
@@ -1517,9 +1624,6 @@ impl Browser {
             }
             win.tabs.tabs().is_empty()
         };
-        if self.windows.iter().all(|w| w.filtered.is_empty()) {
-            self.shields = None;
-        }
         if empty {
             return Ok(true);
         }
@@ -1828,21 +1932,25 @@ impl Browser {
             } => {
                 self.handle_credential_submitted(tab, &origin_url, username, password);
             }
+            PageEvent::SwipeNavigate { tab, forward } => {
+                self.engine.mark_swipe_entrance(tab, forward);
+                let navigated = if forward {
+                    self.engine.go_forward(tab)?
+                } else {
+                    self.engine.go_back(tab)?
+                };
+                if !navigated {
+                    self.engine.clear_swipe_entrance(tab);
+                } else if let Some(w_idx) = self.window_index_for_tab(tab) {
+                    self.windows[w_idx].chrome.window.trigger_nav_pulse(forward);
+                }
+            }
             PageEvent::Favicon(id, icon) => {
                 let Some(w_idx) = self.window_index_for_tab(id) else {
                     return Ok(());
                 };
                 let win = &mut self.windows[w_idx];
-                win.filtered.remove(&id);
-                if self.windows.iter().all(|w| w.filtered.is_empty()) {
-                    self.shields = None;
-                }
-                let win = &mut self.windows[w_idx];
                 win.icons.remove(&id);
-                win.hidden.remove(&id);
-                win.keep.remove(&id);
-                win.scroll.remove(&id);
-                win.restore_scroll.remove(&id);
                 if let Some(pixels) = icon.filter(|_| win.tabs.get_tab(id).is_some()) {
                     if let Some(tab) = win.tabs.get_tab(id)
                         && let NavigationTarget::Url(url) = &tab.target
@@ -1934,7 +2042,22 @@ impl Browser {
         native_home.show_import_passwords_view = false;
         if native_home.show_history_view {
             native_home.search_query.clone_from(&self.history_query);
-            native_home.history.clone_from(&self.history);
+            native_home.history = self
+                .history
+                .iter()
+                .map(|item| {
+                    let mut hydrated = item.clone();
+                    if hydrated.favicon_rgba_16x16.is_none() {
+                        hydrated.favicon_rgba_16x16 =
+                            self.site_favicons.get(&item.url).cloned().or_else(|| {
+                                self.host_favicons
+                                    .get(&petal_core::extract_host_from_url(&item.url))
+                                    .cloned()
+                            });
+                    }
+                    hydrated
+                })
+                .collect();
         }
         native_home.downloads.clone_from(&self.downloads);
         let showing_native_home = is_gdi_native_surface(&active.target);
@@ -1955,7 +2078,7 @@ impl Browser {
             can_go_back: state.can_go_back,
             can_go_forward: state.can_go_forward,
             is_loading: win.loading.contains(&active.id),
-            shields_active: win.filtered.contains(&active.id),
+            shields_active: self.shields.is_some(),
             current_url_bookmarked,
             show_bookmarks_bar: win.show_bookmarks_bar,
             showing_native_home,
@@ -1984,7 +2107,9 @@ impl Browser {
 
 #[cfg(test)]
 mod tests {
-    use super::{clean_site_host, inline_url_candidate};
+    use super::{Shields, clean_site_host, inline_url_candidate};
+    use petal_engine_webview2::ResourcePolicy;
+    use std::path::PathBuf;
 
     #[test]
     fn inline_url_prediction_strips_scheme_and_www() {
@@ -2005,5 +2130,51 @@ mod tests {
             inline_url_candidate("youtube.com", "https://www.youtube.com/"),
             None
         );
+    }
+
+    #[test]
+    fn shields_lazy_loads_builtin_bundle_and_falls_back_on_corrupt_profile_files() {
+        let dir =
+            std::env::temp_dir().join(format!("petal_browser_shields_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp profile dir");
+
+        // 1. Fresh profile with no filters.dat uses built-in signed bundle lazily.
+        let shields = Shields::new(dir.clone());
+        assert!(
+            shields.engine.get().is_none(),
+            "must stay lazy at idle startup"
+        );
+        assert!(shields.enabled("https://www.example.com/article"));
+        assert!(shields.blocks(
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+            "https://www.example.com/article",
+            "script",
+            "GET",
+        ));
+        assert!(!shields.blocks(
+            "https://en.wikipedia.org/static/images/icons/wikipedia.png",
+            "https://en.wikipedia.org/wiki/Rust",
+            "image",
+            "GET",
+        ));
+        let (yt_css, _) = shields
+            .cosmetic_css("https://www.youtube.com/watch?v=123")
+            .expect("cosmetic css");
+        assert!(!yt_css.is_empty());
+
+        // 2. Corrupt custom filters.dat in profile falls back cleanly to built-in bundle.
+        std::fs::write(dir.join("filters.dat"), b"corrupted").expect("write corrupt dat");
+        std::fs::write(dir.join("filters.dat.sig"), b"corrupted").expect("write corrupt sig");
+        std::fs::write(dir.join("filters.pub"), b"corrupted").expect("write corrupt pub");
+        let fallback_shields = Shields::new(PathBuf::from(&dir));
+        assert!(fallback_shields.blocks(
+            "https://googleads.g.doubleclick.net/pagead/ads",
+            "https://www.example.com/",
+            "subdocument",
+            "GET",
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

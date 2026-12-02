@@ -16,7 +16,10 @@ pub use bundle::{
     encode_hex, generate_signing_key, load_and_verify_dat_files, parse_signing_key_bytes,
     parse_verifying_key_bytes, sign_dat_bytes, verify_dat_signature, write_signed_bundle,
 };
-pub use engine::{AdblockDecision, AdblockEngine, AdblockStats};
+pub use engine::{
+    AdblockDecision, AdblockEngine, AdblockStats, BUILTIN_DEFAULT_DAT, BUILTIN_DEFAULT_PUB,
+    BUILTIN_DEFAULT_SIG, CosmeticStylesheet,
+};
 use petal_core::{FilterAction, FilterEngine, FilterRequest};
 pub use shields::{ShieldExemptionSet, normalize_domain};
 

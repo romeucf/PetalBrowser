@@ -1,6 +1,8 @@
 //! Thread-safe `adblock::Engine` wrapper with `Ed25519`-verified `.dat` loading
 //! and O(1) first-party shield exemptions.
 
+use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -13,9 +15,28 @@ use petal_core::{FilterAction, FilterEngine, FilterRequest};
 use crate::FLATBUFFERS_MMAP_BUDGET_BYTES;
 use crate::bundle::{
     AdblockError, CompileOptions, FilterListInput, compile_filter_lists,
-    load_and_verify_prefixed_dat_files, verify_dat_signature,
+    load_and_verify_prefixed_dat_files, parse_verifying_key_bytes, verify_dat_signature,
 };
 use crate::shields::ShieldExemptionSet;
+
+/// Precompiled `FlatBuffers` `.dat` payload for Petal's built-in default filter bundle
+/// (`EasyList`, `EasyPrivacy`, Peter Lowe's list, and uBlock core/privacy/quick-fixes).
+pub const BUILTIN_DEFAULT_DAT: &[u8] = include_bytes!("../assets/default.dat");
+
+/// 80-byte `Ed25519` detached signature envelope for [`BUILTIN_DEFAULT_DAT`].
+pub const BUILTIN_DEFAULT_SIG: &[u8] = include_bytes!("../assets/default.dat.sig");
+
+/// Hex-encoded 32-byte `Ed25519` public verifying key for [`BUILTIN_DEFAULT_SIG`].
+pub const BUILTIN_DEFAULT_PUB: &[u8] = include_bytes!("../assets/default.pub");
+
+/// Domain-scoped cosmetic stylesheet and generic-hide state for a top-level document URL.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CosmeticStylesheet {
+    /// CSS rules ready to inject into a `<style>` element (empty when nothing applies).
+    pub css: String,
+    /// When `true`, generic class/ID cosmetic rules must not be applied to this document.
+    pub generichide: bool,
+}
 
 /// Detailed evaluation decision produced by [`AdblockEngine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +130,14 @@ impl AdblockEngine {
             blocked_count: AtomicU64::new(0),
             exempted_count: AtomicU64::new(0),
         }
+    }
+
+    /// Verifies and loads Petal's built-in default filter bundle (`EasyList`, `EasyPrivacy`,
+    /// Peter Lowe's list, and uBlock core/privacy/quick-fixes) with strict `Ed25519`
+    /// verification and zero network fetches.
+    pub fn from_builtin_bundle() -> Result<Self, AdblockError> {
+        let verifying_key = parse_verifying_key_bytes(BUILTIN_DEFAULT_PUB)?;
+        Self::from_verified_dat_bytes(BUILTIN_DEFAULT_DAT, BUILTIN_DEFAULT_SIG, &verifying_key)
     }
 
     /// Compiles filter lists directly into an active [`AdblockEngine`].
@@ -265,7 +294,7 @@ impl AdblockEngine {
     }
 
     /// Match a subresource whose source and destination have already been canonicalized
-    /// by the browser. The caller scopes the hook to shield-enabled first-party documents.
+    /// by the browser. Honors O(1) per-site shield exemptions and normalizes mixed-case hosts.
     pub fn check_canonical_subresource(
         &self,
         url: &str,
@@ -278,17 +307,90 @@ impl AdblockEngine {
             List.parse_domain_name(host)
                 .map_or(host, |name| name.root().unwrap_or_else(|| name.suffix()))
         }
-        let host = crate::shields::extract_host_slice(url);
-        let source = crate::shields::extract_host_slice(document);
+        fn lower_ascii(input: &str) -> Cow<'_, str> {
+            if input.bytes().any(|b| b.is_ascii_uppercase()) {
+                Cow::Owned(input.to_ascii_lowercase())
+            } else {
+                Cow::Borrowed(input)
+            }
+        }
         self.total_checks.fetch_add(1, Ordering::Relaxed);
+        if self.has_exemptions.load(Ordering::Acquire) {
+            let guard = self
+                .shields
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_request_exempt(url, document, kind) {
+                self.exempted_count.fetch_add(1, Ordering::Relaxed);
+                return AdblockDecision::exempted();
+            }
+        }
+        let canonical_url: Cow<'_, str> = if let Some((scheme, rest)) = url.split_once("://")
+            && scheme.bytes().any(|b| b.is_ascii_uppercase())
+        {
+            let mut lower = String::with_capacity(url.len());
+            lower.push_str(&scheme.to_ascii_lowercase());
+            lower.push_str("://");
+            lower.push_str(rest);
+            Cow::Owned(lower)
+        } else {
+            Cow::Borrowed(url)
+        };
+        let host = lower_ascii(crate::shields::extract_host_slice(&canonical_url));
+        let source = lower_ascii(crate::shields::extract_host_slice(document));
+        let third_party = source.is_empty() || site(&host) != site(&source);
         self.evaluate(&Request::preparsed(
-            url,
-            host,
-            source,
+            &canonical_url,
+            &host,
+            &source,
             kind,
-            site(host) != site(source),
+            third_party,
             method,
         ))
+    }
+
+    /// Computes domain-specific cosmetic hiding CSS rules and `$generichide` state for `url`.
+    ///
+    /// Returns an empty stylesheet with `generichide: true` when the document domain is
+    /// covered by a first-party shield exemption.
+    pub fn cosmetic_stylesheet_for_url(&self, url: &str) -> CosmeticStylesheet {
+        if url.is_empty() || self.is_domain_allowlisted(url) {
+            return CosmeticStylesheet {
+                css: String::new(),
+                generichide: true,
+            };
+        }
+        let resources = self.engine.url_cosmetic_resources(url);
+        let css = format_hide_selectors_css(resources.hide_selectors.iter().map(String::as_str));
+        CosmeticStylesheet {
+            css,
+            generichide: resources.generichide,
+        }
+    }
+
+    /// Computes generic cosmetic hiding CSS for the given DOM `classes` and `ids` on
+    /// `document_url`, honoring both shield exemptions and `$generichide` / `#@#` exceptions.
+    pub fn hidden_class_id_css(
+        &self,
+        document_url: &str,
+        classes: &[String],
+        ids: &[String],
+    ) -> Option<String> {
+        if document_url.is_empty()
+            || (classes.is_empty() && ids.is_empty())
+            || self.is_domain_allowlisted(document_url)
+        {
+            return None;
+        }
+        let resources = self.engine.url_cosmetic_resources(document_url);
+        if resources.generichide {
+            return None;
+        }
+        let selectors = self
+            .engine
+            .hidden_class_id_selectors(classes, ids, &resources.exceptions);
+        let css = format_hide_selectors_css(selectors.iter().map(String::as_str));
+        (!css.is_empty()).then_some(css)
     }
 
     fn evaluate(&self, request: &Request) -> AdblockDecision {
@@ -343,4 +445,25 @@ impl FilterEngine for AdblockEngine {
     fn mapped_bytes(&self) -> usize {
         self.dat_bytes_len
     }
+}
+
+fn is_safe_css_selector(selector: &str) -> bool {
+    let trimmed = selector.trim();
+    !trimmed.is_empty()
+        && !trimmed.contains('{')
+        && !trimmed.contains('}')
+        && !trimmed.contains('\n')
+        && !trimmed.contains('\r')
+        && !trimmed.to_ascii_lowercase().contains("</style")
+}
+
+fn format_hide_selectors_css<'a>(selectors: impl IntoIterator<Item = &'a str>) -> String {
+    let mut css = String::new();
+    for selector in selectors {
+        let trimmed = selector.trim();
+        if is_safe_css_selector(trimmed) {
+            let _ = writeln!(css, "{trimmed}{{display:none!important;}}");
+        }
+    }
+    css
 }

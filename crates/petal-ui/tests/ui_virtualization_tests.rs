@@ -643,8 +643,15 @@ fn windows_11_win32_smoke_validation() {
         win.handle_click_at(normal_slot.x_px + 48, 16),
         Some(TabStripHit::Tab(TabId::new(2)))
     );
+    let close_x = normal_slot.x_px + normal_slot.width_px
+        - petal_ui::tab_strip::TAB_CLOSE_BUTTON_RIGHT_OFFSET_PX;
+    let close_y = petal_ui::tab_strip::TAB_ROW_HEIGHT_PX / 2;
     assert_eq!(
-        win.handle_click_at(normal_slot.x_px + normal_slot.width_px - 6, 16),
+        win.handle_click_at(normal_slot.x_px + normal_slot.width_px - 3, 4),
+        Some(TabStripHit::Tab(TabId::new(2)))
+    );
+    assert_eq!(
+        win.handle_click_at(close_x, close_y),
         Some(TabStripHit::CloseButton(TabId::new(2)))
     );
     assert_eq!(
@@ -659,6 +666,7 @@ fn windows_11_win32_smoke_validation() {
             UiCommand::SelectTab(TabId::new(1)),
             UiCommand::ToggleGroupCollapse(group_id),
             UiCommand::ToggleMute(TabId::new(2)),
+            UiCommand::SelectTab(TabId::new(2)),
             UiCommand::SelectTab(TabId::new(2)),
             UiCommand::CloseTab(TabId::new(2)),
             UiCommand::NewTab,

@@ -11,7 +11,88 @@
   <div class="backdrop" aria-hidden="true"></div>
 
   <main class="shell">
-    <!-- 0. Export Passwords Hero -->
+    <!-- 1. Saved Passwords Vault -->
+    <section class="vault reveal-stagger" aria-label="Saved passwords vault">
+      <div class="vault__toolbar">
+        <div class="vault__title-group">
+          <h2 class="vault__title">Saved Passwords</h2>
+          <span class="count-pill" id="saved-count-pill">0</span>
+        </div>
+
+        <div class="vault__controls">
+          <div class="search-box">
+            <svg class="search-box__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="7"/>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+            </svg>
+            <input
+              type="search"
+              id="vault-search"
+              class="search-box__input"
+              placeholder="Search sites or usernames (/)"
+              aria-label="Search saved passwords"
+              autocomplete="off"
+              spellcheck="false"
+            >
+            <button type="button" id="btn-clear-search" class="search-box__clear" aria-label="Clear search" hidden>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <line x1="18" y1="6" x2="6" y2="18"/>
+                <line x1="6" y1="6" x2="18" y2="18"/>
+              </svg>
+            </button>
+          </div>
+
+          <button type="button" class="btn btn--ghost" id="btn-toggle-reveal" aria-pressed="false">
+            <svg id="reveal-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2 12s3.8-7 10-7 10 7 10 7-3.8 7-10 7S2 12 2 12z"/>
+              <circle cx="12" cy="12" r="3"/>
+            </svg>
+            <span id="reveal-label">Show passwords</span>
+          </button>
+
+          <button type="button" class="btn btn--danger-ghost" id="btn-clear-all" hidden>
+            Clear all
+          </button>
+
+          <div class="clear-confirm" id="clear-confirm-group" hidden>
+            <button type="button" class="btn btn--danger-solid" id="btn-confirm-clear">
+              Confirm clear
+            </button>
+            <button type="button" class="btn btn--ghost" id="btn-cancel-clear">
+              Cancel
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div id="source-filters" class="source-filters" role="group" aria-label="Filter by import source" hidden></div>
+
+      <div id="vault-columns" class="vault__columns" aria-hidden="true" hidden>
+        <span>Site</span>
+        <span>Username</span>
+        <span>Password</span>
+        <span>Source</span>
+        <span></span>
+      </div>
+
+      <ul id="vault-list" class="vault__list" aria-label="Saved password entries"></ul>
+
+      <div id="vault-empty" class="vault__empty" hidden>
+        <div class="vault__empty-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="4" y="11" width="16" height="10" rx="2"/>
+            <path d="M8 11V7a4 4 0 0 1 8 0v4"/>
+          </svg>
+        </div>
+        <p class="vault__empty-title" id="vault-empty-title">No saved passwords in Petal yet</p>
+        <p class="vault__empty-text" id="vault-empty-text">
+          Import a CSV export below or sign in on any website to save passwords into Petal.
+        </p>
+        <button type="button" class="btn btn--ghost" id="btn-reset-filters" hidden>Clear search &amp; filters</button>
+      </div>
+    </section>
+
+    <!-- 2. Export Passwords Hero -->
     <section class="hero hero--export reveal-stagger" aria-label="Export passwords">
       <h1 class="hero__title">Export passwords</h1>
       <p class="hero__subtitle">
@@ -138,87 +219,6 @@
         </div>
       </aside>
     </section>
-
-    <!-- 3. Saved Logins Vault -->
-    <section class="vault reveal-stagger" aria-label="Saved logins vault">
-      <div class="vault__toolbar">
-        <div class="vault__title-group">
-          <h2 class="vault__title">Saved Logins</h2>
-          <span class="count-pill" id="saved-count-pill">0</span>
-        </div>
-
-        <div class="vault__controls">
-          <div class="search-box">
-            <svg class="search-box__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <circle cx="11" cy="11" r="7"/>
-              <line x1="21" y1="21" x2="16.65" y2="16.65"/>
-            </svg>
-            <input
-              type="search"
-              id="vault-search"
-              class="search-box__input"
-              placeholder="Search sites or usernames (/)"
-              aria-label="Search saved logins"
-              autocomplete="off"
-              spellcheck="false"
-            >
-            <button type="button" id="btn-clear-search" class="search-box__clear" aria-label="Clear search" hidden>
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-                <line x1="18" y1="6" x2="6" y2="18"/>
-                <line x1="6" y1="6" x2="18" y2="18"/>
-              </svg>
-            </button>
-          </div>
-
-          <button type="button" class="btn btn--ghost" id="btn-toggle-reveal" aria-pressed="false">
-            <svg id="reveal-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M2 12s3.8-7 10-7 10 7 10 7-3.8 7-10 7S2 12 2 12z"/>
-              <circle cx="12" cy="12" r="3"/>
-            </svg>
-            <span id="reveal-label">Show passwords</span>
-          </button>
-
-          <button type="button" class="btn btn--danger-ghost" id="btn-clear-all" hidden>
-            Clear all
-          </button>
-
-          <div class="clear-confirm" id="clear-confirm-group" hidden>
-            <button type="button" class="btn btn--danger-solid" id="btn-confirm-clear">
-              Confirm clear
-            </button>
-            <button type="button" class="btn btn--ghost" id="btn-cancel-clear">
-              Cancel
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <div id="source-filters" class="source-filters" role="group" aria-label="Filter by import source" hidden></div>
-
-      <div id="vault-columns" class="vault__columns" aria-hidden="true" hidden>
-        <span>Site</span>
-        <span>Username</span>
-        <span>Password</span>
-        <span>Source</span>
-        <span></span>
-      </div>
-
-      <ul id="vault-list" class="vault__list" aria-label="Saved login entries"></ul>
-
-      <div id="vault-empty" class="vault__empty" hidden>
-        <div class="vault__empty-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="4" y="11" width="16" height="10" rx="2"/>
-            <path d="M8 11V7a4 4 0 0 1 8 0v4"/>
-          </svg>
-        </div>
-        <p class="vault__empty-title" id="vault-empty-title">No saved logins in Petal yet</p>
-        <p class="vault__empty-text" id="vault-empty-text">
-          Choose one of your installed browsers above or import a CSV export to bring your accounts into Petal.
-        </p>
-        <button type="button" class="btn btn--ghost" id="btn-reset-filters" hidden>Clear search &amp; filters</button>
-      </div>
-    </section>
   </main>
 
   <script>
@@ -234,6 +234,7 @@
         selectedBrowserIndex: null,
         importFeedback: null,
         savedPasswords: [],
+        passwordsUnlocked: false,
         revealPasswords: false,
         searchQuery: '',
         sourceFilter: 'all',
@@ -280,6 +281,78 @@
       };
 
       const SITE_HUES = ['#6E7BF2', '#10B981', '#F59E0B', '#EC4899', '#38BDF8', '#A78BFA'];
+      const reducedMotionQuery = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+      const exitTokens = new WeakMap();
+      let vaultRenderedOnce = false;
+      let toastTimer = null;
+
+      const toastEl = document.createElement('div');
+      toastEl.className = 'toast';
+      toastEl.setAttribute('role', 'status');
+      toastEl.setAttribute('aria-live', 'polite');
+      document.body.appendChild(toastEl);
+
+      function prefersReducedMotion() {
+        return Boolean(reducedMotionQuery && reducedMotionQuery.matches);
+      }
+
+      function showToast(message) {
+        if (!message) return;
+        toastEl.textContent = message;
+        toastEl.classList.add('is-visible');
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => {
+          toastEl.classList.remove('is-visible');
+          toastTimer = null;
+        }, 1600);
+      }
+
+      function showAnimated(node) {
+        if (!node) return;
+        const pending = exitTokens.get(node);
+        if (pending) {
+          clearTimeout(pending.timer);
+          exitTokens.delete(node);
+        }
+        node.classList.remove('is-exiting');
+        node.hidden = false;
+      }
+
+      function hideAnimated(node, durationMs = 150, onHidden) {
+        if (!node) return;
+        if (node.hidden) {
+          if (onHidden) onHidden();
+          return;
+        }
+        const pending = exitTokens.get(node);
+        if (pending) {
+          clearTimeout(pending.timer);
+          exitTokens.delete(node);
+        }
+        if (prefersReducedMotion()) {
+          node.classList.remove('is-exiting');
+          node.hidden = true;
+          if (onHidden) onHidden();
+          return;
+        }
+        const token = { done: false, timer: 0 };
+        const finish = () => {
+          if (token.done) return;
+          token.done = true;
+          clearTimeout(token.timer);
+          if (exitTokens.get(node) === token) {
+            exitTokens.delete(node);
+          }
+          node.classList.remove('is-exiting');
+          node.hidden = true;
+          if (onHidden) onHidden();
+        };
+        node.classList.add('is-exiting');
+        node.addEventListener('animationend', finish, { once: true });
+        node.addEventListener('transitionend', finish, { once: true });
+        token.timer = setTimeout(finish, durationMs + 40);
+        exitTokens.set(node, token);
+      }
 
       function postToHost(payload) {
         if (hasWebViewBridge) {
@@ -309,6 +382,10 @@
         switch (kind) {
           case 'chrome':
             return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="-10 -10 276 276"><defs><linearGradient id="ch-a" x1="145" x2="34" y1="253" y2="61" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#1e8e3e"/><stop offset="1" stop-color="#34a853"/></linearGradient><linearGradient id="ch-b" x1="111" x2="222" y1="254" y2="62" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#fcc934"/><stop offset="1" stop-color="#fbbc04"/></linearGradient><linearGradient id="ch-c" x1="17" x2="239" y1="80" y2="80" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#d93025"/><stop offset="1" stop-color="#ea4335"/></linearGradient></defs><circle cx="128" cy="128" r="64" fill="#fff"/><path fill="url(#ch-a)" d="M96 183.4A63.7 63.7 0 0 1 72.6 160L17.2 64A128 128 0 0 0 128 256l55.4-96A64 64 0 0 1 96 183.4Z"/><path fill="url(#ch-b)" d="M192 128a63.7 63.7 0 0 1-8.6 32L128 256A128 128 0 0 0 238.9 64h-111a64 64 0 0 1 64 64Z"/><circle cx="128" cy="128" r="52" fill="#1a73e8"/><path fill="url(#ch-c)" d="M96 72.6a63.7 63.7 0 0 1 32-8.6h110.8a128 128 0 0 0-221.7 0l55.5 96A64 64 0 0 1 96 72.6Z"/></svg>';
+          case 'chromium':
+            return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="-10 -10 276 276"><circle cx="128" cy="128" r="64" fill="#fff"/><path fill="#4b8bf5" d="M96 183.4A63.7 63.7 0 0 1 72.6 160L17.2 64A128 128 0 0 0 128 256l55.4-96A64 64 0 0 1 96 183.4Z"/><path fill="#8ab4f8" d="M192 128a63.7 63.7 0 0 1-8.6 32L128 256A128 128 0 0 0 238.9 64h-111a64 64 0 0 1 64 64Z"/><circle cx="128" cy="128" r="52" fill="#1a73e8"/><path fill="#2962ff" d="M96 72.6a63.7 63.7 0 0 1 32-8.6h110.8a128 128 0 0 0-221.7 0l55.5 96A64 64 0 0 1 96 72.6Z"/></svg>';
+          case 'librewolf':
+            return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="30" fill="#00acff"/><circle cx="32" cy="32" r="24" fill="#0b1d2e"/><path fill="#fff" d="M19 42c3.5-8 8.2-13.5 13-16l-2.8-8.5 7 4.2 7.2-5.7-1.6 10.6c4.2 3.1 6.7 8.4 6.2 15.4-4.2-3.3-8.5-4.8-13-4.8s-10.2 1.8-16 4.8Z"/></svg>';
           case 'brave':
             return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2770 2770"><defs><linearGradient id="br-a" y1="51%" y2="51%"><stop offset=".4" stop-color="#f50"/><stop offset=".6" stop-color="#ff2000"/></linearGradient><linearGradient id="br-b" x1="2%" y1="51%" y2="51%"><stop offset="0" stop-color="#ff452a"/><stop offset="1" stop-color="#ff2000"/></linearGradient></defs><path fill="url(#br-a)" d="M2395 723l60-147-170-176c-92-92-288-38-288-38l-222-252H992L769 363s-196-53-288 37L311 575l60 147-75 218 250 953c52 204 87 283 234 387l457 310c44 27 98 74 147 74s103-47 147-74l457-310c147-104 182-183 234-387l250-953z"/><path fill="#fff" d="M1935 524s287 347 287 420c0 75-36 94-72 133l-215 230c-20 20-63 54-38 113 25 60 60 134 20 210-40 77-110 128-155 120a820 820 0 01-190-90c-38-25-160-126-160-165s126-110 150-124c23-16 130-78 132-102s2-30-30-90-88-140-80-192c10-52 100-80 167-105l207-78c16-8 12-15-36-20-48-4-183-22-244-5s-163 43-173 57c-8 14-16 14-7 62l58 315c4 40 12 67-30 77-44 10-117 27-142 27s-99-17-142-27-35-37-30-77c4-40 48-268 57-315 10-48 1-48-7-62-10-14-113-40-174-57-60-17-196 1-244 6-48 4-52 10-36 20l207 77c66 25 158 53 167 105 10 53-47 132-80 192s-32 66-30 90 110 86 132 102c24 15 150 85 150 124s-119 140-159 165a820 820 0 01-190 90c-45 8-115-43-156-120-40-76-4-150 20-210 25-60-17-92-38-113l-215-230c-35-37-71-57-71-131s287-420 287-420l273 44c32 0 103-27 168-50 65-20 110-22 110-22s44 0 110 22 136 50 168 50c33 0 275-47 275-47zm-215 1328c18 10 7 32-10 44l-254 198c-20 20-52 50-73 50s-52-30-73-50a13200 13200 0 00-255-198c-16-12-27-33-10-44l150-80a870 870 0 01188-73c15 0 110 34 187 73l150 80z"/><path fill="url(#br-b)" d="M1999 363l-224-253H992L769 363s-196-53-288 37c0 0 260-23 350 123l276 47c32 0 103-27 168-50 65-20 110-22 110-22s44 0 110 22 136 50 168 50c33 0 275-47 275-47 90-146 350-123 350-123-92-92-288-38-288-38"/></svg>';
           case 'edge':
@@ -382,6 +459,9 @@
               button.classList.remove('icon-btn--copied');
             }, 1300);
           }
+          if (label) {
+            showToast(label);
+          }
         } catch {
         }
       }
@@ -399,16 +479,22 @@
         const count = state.savedPasswords.length;
         if (count === 0) {
           el.btnClearAll.hidden = true;
-          el.clearConfirmGroup.hidden = true;
+          hideAnimated(el.clearConfirmGroup, 110);
           return;
         }
         if (state.confirmingClear) {
           el.btnClearAll.hidden = true;
-          el.clearConfirmGroup.hidden = false;
           el.btnConfirmClear.textContent = `Confirm clear (${count})`;
+          showAnimated(el.clearConfirmGroup);
         } else {
-          el.btnClearAll.hidden = false;
-          el.clearConfirmGroup.hidden = true;
+          hideAnimated(el.clearConfirmGroup, 110, () => {
+            if (!state.confirmingClear && state.savedPasswords.length > 0) {
+              el.btnClearAll.hidden = false;
+            }
+          });
+          if (el.clearConfirmGroup.hidden) {
+            el.btnClearAll.hidden = false;
+          }
         }
       }
 
@@ -427,15 +513,17 @@
           el.browserGrid.hidden = false;
           el.emptyBrowsers.hidden = true;
 
-          list.forEach((browser) => {
+          list.forEach((browser, idx) => {
             const card = document.createElement('div');
             card.className = 'browser-card';
             card.style.setProperty('--brand-color', browser.accent_hex || '#6E7BF2');
+            card.style.setProperty('--stagger-delay', `${Math.min(idx, 8) * 28}ms`);
 
             const emblem = document.createElement('span');
             emblem.className = 'browser-card__emblem';
             emblem.setAttribute('aria-hidden', 'true');
-            emblem.innerHTML = browserSvg(browser.kind);
+            const iconKey = (browser.id ? browser.id.split(':')[0] : '') || browser.kind;
+            emblem.innerHTML = browserSvg(iconKey);
 
             const body = document.createElement('span');
             body.className = 'browser-card__body';
@@ -473,12 +561,12 @@
       function renderFeedback() {
         const fb = state.importFeedback;
         if (!fb) {
-          el.feedbackBanner.hidden = true;
+          hideAnimated(el.feedbackBanner, 150);
           return;
         }
         const key = `${fb.tone}|${fb.title}|${fb.detail}`;
         if (state.dismissedFeedbackKey === key) {
-          el.feedbackBanner.hidden = true;
+          hideAnimated(el.feedbackBanner, 150);
           return;
         }
         const tone = ['info', 'success', 'warning', 'error'].includes(fb.tone) ? fb.tone : 'info';
@@ -489,7 +577,7 @@
         el.feedbackDetail.textContent = fb.detail;
         const suggestCsv = tone === 'warning' || tone === 'error' || /csv/i.test(`${fb.title} ${fb.detail}`);
         el.feedbackActions.hidden = !suggestCsv;
-        el.feedbackBanner.hidden = false;
+        showAnimated(el.feedbackBanner);
       }
 
       function renderMetricsAndFilters() {
@@ -535,7 +623,11 @@
         el.btnToggleReveal.setAttribute('aria-pressed', String(state.revealPasswords));
         el.revealIcon.innerHTML = state.revealPasswords ? EYE_OFF_SVG : EYE_OPEN_SVG;
         el.revealLabel.textContent = state.revealPasswords ? 'Hide passwords' : 'Show passwords';
-        el.btnClearSearch.hidden = state.searchQuery.length === 0;
+        if (state.searchQuery.length === 0) {
+          hideAnimated(el.btnClearSearch, 150);
+        } else {
+          showAnimated(el.btnClearSearch);
+        }
 
         const needle = state.searchQuery.trim().toLowerCase();
         const filtered = state.savedPasswords.filter((item) => {
@@ -563,13 +655,13 @@
           el.vaultEmpty.hidden = false;
           const hasFilter = needle.length > 0 || state.sourceFilter !== 'all';
           if (total > 0 && hasFilter) {
-            el.vaultEmptyTitle.textContent = 'No matching logins';
-            el.vaultEmptyText.textContent = `Nothing in your ${total} saved logins matched "${state.searchQuery.trim() || state.sourceFilter}".`;
+            el.vaultEmptyTitle.textContent = 'No matching passwords';
+            el.vaultEmptyText.textContent = `Nothing in your ${total} saved passwords matched "${state.searchQuery.trim() || state.sourceFilter}".`;
             el.btnResetFilters.hidden = false;
           } else {
-            el.vaultEmptyTitle.textContent = 'No saved logins in Petal yet';
+            el.vaultEmptyTitle.textContent = 'No saved passwords in Petal yet';
             el.vaultEmptyText.textContent =
-              'Choose one of your installed browsers above or import a CSV export to bring your accounts into Petal.';
+              'Import a CSV export below or sign in on any website to save passwords into Petal.';
             el.btnResetFilters.hidden = true;
           }
           return;
@@ -579,9 +671,15 @@
         el.vaultEmpty.hidden = true;
 
         const frag = document.createDocumentFragment();
+        const shouldStagger = !vaultRenderedOnce && !prefersReducedMotion();
+        let rowIdx = 0;
         for (const item of filtered) {
           const li = document.createElement('li');
-          li.className = 'login-row';
+          li.className = shouldStagger && rowIdx < 12 ? 'login-row is-entering' : 'login-row';
+          if (shouldStagger && rowIdx < 12) {
+            li.style.setProperty('--stagger-delay', `${rowIdx * 24}ms`);
+          }
+          rowIdx += 1;
 
           const host = extractHost(item.origin_url) || item.origin_url || 'Unknown site';
           const initial = (host.match(/[a-z0-9]/i) || ['?'])[0].toUpperCase();
@@ -631,7 +729,7 @@
           const passWrap = document.createElement('div');
           passWrap.className = 'cell-with-copy login-row__pass';
 
-          const isRowRevealed = state.revealPasswords || state.revealedRowIds.has(item.id);
+          const isRowRevealed = state.passwordsUnlocked && (state.revealPasswords || state.revealedRowIds.has(item.id));
           const passSpan = document.createElement('span');
           passSpan.className = isRowRevealed ? 'login-secret' : 'login-secret login-secret--masked';
           passSpan.textContent = isRowRevealed ? item.password : '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022';
@@ -651,6 +749,8 @@
             } else if (state.revealedRowIds.has(item.id)) {
               state.revealedRowIds.delete(item.id);
               renderVault();
+            } else if (!state.passwordsUnlocked) {
+              postToHost({ type: 'unlock_passwords', id: item.id });
             } else {
               state.revealedRowIds.add(item.id);
               renderVault();
@@ -683,7 +783,15 @@
           removeBtn.title = 'Remove login';
           removeBtn.innerHTML = CLOSE_SVG;
           removeBtn.addEventListener('click', () => {
-            postToHost({ type: 'delete_password', id: item.id });
+            if (li.classList.contains('is-removing')) return;
+            if (prefersReducedMotion()) {
+              postToHost({ type: 'delete_password', id: item.id });
+              return;
+            }
+            li.classList.add('is-removing');
+            setTimeout(() => {
+              postToHost({ type: 'delete_password', id: item.id });
+            }, 145);
           });
 
           li.appendChild(siteWrap);
@@ -695,6 +803,7 @@
         }
 
         el.vaultList.appendChild(frag);
+        vaultRenderedOnce = true;
       }
 
       function applyHostState(payload) {
@@ -708,8 +817,15 @@
           typeof payload.selected_browser_index === 'number' ? payload.selected_browser_index : null;
         state.importFeedback = payload.import_feedback || null;
         state.savedPasswords = Array.isArray(payload.saved_passwords) ? payload.saved_passwords : [];
-        state.revealPasswords = Boolean(payload.reveal_passwords);
+        state.passwordsUnlocked = Boolean(payload.passwords_unlocked);
+        state.revealPasswords = state.passwordsUnlocked && Boolean(payload.reveal_passwords);
         state.busyImporting = false;
+
+        if (!state.passwordsUnlocked) {
+          state.revealedRowIds.clear();
+        } else if (typeof payload.unlocked_row_id === 'number') {
+          state.revealedRowIds.add(payload.unlocked_row_id);
+        }
 
         const nextFbKey = state.importFeedback
           ? `${state.importFeedback.tone}|${state.importFeedback.title}|${state.importFeedback.detail}`
@@ -757,7 +873,7 @@
         if (state.importFeedback) {
           state.dismissedFeedbackKey = `${state.importFeedback.tone}|${state.importFeedback.title}|${state.importFeedback.detail}`;
         }
-        el.feedbackBanner.hidden = true;
+        hideAnimated(el.feedbackBanner, 150);
       });
 
       el.btnToggleReveal.addEventListener('click', () => {
@@ -798,9 +914,11 @@
         renderVault();
       });
 
-      // Keyboard shortcut: "/" focuses vault search, Escape clears search or cancels clear confirmation.
+      // Keyboard shortcut: "/" focuses search, Escape clears search or cancels clear confirmation.
       document.addEventListener('keydown', (evt) => {
-        if (evt.key === '/' && document.activeElement !== el.vaultSearch && !evt.ctrlKey && !evt.metaKey && !evt.altKey) {
+        const activeTag = document.activeElement ? document.activeElement.tagName : '';
+        const isTyping = activeTag === 'INPUT' || activeTag === 'TEXTAREA';
+        if (evt.key === '/' && !isTyping && !evt.ctrlKey && !evt.metaKey && !evt.altKey) {
           evt.preventDefault();
           el.vaultSearch.focus();
         } else if (evt.key === 'Escape') {
@@ -871,7 +989,14 @@
           setTimeout(() => URL.revokeObjectURL(url), 1000);
         } else if (action.type === 'import_csv') {
           // No-op in standalone preview
+        } else if (action.type === 'unlock_passwords') {
+          state.passwordsUnlocked = true;
+          if (typeof action.id === 'number') {
+            state.revealedRowIds.add(action.id);
+          }
+          renderVault();
         } else if (action.type === 'toggle_reveal') {
+          state.passwordsUnlocked = true;
           state.revealPasswords = !state.revealPasswords;
           renderVault();
         } else if (action.type === 'delete_password') {

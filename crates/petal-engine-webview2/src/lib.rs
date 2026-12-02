@@ -6,4 +6,5 @@ mod adapter;
 mod autofill;
 mod memory;
 mod shutdown;
+mod swipe;
 pub use adapter::*;

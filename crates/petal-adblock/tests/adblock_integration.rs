@@ -498,3 +498,108 @@ fn compiler_cli_binary_end_to_end_compile_sign_and_verify() {
     let generated = generate_signing_key().expect("generate_signing_key");
     assert_eq!(encode_hex(&generated.verifying_key().to_bytes()).len(), 64);
 }
+
+#[test]
+fn builtin_default_bundle_verifies_fits_budget_and_blocks_real_ads_and_trackers() {
+    let engine =
+        AdblockEngine::from_builtin_bundle().expect("built-in default bundle must verify and load");
+    assert!(engine.dat_bytes_len() > 1_000_000);
+    assert!(
+        engine.within_mmap_budget(),
+        "built-in .dat ({} bytes) must fit within 10.34 MiB FlatBuffers budget",
+        engine.dat_bytes_len()
+    );
+
+    let blocked_cases = [
+        (
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+            "https://www.example.com/article",
+            "script",
+        ),
+        (
+            "https://googleads.g.doubleclick.net/pagead/ads?client=ca-pub-123",
+            "https://www.example.com/article",
+            "subdocument",
+        ),
+        (
+            "https://www.google-analytics.com/g/collect?v=2",
+            "https://www.example.com/article",
+            "ping",
+        ),
+        (
+            "https://securepubads.g.doubleclick.net/tag/js/gpt.js",
+            "https://www.nytimes.com/",
+            "script",
+        ),
+        (
+            "https://cdn.taboola.com/libtrc/impl.js",
+            "https://www.example.com/news",
+            "script",
+        ),
+        (
+            "https://static.criteo.net/js/ld/publishertag.js",
+            "https://www.example.com/shop",
+            "script",
+        ),
+        (
+            "https://connect.facebook.net/en_US/fbevents.js",
+            "https://www.example.com/shop",
+            "script",
+        ),
+        // Mixed-case host must also match via canonical subresource fast path.
+        (
+            "HTTPS://PAGEAD2.GOOGLESYNDICATION.COM/pagead/js/adsbygoogle.js",
+            "https://WWW.Example.COM/article",
+            "script",
+        ),
+    ];
+
+    for (url, doc, kind) in blocked_cases {
+        let decision = engine.check_canonical_subresource(url, doc, kind, "GET");
+        assert!(
+            decision.is_blocked(),
+            "expected built-in default bundle to block {kind} request {url} on {doc}"
+        );
+    }
+
+    let allowed_cases = [
+        (
+            "https://en.wikipedia.org/static/images/icons/wikipedia.png",
+            "https://en.wikipedia.org/wiki/Rust",
+            "image",
+        ),
+        (
+            "https://github.githubassets.com/assets/app.js",
+            "https://github.com/rust-lang/rust",
+            "script",
+        ),
+        (
+            "https://www.youtube.com/s/desktop/player.js",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "script",
+        ),
+    ];
+
+    for (url, doc, kind) in allowed_cases {
+        let decision = engine.check_canonical_subresource(url, doc, kind, "GET");
+        assert!(
+            !decision.is_blocked(),
+            "expected built-in default bundle to allow legitimate {kind} request {url} on {doc}"
+        );
+    }
+
+    // Verify cosmetic CSS generation works on real ad-heavy domains and generic ad classes/IDs.
+    let yt_cosmetic = engine.cosmetic_stylesheet_for_url("https://www.youtube.com/watch?v=123");
+    assert!(
+        !yt_cosmetic.css.is_empty(),
+        "expected domain-specific cosmetic rules for youtube.com"
+    );
+    let generic_css = engine
+        .hidden_class_id_css(
+            "https://www.example.com/article",
+            &["ad-banner".to_owned(), "Ad-Container".to_owned()],
+            &["Ad-Container".to_owned(), "ADbox".to_owned()],
+        )
+        .expect("expected generic cosmetic CSS for EasyList ad classes/IDs");
+    assert!(generic_css.contains("{display:none!important;}"));
+}
