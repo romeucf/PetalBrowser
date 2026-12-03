@@ -15,22 +15,22 @@ pub const HISTORY_ROW_HEIGHT_PX: u32 = 58;
 /// Logical height of the pill-shaped search input container.
 pub const HISTORY_SEARCH_HEIGHT_PX: u32 = 38;
 
-const HEADER_TOP_PAD_PX: u32 = 24;
-const HEADER_TITLE_H_PX: u32 = 32;
+pub(crate) const HEADER_TOP_PAD_PX: u32 = 24;
+pub(crate) const HEADER_TITLE_H_PX: u32 = 32;
 const HEADER_SEARCH_GAP_PX: u32 = 14;
 const HEADER_BOTTOM_PAD_PX: u32 = 16;
 const TIMELINE_TOP_GAP_PX: u32 = 14;
-const SECTION_HEADING_H_PX: u32 = 26;
-const SECTION_GAP_PX: u32 = 22;
+pub(crate) const SECTION_HEADING_H_PX: u32 = 26;
+pub(crate) const SECTION_GAP_PX: u32 = 22;
 const CLEAR_BTN_W_PX: u32 = 114;
 const CLEAR_BTN_H_PX: u32 = 32;
-const AVATAR_SIZE_PX: u32 = 30;
+pub(crate) const AVATAR_SIZE_PX: u32 = 30;
 const DELETE_BTN_SIZE_PX: u32 = 28;
 const TIME_COL_W_PX: u32 = 68;
 const FOOTER_TOP_GAP_PX: u32 = 20;
 const FOOTER_H_PX: u32 = 24;
 const FOOTER_BOTTOM_PAD_PX: u32 = 28;
-const EMPTY_CARD_H_PX: u32 = 192;
+pub(crate) const EMPTY_CARD_H_PX: u32 = 192;
 
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTHS: [&str; 12] = [
@@ -133,7 +133,7 @@ pub struct HistoryPageLayout {
     pub total_timeline_height: u32,
 }
 
-fn container_bounds(chrome_width: u32) -> (u32, u32, u32) {
+pub(crate) fn container_bounds(chrome_width: u32) -> (u32, u32, u32) {
     let content_w = chrome_width
         .saturating_sub(64)
         .clamp(HISTORY_MIN_CONTENT_WIDTH_PX, HISTORY_MAX_CONTENT_WIDTH_PX);

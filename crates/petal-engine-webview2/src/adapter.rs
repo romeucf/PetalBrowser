@@ -18,20 +18,23 @@ use std::{
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, CallDevToolsProtocolMethodCompletedHandler, CoTaskMemPWSTR,
-    ContainsFullScreenElementChangedEventHandler, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, DOMContentLoadedEventHandler,
-    DocumentTitleChangedEventHandler, FaviconChangedEventHandler, FindStartCompletedHandler,
-    GetFaviconCompletedHandler, HistoryChangedEventHandler,
-    IsDocumentPlayingAudioChangedEventHandler, IsMutedChangedEventHandler,
+    ContainsFullScreenElementChangedEventHandler, ContextMenuRequestedEventHandler,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    CustomItemSelectedEventHandler, DOMContentLoadedEventHandler, DocumentTitleChangedEventHandler,
+    FaviconChangedEventHandler, FindStartCompletedHandler, GetFaviconCompletedHandler,
+    HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
+    IsMutedChangedEventHandler,
     Microsoft::Web::WebView2::Win32::{
-        COREWEBVIEW2_COLOR, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND,
+        COREWEBVIEW2_COLOR, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+        COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND,
         COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
         COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PROCESS_KIND,
         COREWEBVIEW2_PROCESS_KIND_RENDERER, CreateCoreWebView2EnvironmentWithOptions,
         GetAvailableCoreWebView2BrowserVersionString, ICoreWebView2, ICoreWebView2_2,
-        ICoreWebView2_8, ICoreWebView2_15, ICoreWebView2_28, ICoreWebView2Controller,
-        ICoreWebView2Controller2, ICoreWebView2Environment, ICoreWebView2Environment8,
-        ICoreWebView2Environment10, ICoreWebView2Environment15,
+        ICoreWebView2_8, ICoreWebView2_11, ICoreWebView2_15, ICoreWebView2_28,
+        ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2Environment,
+        ICoreWebView2Environment8, ICoreWebView2Environment9, ICoreWebView2Environment10,
+        ICoreWebView2Environment15,
     },
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, SourceChangedEventHandler, WebMessageReceivedEventHandler,
@@ -58,6 +61,23 @@ use windows::{
 type Result<T> = std::result::Result<T, EngineError>;
 fn error(e: impl std::fmt::Display) -> EngineError {
     EngineError::BackendUnavailable(e.to_string())
+}
+fn is_navigable_http_url(url: &str) -> bool {
+    url.split_once("://").is_some_and(|(scheme, rest)| {
+        !rest.is_empty()
+            && (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+    })
+}
+fn open_link_in_new_tab_label(open_in_new_window_label: &str) -> &'static str {
+    let cleaned: String = open_in_new_window_label
+        .chars()
+        .filter(|&c| c != '&')
+        .collect();
+    if cleaned.to_ascii_lowercase().starts_with("open ") {
+        "Open link in new tab"
+    } else {
+        "Abrir link em nova aba"
+    }
 }
 fn decode_icon_from_decoder(
     factory: &IWICImagingFactory,
@@ -172,6 +192,8 @@ pub struct DownloadNotice {
     pub bytes_received: u64,
     /// Total expected bytes, if known.
     pub total_bytes: Option<u64>,
+    /// Recent measured transfer rate in bytes per second, when available.
+    pub bytes_per_second: Option<u64>,
     /// Current download lifecycle state.
     pub state: petal_core::features::DownloadState,
 }
@@ -234,6 +256,13 @@ pub enum PageEvent {
         tab: TabId,
         /// `false` for previous page (`GoBack`), `true` for following page (`GoForward`).
         forward: bool,
+    },
+    /// User chose "Open link in new tab" from the page context menu.
+    OpenLinkInNewTab {
+        /// Originating tab ID.
+        tab: TabId,
+        /// Target `http:`/`https:` link URL.
+        url: String,
     },
 }
 
@@ -515,6 +544,7 @@ impl WebView2EngineAdapter {
                 })),
                 &raw mut token,
             )?;
+            self.bind_context_menu(id, v, &env, &mut token)?;
             let inbox = self.events.clone();
             let routes = v.filters.clone();
             let internal = v.internal_html.clone();
@@ -590,6 +620,92 @@ impl WebView2EngineAdapter {
             self.bind_shortcuts(id, v, &mut token)?;
         }
         Ok(())
+    }
+    fn bind_context_menu(
+        &self,
+        id: TabId,
+        v: &View,
+        env: &ICoreWebView2Environment,
+        token: &mut i64,
+    ) -> windows::core::Result<()> {
+        let Ok(web11) = v.web.cast::<ICoreWebView2_11>() else {
+            return Ok(());
+        };
+        let Ok(env9) = env.cast::<ICoreWebView2Environment9>() else {
+            return Ok(());
+        };
+        let inbox = self.events.clone();
+        let internal = v.internal_html.clone();
+        unsafe {
+            web11.add_ContextMenuRequested(
+                &ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+                    if internal.get() {
+                        return Ok(());
+                    }
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let target = args.ContextMenuTarget()?;
+                    let mut has_link = BOOL::default();
+                    target.HasLinkUri(&raw mut has_link)?;
+                    if !has_link.as_bool() {
+                        return Ok(());
+                    }
+                    let mut raw_uri = PWSTR::null();
+                    target.LinkUri(&raw mut raw_uri)?;
+                    let link_uri = take_pwstr(raw_uri);
+                    if !is_navigable_http_url(&link_uri) {
+                        return Ok(());
+                    }
+                    let items = args.MenuItems()?;
+                    let mut count = 0_u32;
+                    items.Count(&raw mut count)?;
+                    let mut insert_at = None;
+                    for index in 0..count {
+                        let Ok(item) = items.GetValueAtIndex(index) else {
+                            continue;
+                        };
+                        let mut raw_name = PWSTR::null();
+                        if item.Name(&raw mut raw_name).is_ok()
+                            && take_pwstr(raw_name) == "openLinkInNewWindow"
+                        {
+                            let mut raw_label = PWSTR::null();
+                            let existing_label = if item.Label(&raw mut raw_label).is_ok() {
+                                take_pwstr(raw_label)
+                            } else {
+                                String::new()
+                            };
+                            insert_at = Some((index, existing_label));
+                            break;
+                        }
+                    }
+                    let Some((insert_index, existing_label)) = insert_at else {
+                        return Ok(());
+                    };
+                    let label = open_link_in_new_tab_label(&existing_label);
+                    let menu_item = env9.CreateContextMenuItem(
+                        &HSTRING::from(label),
+                        None::<&IStream>,
+                        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+                    )?;
+                    let mut item_token = 0;
+                    let click_inbox = inbox.clone();
+                    menu_item.add_CustomItemSelected(
+                        &CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
+                            click_inbox.borrow_mut().push(PageEvent::OpenLinkInNewTab {
+                                tab: id,
+                                url: link_uri.clone(),
+                            });
+                            Ok(())
+                        })),
+                        &raw mut item_token,
+                    )?;
+                    items.InsertValueAtIndex(insert_index, &menu_item)?;
+                    Ok(())
+                })),
+                token,
+            )
+        }
     }
     fn bind_document_events(
         &self,
@@ -949,7 +1065,8 @@ impl WebView2EngineAdapter {
                 | PageEvent::CredentialQuery { tab: id, .. }
                 | PageEvent::CredentialFillRequest { tab: id, .. }
                 | PageEvent::CredentialSubmitted { tab: id, .. }
-                | PageEvent::SwipeNavigate { tab: id, .. } => id,
+                | PageEvent::SwipeNavigate { tab: id, .. }
+                | PageEvent::OpenLinkInNewTab { tab: id, .. } => id,
                 PageEvent::Download(d) => &d.tab,
             };
             self.tabs.get(id).is_some_and(|tab| tab.view.is_some())
@@ -2220,5 +2337,32 @@ mod tests {
 
         engine.shutdown().unwrap();
         unsafe { DestroyWindow(parent) }.unwrap();
+    }
+
+    #[test]
+    fn context_menu_link_url_validation() {
+        assert!(is_navigable_http_url("https://example.com/watch?v=1"));
+        assert!(is_navigable_http_url("HTTP://example.com"));
+        assert!(!is_navigable_http_url(""));
+        assert!(!is_navigable_http_url("https://"));
+        assert!(!is_navigable_http_url("javascript:void(0)"));
+        assert!(!is_navigable_http_url("mailto:user@example.com"));
+    }
+
+    #[test]
+    fn context_menu_open_in_new_tab_label_matches_locale() {
+        assert_eq!(
+            open_link_in_new_tab_label("Abrir link em uma nova janela"),
+            "Abrir link em nova aba"
+        );
+        assert_eq!(
+            open_link_in_new_tab_label("&Abrir link em uma nova janela"),
+            "Abrir link em nova aba"
+        );
+        assert_eq!(
+            open_link_in_new_tab_label("Open link in new &window"),
+            "Open link in new tab"
+        );
+        assert_eq!(open_link_in_new_tab_label(""), "Abrir link em nova aba");
     }
 }

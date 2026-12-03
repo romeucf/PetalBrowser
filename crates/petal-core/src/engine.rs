@@ -121,6 +121,45 @@ pub fn extract_host_from_url(url: &str) -> String {
     host_only.to_ascii_lowercase()
 }
 
+/// Canonical "site" key used to group and forget history: lowercase host without `www.` or port.
+///
+/// Non-host schemes (`about:`, `file:`) yield an empty string.
+pub fn site_key_from_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if !trimmed.contains("://") || trimmed.starts_with("file://") {
+        return String::new();
+    }
+    let host = extract_host_from_url(trimmed);
+    let host = host.rsplit_once(':').map_or(host.as_str(), |(h, port)| {
+        if port.bytes().all(|b| b.is_ascii_digit()) {
+            h
+        } else {
+            host.as_str()
+        }
+    });
+    host.strip_prefix("www.").unwrap_or(host).to_owned()
+}
+
+#[cfg(test)]
+mod site_key_tests {
+    use super::site_key_from_url;
+
+    #[test]
+    fn normalizes_www_port_case_and_rejects_non_host_urls() {
+        assert_eq!(
+            site_key_from_url("https://WWW.Example.com/a?b=1&c=2"),
+            "example.com"
+        );
+        assert_eq!(site_key_from_url("http://localhost:8080/x"), "localhost");
+        assert_eq!(
+            site_key_from_url("https://sub.example.com/"),
+            "sub.example.com"
+        );
+        assert_eq!(site_key_from_url("about:blank"), "");
+        assert_eq!(site_key_from_url("file:///C:/a.html"), "");
+    }
+}
+
 /// Parameters for creating a new browser tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateTabRequest {

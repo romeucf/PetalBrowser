@@ -1003,7 +1003,7 @@ fn paint_sticky_header_texts(
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn paint_rect_rounded(
+pub(super) fn paint_rect_rounded(
     canvas: &mut PixelCanvas<'_>,
     rect: RectPx,
     radius: f32,
@@ -1022,7 +1022,7 @@ fn paint_rect_rounded(
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn stroke_rect_rounded(
+pub(super) fn stroke_rect_rounded(
     canvas: &mut PixelCanvas<'_>,
     rect: RectPx,
     radius: f32,
@@ -1043,7 +1043,7 @@ fn stroke_rect_rounded(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_text_rect(
+pub(super) fn draw_text_rect(
     dc: HDC,
     text: &str,
     left: i32,

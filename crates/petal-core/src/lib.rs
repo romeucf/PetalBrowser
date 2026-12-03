@@ -35,7 +35,7 @@ pub use engine::{
     EngineEventCallback, FindInPageOptions, FindInPageResult, HistoryEntry, MAX_ZOOM_FACTOR,
     MIN_ZOOM_FACTOR, MemoryPressureLevel, MemoryPurgeReport, NavigationTarget, PrintToPdfOptions,
     ProfileMode, ReloadMode, RendererProcessInfo, SerializedHistory, TabId, TabLifecycleState,
-    TabSnapshot, extract_host_from_url,
+    TabSnapshot, extract_host_from_url, site_key_from_url,
 };
 pub use essentials::{
     ALL_SECTION_5B_ESSENTIALS, EssentialCommand, EssentialError, EssentialEvent, Section5BEssential,

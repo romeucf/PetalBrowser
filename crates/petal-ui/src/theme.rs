@@ -95,6 +95,13 @@ pub const AVATAR_RADIUS_PX: f32 = 8.0;
 /// Shared corner radius for compact row icon buttons (`7px`).
 pub const ROW_ICON_BTN_RADIUS_PX: f32 = 7.0;
 
+#[cfg(windows)]
+pub(crate) const PAGE_TITLE_FONT_PX: u32 = 22;
+#[cfg(windows)]
+pub(crate) const PAGE_ROW_FONT_PX: u32 = 15;
+#[cfg(windows)]
+pub(crate) const PAGE_METADATA_FONT_PX: u32 = 13;
+
 /// Height of Row 1 (frameless tab strip + CSD controls) in logical pixels.
 pub const TAB_STRIP_ROW_HEIGHT_PX: u32 = 38;
 

@@ -8,12 +8,15 @@ use std::{
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
+    time::Instant,
 };
 use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler, BytesReceivedChangedEventHandler,
     CoreWebView2EnvironmentOptions, DownloadStartingEventHandler,
     Microsoft::Web::WebView2::Win32::{
-        COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED, COREWEBVIEW2_DOWNLOAD_STATE,
+        COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
         COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
         COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
         COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CAMERA,
@@ -29,6 +32,34 @@ use windows::core::{BOOL, HSTRING, Interface, PWSTR, Result};
 
 static NEXT_DOWNLOAD_ID: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Default)]
+struct DownloadRate {
+    sample: Cell<Option<(Instant, u64)>>,
+    rate: Cell<Option<u64>>,
+}
+
+impl DownloadRate {
+    fn update(&self, now: Instant, received: u64, transferring: bool) -> Option<u64> {
+        if !transferring {
+            self.sample.set(None);
+            self.rate.set(None);
+        } else if let Some((last, previous)) = self.sample.get() {
+            let elapsed_ms = now.duration_since(last).as_millis();
+            if received < previous {
+                self.sample.set(Some((now, received)));
+                self.rate.set(None);
+            } else if elapsed_ms >= 500 {
+                let rate = u128::from(received - previous) * 1000 / elapsed_ms;
+                self.rate.set(u64::try_from(rate).ok().filter(|&rate| rate > 0));
+                self.sample.set(Some((now, received)));
+            }
+        } else {
+            self.sample.set(Some((now, received)));
+        }
+        self.rate.get()
+    }
+}
+
 unsafe fn download_notice(
     tab: TabId,
     download_id: u64,
@@ -36,6 +67,7 @@ unsafe fn download_notice(
     url: &str,
     target_path: &str,
     mime_type: &str,
+    rate: &DownloadRate,
 ) -> DownloadNotice {
     let mut received = 0_i64;
     let mut total = 0_i64;
@@ -48,18 +80,27 @@ unsafe fn download_notice(
     let state = if raw_state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
         DownloadState::Completed
     } else if raw_state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
-        DownloadState::Cancelled
+        let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
+        // SAFETY: The operation is live on the owning STA and reason is writable.
+        let _ = unsafe { op.InterruptReason(&raw mut reason) };
+        match reason {
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED => DownloadState::Cancelled,
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED => DownloadState::Paused,
+            _ => DownloadState::Failed(format!("WebView2 interrupt reason {}", reason.0)),
+        }
     } else {
         DownloadState::InProgress
     };
+    let bytes_received = u64::try_from(received.max(0)).unwrap_or(0);
     DownloadNotice {
         tab,
         download_id,
         url: url.to_owned(),
         target_path: target_path.to_owned(),
         mime_type: mime_type.to_owned(),
-        bytes_received: u64::try_from(received.max(0)).unwrap_or(0),
+        bytes_received,
         total_bytes: (total > 0).then(|| u64::try_from(total).unwrap_or(0)),
+        bytes_per_second: rate.update(Instant::now(), bytes_received, state == DownloadState::InProgress),
         state,
     }
 }
@@ -182,6 +223,7 @@ impl Activity {
                         let target_path = take_pwstr(path);
                         let mime_type = take_pwstr(mime);
                         let download_id = NEXT_DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed);
+                        let rate = Rc::new(DownloadRate::default());
                         events
                             .borrow_mut()
                             .push(PageEvent::Download(download_notice(
@@ -191,10 +233,12 @@ impl Activity {
                                 &url,
                                 &target_path,
                                 &mime_type,
+                                &rate,
                             )));
 
                         let mut dl_token = 0;
                         let ev_bytes = events.clone();
+                        let bytes_rate = rate.clone();
                         let (u_bytes, p_bytes, m_bytes) =
                             (url.clone(), target_path.clone(), mime_type.clone());
                         let _ = op.add_BytesReceivedChanged(
@@ -209,6 +253,7 @@ impl Activity {
                                                 &u_bytes,
                                                 &p_bytes,
                                                 &m_bytes,
+                                                &bytes_rate,
                                             ),
                                         ));
                                     }
@@ -230,6 +275,7 @@ impl Activity {
                                             &url,
                                             &target_path,
                                             &mime_type,
+                                        &rate,
                                         ),
                                     ));
                                 }

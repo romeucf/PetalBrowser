@@ -536,3 +536,126 @@ fn passwords_import_deduplicates_persists_deletes_and_clears() {
 
     reopened.shutdown().expect("clean shutdown");
 }
+
+// ---- History manager seams: bulk/range/host delete, restore, snapshot -------------------------
+
+fn seeded_history_store() -> StorageHandle {
+    let store = StorageHandle::open_in_memory().expect("in-memory store");
+    let rows = [
+        ("https://www.example.com/a", "A", 1_000_i64),
+        ("https://example.com/b?x=1&y=2", "B", 2_000),
+        ("https://other.dev/c", "C", 3_000),
+        ("https://sub.example.com/d", "D", 4_000),
+    ];
+    for (url, title, at) in rows {
+        store
+            .enqueue_write(StorageWriteOp::RecordVisit(HistoryRecord {
+                url: url.to_owned(),
+                title: title.to_owned(),
+                visited_at_secs: at,
+            }))
+            .expect("queue visit");
+    }
+    // A second visit to B bumps the visit count to 2.
+    store
+        .enqueue_write(StorageWriteOp::RecordVisit(HistoryRecord {
+            url: "https://example.com/b?x=1&y=2".to_owned(),
+            title: "B".to_owned(),
+            visited_at_secs: 2_500,
+        }))
+        .expect("queue visit");
+    store.flush(true).expect("flush");
+    store
+}
+
+#[test]
+fn history_snapshot_exposes_visit_counts_newest_first() {
+    let store = seeded_history_store();
+    let rows = store.history_snapshot(100).expect("snapshot");
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0].url, "https://sub.example.com/d");
+    let b = rows.iter().find(|r| r.title == "B").expect("row B");
+    assert_eq!(b.visit_count, 2);
+    assert_eq!(b.visited_at_secs, 2_500);
+}
+
+#[test]
+fn bulk_delete_by_urls_removes_only_requested_entries() {
+    let store = seeded_history_store();
+    store
+        .enqueue_write(StorageWriteOp::DeleteHistoryUrls {
+            urls: vec![
+                "https://www.example.com/a".to_owned(),
+                "https://other.dev/c".to_owned(),
+                "https://missing.invalid/".to_owned(),
+            ],
+        })
+        .expect("queue delete");
+    store.flush(true).expect("flush");
+    let titles: Vec<String> = store
+        .history_snapshot(100)
+        .expect("snapshot")
+        .into_iter()
+        .map(|r| r.title)
+        .collect();
+    assert_eq!(titles, vec!["D".to_owned(), "B".to_owned()]);
+}
+
+#[test]
+fn range_delete_is_inclusive_and_keeps_outside_entries() {
+    let store = seeded_history_store();
+    store
+        .enqueue_write(StorageWriteOp::DeleteHistoryRange {
+            start_secs: 2_500,
+            end_secs: 3_000,
+        })
+        .expect("queue range delete");
+    store.flush(true).expect("flush");
+    let titles: Vec<String> = store
+        .history_snapshot(100)
+        .expect("snapshot")
+        .into_iter()
+        .map(|r| r.title)
+        .collect();
+    assert_eq!(titles, vec!["D".to_owned(), "A".to_owned()]);
+}
+
+#[test]
+fn forget_site_matches_exact_host_ignoring_www_but_not_subdomains() {
+    let store = seeded_history_store();
+    store
+        .enqueue_write(StorageWriteOp::DeleteHistoryHost {
+            host: "example.com".to_owned(),
+        })
+        .expect("queue host delete");
+    store.flush(true).expect("flush");
+    let titles: Vec<String> = store
+        .history_snapshot(100)
+        .expect("snapshot")
+        .into_iter()
+        .map(|r| r.title)
+        .collect();
+    assert_eq!(titles, vec!["D".to_owned(), "C".to_owned()]);
+}
+
+#[test]
+fn restore_history_reinstates_exact_visit_count_and_timestamp() {
+    let store = seeded_history_store();
+    let before = store.history_snapshot(100).expect("before");
+    let doomed: Vec<_> = before
+        .iter()
+        .filter(|r| r.title == "B" || r.title == "C")
+        .cloned()
+        .collect();
+    store
+        .enqueue_write(StorageWriteOp::DeleteHistoryUrls {
+            urls: doomed.iter().map(|r| r.url.clone()).collect(),
+        })
+        .expect("delete");
+    store
+        .enqueue_write(StorageWriteOp::RestoreHistory(doomed))
+        .expect("restore");
+    store.flush(true).expect("flush");
+    let after = store.history_snapshot(100).expect("after");
+    assert_eq!(after, before);
+}

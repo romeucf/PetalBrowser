@@ -62,6 +62,19 @@ pub struct SearchQueryRecord {
     pub searched_at_secs: i64,
 }
 
+/// Persisted history entry including its aggregate visit count (History manager snapshot/undo).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryRow {
+    /// Visited URL.
+    pub url: String,
+    /// Last recorded document title.
+    pub title: String,
+    /// Total recorded visits.
+    pub visit_count: u32,
+    /// Unix seconds of the most recent visit.
+    pub visited_at_secs: i64,
+}
+
 /// Mutating operation batched into the 500 ms `SQLite` WAL commit cadence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StorageWriteOp {
@@ -86,6 +99,25 @@ pub enum StorageWriteOp {
     },
     /// Clear all browsing history entries and any associated `omnibox_fts` history rows.
     ClearHistory,
+    /// Delete many history entries by exact URL in one transaction.
+    DeleteHistoryUrls {
+        /// Target URLs to delete.
+        urls: Vec<String>,
+    },
+    /// Delete history entries whose last visit falls in the inclusive `[start_secs, end_secs]` range.
+    DeleteHistoryRange {
+        /// Inclusive start timestamp in seconds.
+        start_secs: i64,
+        /// Inclusive end timestamp in seconds.
+        end_secs: i64,
+    },
+    /// Delete every history entry whose site key (host without `www.` or port) equals `host`.
+    DeleteHistoryHost {
+        /// Normalized site key (see `petal_core::site_key_from_url`).
+        host: String,
+    },
+    /// Re-insert previously deleted entries with their exact visit count and timestamp (undo).
+    RestoreHistory(Vec<HistoryRow>),
     /// Record an executed search query (normal profile only) for offline omnibox predictions.
     RecordSearchQuery {
         /// Search query text.
@@ -147,6 +179,7 @@ enum StorageReadOp {
     TrimIdle,
     ListBookmarks,
     RecentHistory { limit: usize },
+    HistorySnapshot { limit: usize },
     SearchHistory { query: String, limit: usize },
     SuggestSites { query: String, limit: usize },
     SuggestSearches { query: String, limit: usize },
@@ -165,6 +198,7 @@ enum StorageReadResult {
     Pragmas(PragmaAuditReport),
     Bookmarks(Vec<BookmarkRecord>),
     History(Vec<HistoryRecord>),
+    HistoryRows(Vec<HistoryRow>),
     SearchQueries(Vec<SearchQueryRecord>),
     Downloads(Vec<DownloadRecord>),
     Passwords(Vec<PasswordRecord>),
@@ -357,6 +391,16 @@ impl StorageHandle {
         match self.read(StorageReadOp::RecentHistory { limit })? {
             StorageReadResult::History(list) => Ok(list),
             _ => Err(StorageError::Io("unexpected history reply".to_owned())),
+        }
+    }
+
+    /// Returns up to `limit` history rows (with visit counts), newest first.
+    pub fn history_snapshot(&self, limit: usize) -> Result<Vec<HistoryRow>, StorageError> {
+        match self.read(StorageReadOp::HistorySnapshot { limit })? {
+            StorageReadResult::HistoryRows(list) => Ok(list),
+            _ => Err(StorageError::Io(
+                "unexpected history snapshot reply".to_owned(),
+            )),
         }
     }
 
@@ -875,6 +919,17 @@ fn apply_write_op(tx: &rusqlite::Transaction<'_>, op: StorageWriteOp) -> Result<
         }
         StorageWriteOp::DeleteHistoryUrl { url } => delete_history_url(tx, &url)?,
         StorageWriteOp::ClearHistory => clear_history(tx)?,
+        StorageWriteOp::DeleteHistoryUrls { urls } => {
+            for url in &urls {
+                delete_history_url(tx, url)?;
+            }
+        }
+        StorageWriteOp::DeleteHistoryRange {
+            start_secs,
+            end_secs,
+        } => delete_history_range(tx, start_secs, end_secs)?,
+        StorageWriteOp::DeleteHistoryHost { host } => delete_history_host(tx, &host)?,
+        StorageWriteOp::RestoreHistory(rows) => restore_history(tx, &rows)?,
         StorageWriteOp::RecordSearchQuery {
             query,
             searched_at_secs,
@@ -978,6 +1033,105 @@ fn delete_history_url(tx: &rusqlite::Transaction<'_>, url: &str) -> Result<(), S
         queue_fts_pending(tx, "history", row_id, url, "", "", 1)?;
     }
     Ok(())
+}
+
+fn delete_history_ids(
+    tx: &rusqlite::Transaction<'_>,
+    doomed: &[(i64, String)],
+) -> Result<(), StorageError> {
+    for (row_id, url) in doomed {
+        tx.execute("DELETE FROM history WHERE id = ?1;", params![row_id])
+            .map_err(|err| StorageError::Io(format!("delete history failed: {err}")))?;
+        queue_fts_pending(tx, "history", *row_id, url, "", "", 1)?;
+    }
+    Ok(())
+}
+
+fn select_history_ids(
+    tx: &rusqlite::Transaction<'_>,
+    sql: &str,
+    args: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<(i64, String)>, StorageError> {
+    let mut stmt = tx
+        .prepare(sql)
+        .map_err(|err| StorageError::Io(format!("history select prepare failed: {err}")))?;
+    let rows = stmt
+        .query_map(args, |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(|err| StorageError::Io(format!("history select failed: {err}")))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|err| StorageError::Io(format!("history select row failed: {err}")))
+}
+
+fn delete_history_range(
+    tx: &rusqlite::Transaction<'_>,
+    start_secs: i64,
+    end_secs: i64,
+) -> Result<(), StorageError> {
+    let doomed = select_history_ids(
+        tx,
+        "SELECT id, url FROM history WHERE visited_at_secs >= ?1 AND visited_at_secs <= ?2;",
+        &[&start_secs, &end_secs],
+    )?;
+    delete_history_ids(tx, &doomed)
+}
+
+fn delete_history_host(tx: &rusqlite::Transaction<'_>, host: &str) -> Result<(), StorageError> {
+    let doomed: Vec<(i64, String)> = select_history_ids(tx, "SELECT id, url FROM history;", &[])?
+        .into_iter()
+        .filter(|(_, url)| petal_core::site_key_from_url(url) == host)
+        .collect();
+    delete_history_ids(tx, &doomed)
+}
+
+fn restore_history(
+    tx: &rusqlite::Transaction<'_>,
+    rows: &[HistoryRow],
+) -> Result<(), StorageError> {
+    for row in rows {
+        tx.execute(
+            "INSERT INTO history (url, title, visit_count, visited_at_secs)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(url) DO UPDATE SET
+                title = excluded.title,
+                visit_count = excluded.visit_count,
+                visited_at_secs = excluded.visited_at_secs;",
+            params![row.url, row.title, row.visit_count, row.visited_at_secs],
+        )
+        .map_err(|err| StorageError::Io(format!("restore history failed: {err}")))?;
+        let row_id: i64 = tx
+            .query_row(
+                "SELECT id FROM history WHERE url = ?1;",
+                params![row.url],
+                |r| r.get(0),
+            )
+            .map_err(|err| StorageError::Io(format!("select history id failed: {err}")))?;
+        queue_fts_pending(tx, "history", row_id, &row.url, &row.title, "", 0)?;
+    }
+    Ok(())
+}
+
+fn history_snapshot(conn: &Connection, limit: usize) -> Result<Vec<HistoryRow>, StorageError> {
+    let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(20_000);
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT url, title, visit_count, visited_at_secs
+             FROM history
+             ORDER BY visited_at_secs DESC, id DESC
+             LIMIT ?1;",
+        )
+        .map_err(|err| StorageError::Io(format!("history snapshot prepare failed: {err}")))?;
+    let rows = stmt
+        .query_map(params![limit_i64], |row| {
+            Ok(HistoryRow {
+                url: row.get(0)?,
+                title: row.get(1)?,
+                visit_count: row.get(2)?,
+                visited_at_secs: row.get(3)?,
+            })
+        })
+        .map_err(|err| StorageError::Io(format!("history snapshot query failed: {err}")))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|err| StorageError::Io(format!("history snapshot row failed: {err}")))
 }
 
 fn clear_history(tx: &rusqlite::Transaction<'_>) -> Result<(), StorageError> {
@@ -1093,6 +1247,9 @@ fn handle_read(conn: &Connection, op: StorageReadOp) -> Result<StorageReadResult
         StorageReadOp::RecentHistory { limit } => {
             Ok(StorageReadResult::History(query_history(conn, "", limit)?))
         }
+        StorageReadOp::HistorySnapshot { limit } => Ok(StorageReadResult::HistoryRows(
+            history_snapshot(conn, limit)?,
+        )),
         StorageReadOp::SearchHistory { query, limit } => Ok(StorageReadResult::History(
             query_history(conn, &query, limit)?,
         )),

@@ -290,16 +290,29 @@ impl TabManager {
         &mut self,
         new_id: TabId,
     ) -> Result<Option<(ManagedTab, ClosedTabRecord)>, FeatureError> {
+        match self.recently_closed.len().checked_sub(1) {
+            Some(last) => self.reopen_closed_tab_at(last, new_id),
+            None => Ok(None),
+        }
+    }
+
+    /// Reopens the recently-closed entry at `index` (oldest-first, as in [`Self::recently_closed`]),
+    /// removing it from the stack. Returns `Ok(None)` when `index` is out of range.
+    pub fn reopen_closed_tab_at(
+        &mut self,
+        index: usize,
+        new_id: TabId,
+    ) -> Result<Option<(ManagedTab, ClosedTabRecord)>, FeatureError> {
         if self.tabs.iter().any(|tab| tab.id == new_id) {
             return Err(FeatureError::InvalidState(format!(
                 "tab {} already exists",
                 new_id.get()
             )));
         }
-
-        let Some(record) = self.recently_closed.pop() else {
+        if index >= self.recently_closed.len() {
             return Ok(None);
-        };
+        }
+        let record = self.recently_closed.remove(index);
 
         let group_id = if record.pinned {
             None
@@ -1026,6 +1039,43 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(reopened2.group_id, None);
+    }
+
+    #[test]
+    fn reopen_closed_tab_at_restores_chosen_entry_and_leaves_others() {
+        let mut mgr = TabManager::new();
+        for i in 1..=3_u64 {
+            let id = TabId::new(i);
+            mgr.open_tab(
+                id,
+                ProfileMode::Normal,
+                url(&format!("https://t{i}.example")),
+                format!("Tab {i}"),
+                false,
+            )
+            .unwrap();
+            mgr.close_tab(id, i.cast_signed()).unwrap();
+        }
+        // Oldest-first stack: [Tab 1, Tab 2, Tab 3]. Restore the middle one.
+        let (reopened, record) = mgr
+            .reopen_closed_tab_at(1, TabId::new(50))
+            .unwrap()
+            .unwrap();
+        assert_eq!(reopened.title, "Tab 2");
+        assert_eq!(record.title, "Tab 2");
+        let remaining: Vec<&str> = mgr
+            .recently_closed()
+            .iter()
+            .map(|r| r.title.as_str())
+            .collect();
+        assert_eq!(remaining, vec!["Tab 1", "Tab 3"]);
+        assert_eq!(mgr.active_tab().map(|t| t.id), Some(TabId::new(50)));
+        // Out-of-range index is a harmless no-op.
+        assert!(mgr.reopen_closed_tab_at(9, TabId::new(51)).unwrap().is_none());
+        assert_eq!(mgr.recently_closed().len(), 2);
+        // Duplicate live id is rejected without consuming the entry.
+        assert!(mgr.reopen_closed_tab_at(0, TabId::new(50)).is_err());
+        assert_eq!(mgr.recently_closed().len(), 2);
     }
 
     #[test]

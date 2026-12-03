@@ -53,10 +53,50 @@ pub struct DownloadViewItem {
     pub bytes_received: u64,
     /// Total expected bytes, if known.
     pub total_bytes: Option<u64>,
-    /// Human-readable status label (`"Completed"`, `"In progress"`, `"Cancelled"`, etc.).
-    pub status_label: String,
-    /// Whether the download completed and can be opened directly.
-    pub is_completed: bool,
+    /// Current status as shown in the native UI.
+    pub status: DownloadViewStatus,
+    /// Local transfer date is derived from this Unix timestamp (completion time when available).
+    pub timestamp_secs: i64,
+    /// Measured live transfer rate, when available.
+    pub bytes_per_second: Option<u64>,
+}
+
+/// Download states shown by the native Downloads page and toolbar menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadViewStatus {
+    /// A transfer with incoming data.
+    InProgress,
+    /// A transfer explicitly paused by the engine.
+    Paused,
+    /// A completed transfer.
+    Completed,
+    /// A transfer interrupted before completion.
+    Failed,
+    /// A transfer canceled by the user.
+    Canceled,
+    /// A completed transfer whose local file is gone.
+    Missing,
+}
+
+impl DownloadViewStatus {
+    /// Short status label for row badges and the recent downloads popup.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::InProgress => "In progress",
+            Self::Paused => "Paused",
+            Self::Completed => "Completed",
+            Self::Failed => "Interrupted",
+            Self::Canceled => "Canceled",
+            Self::Missing => "File missing",
+        }
+    }
+}
+
+impl DownloadViewItem {
+    /// Whether the row can open a local file.
+    pub fn can_open(&self) -> bool {
+        self.status == DownloadViewStatus::Completed && !self.target_path.is_empty()
+    }
 }
 
 /// Lightweight browsing history entry rendered in the native History surface (`Ctrl+H`).

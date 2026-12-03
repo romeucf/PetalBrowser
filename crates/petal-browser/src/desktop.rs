@@ -114,7 +114,7 @@ use petal_core::{
 use petal_engine_webview2::{DownloadNotice, PageEvent, WebView2EngineAdapter};
 use petal_storage::{StorageHandle, StorageWriteOp};
 use petal_ui::{
-    AudioState, ChromeViewModel, DownloadViewItem, HistoryViewItem, ImportFeedback,
+    AudioState, ChromeViewModel, DownloadViewItem, DownloadViewStatus, HistoryViewItem, ImportFeedback,
     ImportStatusTone, NativeHomeModel, NativeSurfaceHandle, NativeWindowChrome, OmniboxPopupItem,
     OmniboxPopupKind, PasswordPromptModel, SavedPasswordViewItem, TabStripItem, UiCommand,
     platform::win32::{
@@ -180,9 +180,20 @@ fn timestamp() -> i64 {
         .unwrap_or_default()
 }
 
+fn refresh_download_file(item: &mut DownloadViewItem) {
+    if matches!(item.status, DownloadViewStatus::Completed | DownloadViewStatus::Missing) {
+        match std::path::Path::new(&item.target_path).try_exists() {
+            Ok(true) => item.status = DownloadViewStatus::Completed,
+            Ok(false) => item.status = DownloadViewStatus::Missing,
+            Err(_) => {}
+        }
+    }
+}
+
 #[allow(clippy::struct_excessive_bools)]
 struct BrowserWindow {
     chrome: DesktopChrome,
+    last_downloads_tab: Option<TabId>,
     content_hwnd: isize,
     tabs: TabManager,
     hidden: BTreeMap<TabId, Instant>,
@@ -205,6 +216,7 @@ impl BrowserWindow {
             chrome,
             content_hwnd,
             tabs: TabManager::new(),
+            last_downloads_tab: None,
             hidden: BTreeMap::new(),
             keep: BTreeSet::new(),
             scroll: BTreeMap::new(),
@@ -347,18 +359,18 @@ pub(super) fn run(initial_urls: &[String]) -> Result<()> {
         .unwrap_or_default()
         .into_iter()
         .map(|d| DownloadViewItem {
+            timestamp_secs: d.completed_at_secs.unwrap_or(d.started_at_secs),
             filename: d.filename,
             url: d.url,
             target_path: d.target_path,
             bytes_received: d.bytes_received,
             total_bytes: d.total_bytes,
-            is_completed: d.state == "completed",
-            status_label: match d.state.as_str() {
-                "completed" => "Completed".to_owned(),
-                "cancelled" => "Cancelled".to_owned(),
-                "paused" => "Paused".to_owned(),
-                "failed" => "Failed".to_owned(),
-                _ => "In progress".to_owned(),
+            bytes_per_second: None,
+            status: match d.state.as_str() {
+                "completed" => DownloadViewStatus::Completed,
+                "cancelled" | "canceled" => DownloadViewStatus::Canceled,
+                "paused" => DownloadViewStatus::Paused,
+                _ => DownloadViewStatus::Failed,
             },
         })
         .collect();
@@ -657,6 +669,42 @@ impl Browser {
             .open_tab(id, profile, target, "New tab", false)?;
         self.sync_visibility(w_idx)?;
         self.windows[w_idx].chrome.focus_address();
+        Ok(())
+    }
+    fn open_link_in_new_tab(&mut self, source_tab: TabId, raw_url: &str) -> Result<()> {
+        let Some(w_idx) = self.window_index_for_tab(source_tab) else {
+            return Ok(());
+        };
+        let Some(source_idx) = self.windows[w_idx]
+            .tabs
+            .tabs()
+            .iter()
+            .position(|t| t.id == source_tab)
+        else {
+            return Ok(());
+        };
+        let profile = self.windows[w_idx].tabs.tabs()[source_idx].profile;
+        let prev_active = self.windows[w_idx].tabs.active_tab_id();
+        let target = NavigationTarget::Url(raw_url.to_owned());
+        let host_hwnd = self.windows[w_idx].content_hwnd;
+        let id = self.engine.create_tab_in_host(
+            host_hwnd,
+            CreateTabRequest {
+                profile,
+                initial_target: target.clone(),
+                pinned: false,
+            },
+        )?;
+        self.windows[w_idx].loading.insert(id);
+        self.windows[w_idx]
+            .tabs
+            .open_tab(id, profile, target, raw_url, false)?;
+        let insert_idx = (source_idx + 1).min(self.windows[w_idx].tabs.tabs().len() - 1);
+        let _ = self.windows[w_idx].tabs.reorder_tab(id, insert_idx);
+        if let Some(active_id) = prev_active {
+            let _ = self.windows[w_idx].tabs.activate_tab(active_id);
+        }
+        self.sync_visibility(w_idx)?;
         Ok(())
     }
     fn sync_fullscreen(&mut self, w_idx: usize) -> Result<()> {
@@ -1376,9 +1424,12 @@ impl Browser {
                 self.refresh_history()?;
             }
             UiCommand::OpenDownload(path) if !path.is_empty() => {
-                let _ = std::process::Command::new("explorer.exe")
-                    .arg(&path)
-                    .spawn();
+                if let Some(item) = self.downloads.iter_mut().find(|item| item.target_path == path) {
+                    refresh_download_file(item);
+                    if item.can_open() {
+                        let _ = std::process::Command::new("explorer.exe").arg(&path).spawn();
+                    }
+                }
             }
             UiCommand::OmniboxInputChanged {
                 query,
@@ -1674,29 +1725,38 @@ impl Browser {
             .filter(|s| !s.is_empty())
             .unwrap_or("download")
             .to_owned();
-        let (state_key, status_label, is_completed) = match notice.state {
-            DownloadState::Completed => ("completed", "Completed", true),
-            DownloadState::Cancelled => ("cancelled", "Cancelled", false),
-            DownloadState::Paused => ("paused", "Paused", false),
-            DownloadState::Failed(_) => ("failed", "Failed", false),
+        let (state_key, status) = match notice.state {
+            DownloadState::Completed => ("completed", DownloadViewStatus::Completed),
+            DownloadState::Cancelled => ("cancelled", DownloadViewStatus::Canceled),
+            DownloadState::Paused => ("paused", DownloadViewStatus::Paused),
+            DownloadState::Failed(_) => ("failed", DownloadViewStatus::Failed),
             DownloadState::Queued | DownloadState::InProgress => {
-                ("in_progress", "In progress", false)
+                ("in_progress", DownloadViewStatus::InProgress)
             }
         };
-        let view_item = DownloadViewItem {
+        let now = timestamp();
+        let existing = self.downloads.iter().position(|d| d.target_path == notice.target_path);
+        let previous = existing.map(|pos| &self.downloads[pos]);
+        let started_at = previous
+            .filter(|d| matches!(d.status, DownloadViewStatus::InProgress | DownloadViewStatus::Paused))
+            .map_or(now, |d| d.timestamp_secs);
+        let completed_at = (status == DownloadViewStatus::Completed).then(|| {
+            previous
+                .filter(|d| matches!(d.status, DownloadViewStatus::Completed | DownloadViewStatus::Missing))
+                .map_or(now, |d| d.timestamp_secs)
+        });
+        let mut view_item = DownloadViewItem {
             filename: filename.clone(),
             url: notice.url.clone(),
             target_path: notice.target_path.clone(),
             bytes_received: notice.bytes_received,
             total_bytes: notice.total_bytes,
-            status_label: status_label.to_owned(),
-            is_completed,
+            status,
+            timestamp_secs: completed_at.unwrap_or(started_at),
+            bytes_per_second: notice.bytes_per_second,
         };
-        if let Some(pos) = self
-            .downloads
-            .iter()
-            .position(|d| d.target_path == notice.target_path)
-        {
+        refresh_download_file(&mut view_item);
+        if let Some(pos) = existing {
             self.downloads[pos] = view_item;
         } else {
             self.downloads.insert(0, view_item);
@@ -1707,7 +1767,6 @@ impl Browser {
             .and_then(|w| self.windows[w].tabs.get_tab(notice.tab))
             .is_none_or(|t| t.profile == ProfileMode::Normal);
         if is_normal_profile && !notice.target_path.is_empty() {
-            let now = timestamp();
             self.storage
                 .enqueue_write(StorageWriteOp::UpsertDownload(DownloadRecord {
                     id: 0,
@@ -1718,8 +1777,8 @@ impl Browser {
                     bytes_received: notice.bytes_received,
                     total_bytes: notice.total_bytes,
                     state: state_key.to_owned(),
-                    started_at_secs: now,
-                    completed_at_secs: is_completed.then_some(now),
+                    started_at_secs: started_at,
+                    completed_at_secs: completed_at,
                 }))?;
         }
         Ok(())
@@ -1986,6 +2045,9 @@ impl Browser {
                     self.windows[w_idx].chrome.window.trigger_nav_pulse(forward);
                 }
             }
+            PageEvent::OpenLinkInNewTab { tab, url } => {
+                self.open_link_in_new_tab(tab, &url)?;
+            }
             PageEvent::Favicon(id, icon) => {
                 let Some(w_idx) = self.window_index_for_tab(id) else {
                     return Ok(());
@@ -2024,6 +2086,16 @@ impl Browser {
     }
     #[allow(clippy::too_many_lines)]
     fn render_window(&mut self, w_idx: usize) -> Result<()> {
+        let win = &mut self.windows[w_idx];
+        let downloads_tab = win.tabs.active_tab().and_then(|tab| {
+            (tab.target == NavigationTarget::NativeDownloads).then_some(tab.id)
+        });
+        if downloads_tab.is_some() && win.last_downloads_tab != downloads_tab {
+            for item in &mut self.downloads {
+                refresh_download_file(item);
+            }
+        }
+        win.last_downloads_tab = downloads_tab;
         let mergeable_windows = self.mergeable_windows_for(w_idx);
         let win = &self.windows[w_idx];
         let active = win.tabs.active_tab().ok_or("No active tab")?;

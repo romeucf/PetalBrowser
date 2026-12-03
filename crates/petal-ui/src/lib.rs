@@ -29,7 +29,8 @@ pub use model::{
 };
 pub use native_home::{
     BookmarkTile, BookmarkTreeNode, BrowserKind, DetectedBrowserItem, DownloadViewItem,
-    HistoryViewItem, ImportFeedback, ImportStatusTone, NativeHomeModel, SavedPasswordViewItem,
+    DownloadViewStatus, HistoryViewItem, ImportFeedback, ImportStatusTone, NativeHomeModel,
+    SavedPasswordViewItem,
 };
 pub use tab_strip::{
     TabStripHit, TabStripLayout, VirtualizedTabStrip, VisibleGroupPill, VisibleTabSlot,
