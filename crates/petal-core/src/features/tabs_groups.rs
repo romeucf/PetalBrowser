@@ -1071,7 +1071,11 @@ mod tests {
         assert_eq!(remaining, vec!["Tab 1", "Tab 3"]);
         assert_eq!(mgr.active_tab().map(|t| t.id), Some(TabId::new(50)));
         // Out-of-range index is a harmless no-op.
-        assert!(mgr.reopen_closed_tab_at(9, TabId::new(51)).unwrap().is_none());
+        assert!(
+            mgr.reopen_closed_tab_at(9, TabId::new(51))
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(mgr.recently_closed().len(), 2);
         // Duplicate live id is rejected without consuming the entry.
         assert!(mgr.reopen_closed_tab_at(0, TabId::new(50)).is_err());

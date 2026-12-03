@@ -303,3 +303,44 @@ pub fn draw_history_clock(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, color:
     canvas.draw_line_aa(cx, cy, cx, cy - 4.4, 1.5, color, 255);
     canvas.draw_line_aa(cx, cy, cx + 3.4, cy + 2.2, 1.5, color, 255);
 }
+
+/// Draws a compact three-dot horizontal overflow (`⋯`) icon for Speed Dial tile actions.
+pub fn draw_more_dots(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, color: RgbHex) {
+    canvas.fill_circle(cx - 4.2, cy, 1.25, color, 255);
+    canvas.fill_circle(cx, cy, 1.25, color, 255);
+    canvas.fill_circle(cx + 4.2, cy, 1.25, color, 255);
+}
+
+/// Draws a minimalist horizontal sliders icon for the Customize button.
+pub fn draw_sliders(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, color: RgbHex) {
+    canvas.draw_line_aa(cx - 6.0, cy - 3.6, cx + 6.0, cy - 3.6, 1.35, color, 255);
+    canvas.draw_line_aa(cx - 6.0, cy + 3.6, cx + 6.0, cy + 3.6, 1.35, color, 255);
+    canvas.fill_circle(cx - 2.0, cy - 3.6, 2.2, color, 255);
+    canvas.fill_circle(cx + 2.4, cy + 3.6, 2.2, color, 255);
+}
+
+/// Draws a minimalist pushpin icon for pinning a Most Visited suggestion into Speed Dial.
+pub fn draw_pin(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, color: RgbHex) {
+    canvas.draw_line_aa(cx - 3.0, cy - 4.0, cx + 3.0, cy - 4.0, 1.4, color, 255);
+    canvas.draw_line_aa(cx, cy - 4.0, cx, cy + 1.0, 1.4, color, 255);
+    canvas.draw_line_aa(cx - 4.0, cy + 1.0, cx + 4.0, cy + 1.0, 1.4, color, 255);
+    canvas.draw_line_aa(cx, cy + 1.0, cx, cy + 5.0, 1.3, color, 255);
+}
+
+/// Draws a compact bookmark ribbon outline icon for Quick Access.
+pub fn draw_bookmark_ribbon(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, color: RgbHex) {
+    canvas.draw_line_aa(cx - 4.0, cy - 5.5, cx + 4.0, cy - 5.5, 1.35, color, 255);
+    canvas.draw_line_aa(cx - 4.0, cy - 5.5, cx - 4.0, cy + 5.5, 1.35, color, 255);
+    canvas.draw_line_aa(cx + 4.0, cy - 5.5, cx + 4.0, cy + 5.5, 1.35, color, 255);
+    canvas.draw_line_aa(cx - 4.0, cy + 5.5, cx, cy + 2.2, 1.35, color, 255);
+    canvas.draw_line_aa(cx + 4.0, cy + 5.5, cx, cy + 2.2, 1.35, color, 255);
+}
+
+/// Draws a compact image frame icon for custom wallpaper selection.
+pub fn draw_image_frame(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, color: RgbHex) {
+    canvas.stroke_rounded_rect(cx - 6.5, cy - 5.0, cx + 6.5, cy + 5.0, 1.8, 1.25, color, 255);
+    canvas.fill_circle(cx - 2.6, cy - 1.8, 1.3, color, 255);
+    canvas.draw_line_aa(cx - 4.8, cy + 3.6, cx - 0.8, cy + 0.2, 1.2, color, 255);
+    canvas.draw_line_aa(cx - 0.8, cy + 0.2, cx + 1.6, cy + 2.4, 1.2, color, 255);
+    canvas.draw_line_aa(cx + 1.6, cy + 2.4, cx + 4.8, cy - 0.6, 1.2, color, 255);
+}

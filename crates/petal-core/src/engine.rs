@@ -431,6 +431,17 @@ pub enum EngineEvent {
 /// Callback type invoked synchronously on the control-plane thread for engine events.
 pub type EngineEventCallback = Box<dyn FnMut(EngineEvent)>;
 
+/// Control for an engine-owned download on its owner thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadControl {
+    /// Pause a transfer that is in progress.
+    Pause,
+    /// Resume an interrupted transfer if the engine supports it.
+    Resume,
+    /// Cancel a live transfer.
+    Cancel,
+}
+
 /// Errors returned by an [`EngineAdapter`] implementation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineError {
@@ -467,6 +478,18 @@ impl std::error::Error for EngineError {}
 /// `petal::ffi` bridge in `petal-ffi`, while [`crate::MockEngine`] provides a full
 /// deterministic zero-network simulator for tests and offline development.
 pub trait EngineAdapter {
+    /// Applies a control to a live download using its session-local operation identifier.
+    fn control_download(&mut self, _id: u64, _control: DownloadControl) -> Result<(), EngineError> {
+        Err(EngineError::BackendUnavailable(
+            "download controls unavailable".into(),
+        ))
+    }
+
+    /// Returns the configured download folder when the engine has an initialized profile.
+    fn download_directory(&self) -> Option<&std::path::Path> {
+        None
+    }
+
     /// Request tab-scoped web accessibility for a live `WebContents`.
     fn set_web_accessibility(&mut self, _tab: TabId, enabled: bool) -> Result<(), EngineError> {
         if enabled {

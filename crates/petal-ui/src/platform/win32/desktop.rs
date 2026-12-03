@@ -1,11 +1,13 @@
+use super::home_input::{close_overlay, submit_shortcut_modal};
+use super::home_view::compute_home_layout;
 use super::omnibox_popup::{OmniboxPopup, omnibox_anchor_rect};
 use super::password_prompt::PasswordPromptPopup;
 use super::{
     DESKTOP_CHROME_SCALE_DPI, SharedWindowState, Win32ChromeWindow, chrome_logical_width,
-    read_edit_text, scale_px_for_dpi, to_i32, translate_accelerator,
+    handle_downloads_key, read_edit_text, scale_px_for_dpi, to_i32, translate_accelerator,
 };
 use crate::CHROME_STRIP_HEIGHT_PX;
-use crate::theme::ChromeGeometry;
+use crate::theme::{ChromeGeometry, RectPx};
 use crate::{NativeWindowChrome, OmniboxPopupItem, PasswordPromptModel, UiCommand, UiError};
 use std::{
     cell::RefCell,
@@ -17,7 +19,7 @@ use windows_sys::Win32::{
     UI::{
         Input::KeyboardAndMouse::{
             GetFocus, GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE,
-            VK_MENU, VK_SHIFT, VK_UP,
+            VK_MENU, VK_SHIFT, VK_TAB, VK_UP,
         },
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
@@ -147,6 +149,10 @@ pub struct DesktopChrome {
     pub window: Win32ChromeWindow,
     edit: HWND,
     history_edit: HWND,
+    downloads_edit: HWND,
+    home_search_edit: HWND,
+    modal_name_edit: HWND,
+    modal_url_edit: HWND,
     popup: Rc<OmniboxPopup>,
     password_prompt: PasswordPromptPopup,
     hook_ctx: *mut AddressHookCtx,
@@ -211,16 +217,82 @@ impl DesktopChrome {
                 },
             )?
         };
+        // SAFETY: The parent and font belong to this UI thread.
+        let downloads_edit = unsafe {
+            create_child_edit(
+                window.hwnd,
+                &ChildEditSpec {
+                    bounds: (0, 0, 320, 22),
+                    visible: false,
+                    font,
+                    cue: "Search downloads by file or site",
+                    subclass_proc: None,
+                    subclass_id: 0,
+                    subclass_data: 0,
+                },
+            )?
+        };
+        // SAFETY: `window.hwnd` is live on the current thread and `hook_ctx` outlives subclasses.
+        let home_search_edit = unsafe {
+            create_child_edit(
+                window.hwnd,
+                &ChildEditSpec {
+                    bounds: (0, 0, 320, 24),
+                    visible: false,
+                    font,
+                    cue: "Search the web or enter URL...",
+                    subclass_proc: Some(home_search_edit_proc),
+                    subclass_id: 3,
+                    subclass_data: hook_ctx as usize,
+                },
+            )?
+        };
+        let modal_name_edit = unsafe {
+            create_child_edit(
+                window.hwnd,
+                &ChildEditSpec {
+                    bounds: (0, 0, 320, 22),
+                    visible: false,
+                    font,
+                    cue: "e.g., GitHub",
+                    subclass_proc: Some(modal_edit_proc),
+                    subclass_id: 4,
+                    subclass_data: hook_ctx as usize,
+                },
+            )?
+        };
+        let modal_url_edit = unsafe {
+            create_child_edit(
+                window.hwnd,
+                &ChildEditSpec {
+                    bounds: (0, 0, 320, 22),
+                    visible: false,
+                    font,
+                    cue: "https://example.com",
+                    subclass_proc: Some(modal_edit_proc),
+                    subclass_id: 5,
+                    subclass_data: hook_ctx as usize,
+                },
+            )?
+        };
         {
             let mut state = window.state.borrow_mut();
             state.omnibox_hwnd = edit;
             state.history_search_hwnd = history_edit;
+            state.downloads_search_hwnd = downloads_edit;
+            state.home_search_hwnd = home_search_edit;
+            state.modal_name_hwnd = modal_name_edit;
+            state.modal_url_hwnd = modal_url_edit;
         }
         super::default_browser::mark_interactive_window(window.hwnd);
         let desktop = Self {
             window,
             edit,
             history_edit,
+            downloads_edit,
+            home_search_edit,
+            modal_name_edit,
+            modal_url_edit,
             popup,
             password_prompt,
             hook_ctx,
@@ -240,7 +312,7 @@ impl DesktopChrome {
         let state = std::rc::Rc::downgrade(&self.window.state);
         let hwnd = self.window.hwnd;
         move |key| {
-            let handled = queue_shortcut(&state, key);
+            let handled = queue_shortcut(&state, hwnd, key);
             if handled {
                 unsafe {
                     windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd, 0, 0, 0);
@@ -262,6 +334,36 @@ impl DesktopChrome {
             SendMessageW(self.edit, EM_SETSEL, 0, -1);
         }
     }
+    /// Focuses the native Downloads search field.
+    pub fn focus_downloads_search(&self) {
+        // SAFETY: This editor is owned by the window on its UI thread.
+        unsafe {
+            SetFocus(self.downloads_edit);
+            SendMessageW(self.downloads_edit, EM_SETSEL, 0, -1);
+        }
+    }
+
+    /// Confirms permanent removal of the named local file before any disk work is scheduled.
+    pub fn confirm_download_deletion(&self, item: &crate::DownloadViewItem) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MessageBoxW,
+        };
+        let title = wide("Delete file from disk?");
+        let message = wide(&format!(
+            "Permanently delete {} from this device?\n\n{}\n\nThis also removes it from Downloads.",
+            item.filename, item.target_path
+        ));
+        // SAFETY: The strings are nul-terminated and the modal owner is live.
+        unsafe {
+            MessageBoxW(
+                self.window.hwnd,
+                message.as_ptr(),
+                title.as_ptr(),
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            ) == IDYES
+        }
+    }
+
     /// Moves focus to the History page search editor and selects its text.
     pub fn focus_history_search(&self) {
         if self.window.is_fullscreen() {
@@ -339,6 +441,39 @@ impl DesktopChrome {
             DESKTOP_CHROME_SCALE_DPI,
         );
         self.popup.show(anchor, typed_query, items, select_first);
+    }
+    /// Anchors and shows local autocomplete predictions beneath the New Tab Hero Search Bar.
+    pub fn set_home_search_predictions(&self, typed_query: &str, items: Vec<OmniboxPopupItem>) {
+        let focused = unsafe { GetFocus() == self.home_search_edit };
+        if !focused
+            || self.window.is_fullscreen()
+            || typed_query.trim().is_empty()
+            || items.is_empty()
+        {
+            self.popup.hide();
+            return;
+        }
+        let anchor_rect = {
+            let state = self.window.state.borrow();
+            let chrome_top =
+                ChromeGeometry::compute(state.chrome_width(), state.show_bookmarks_bar)
+                    .total_height_px;
+            let layout = compute_home_layout(&state, chrome_top);
+            layout.search_rect.map(|r| {
+                RectPx::new(
+                    r.x1,
+                    r.y1.saturating_sub(state.home_scroll_y),
+                    r.x2,
+                    r.y2.saturating_sub(state.home_scroll_y),
+                )
+            })
+        };
+        let Some(rect) = anchor_rect else {
+            self.popup.hide();
+            return;
+        };
+        let anchor = omnibox_anchor_rect(self.window.hwnd, rect, DESKTOP_CHROME_SCALE_DPI);
+        self.popup.show(anchor, typed_query, items, false);
     }
     /// Hides the floating omnibox autocomplete popup.
     pub fn hide_omnibox_popup(&self) {
@@ -464,7 +599,10 @@ pub fn dispatch_windows(chromes: &[&DesktopChrome]) -> Result<bool, UiError> {
                     .push_back(UiCommand::ReclaimIdle);
                 return Ok(true);
             }
-            if (msg.hwnd == chrome.edit || msg.hwnd == chrome.history_edit)
+            if (msg.hwnd == chrome.edit
+                || msg.hwnd == chrome.history_edit
+                || msg.hwnd == chrome.downloads_edit
+                || msg.hwnd == chrome.home_search_edit)
                 && matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
                 && u16::try_from(msg.wParam).is_ok_and(chrome.shortcut_sink())
             {
@@ -483,10 +621,17 @@ impl Drop for DesktopChrome {
             let mut state = self.window.state.borrow_mut();
             state.omnibox_hwnd = ptr::null_mut();
             state.history_search_hwnd = ptr::null_mut();
+            state.downloads_search_hwnd = ptr::null_mut();
+            state.home_search_hwnd = ptr::null_mut();
+            state.modal_name_hwnd = ptr::null_mut();
+            state.modal_url_hwnd = ptr::null_mut();
         }
         unsafe {
             RemoveWindowSubclass(self.edit, Some(address_proc), 1);
             RemoveWindowSubclass(self.history_edit, Some(history_edit_proc), 2);
+            RemoveWindowSubclass(self.home_search_edit, Some(home_search_edit_proc), 3);
+            RemoveWindowSubclass(self.modal_name_edit, Some(modal_edit_proc), 4);
+            RemoveWindowSubclass(self.modal_url_edit, Some(modal_edit_proc), 5);
             if !self.hook_ctx.is_null() {
                 drop(Box::from_raw(self.hook_ctx));
                 self.hook_ctx = ptr::null_mut();
@@ -688,9 +833,25 @@ unsafe extern "system" fn history_edit_proc(
     }
     if message == WM_KEYDOWN && key == usize::from(VK_ESCAPE) {
         unsafe {
+            let len = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextLengthW(edit);
+            if len > 0 {
+                windows_sys::Win32::UI::WindowsAndMessaging::SetWindowTextW(edit, [0_u16].as_ptr());
+            } else {
+                let parent = GetParent(edit);
+                if !parent.is_null() {
+                    SetFocus(parent);
+                }
+            }
+        }
+        return 0;
+    }
+    if message == WM_KEYDOWN && key == 0x28 {
+        // VK_DOWN moves focus from the search box into the history list.
+        unsafe {
             let parent = GetParent(edit);
             if !parent.is_null() {
                 SetFocus(parent);
+                SendMessageW(parent, WM_KEYDOWN, 0x28, 0);
             }
         }
         return 0;
@@ -698,7 +859,184 @@ unsafe extern "system" fn history_edit_proc(
     unsafe { DefSubclassProc(edit, message, key, flags) }
 }
 
-fn queue_shortcut(state: &Weak<RefCell<SharedWindowState>>, key: u16) -> bool {
+unsafe extern "system" fn home_search_edit_proc(
+    edit: HWND,
+    message: u32,
+    key: WPARAM,
+    flags: LPARAM,
+    _: usize,
+    ctx_ptr: usize,
+) -> LRESULT {
+    // SAFETY: `ctx_ptr` stays valid until after `RemoveWindowSubclass` in `DesktopChrome::drop`.
+    let ctx = unsafe { &*(ctx_ptr as *const AddressHookCtx) };
+    match message {
+        WM_KILLFOCUS => {
+            if let Some(popup) = ctx.popup.upgrade() {
+                popup.hide();
+            }
+        }
+        WM_KEYDOWN if key == usize::from(VK_UP) || key == usize::from(VK_DOWN) => {
+            if let (Some(popup), Some(state)) = (ctx.popup.upgrade(), ctx.state.upgrade())
+                && popup.is_visible()
+            {
+                let delta = if key == usize::from(VK_UP) { -1 } else { 1 };
+                if let Some(replacement) = popup.move_selection(delta) {
+                    let utf16_len = replacement.encode_utf16().count();
+                    let end = isize::try_from(utf16_len).unwrap_or(isize::MAX);
+                    state.borrow_mut().home_search_programmatic = true;
+                    unsafe {
+                        SetWindowTextW(edit, wide(&replacement).as_ptr());
+                        SendMessageW(edit, EM_SETSEL, utf16_len, end);
+                    }
+                    state.borrow_mut().home_search_programmatic = false;
+                }
+                return 0;
+            }
+        }
+        WM_KEYDOWN if key == 13 => {
+            if let Some(state) = ctx.state.upgrade() {
+                let active_item = ctx.popup.upgrade().and_then(|popup| {
+                    let chosen = popup.active_item();
+                    popup.hide();
+                    chosen
+                });
+                let text = read_edit_text(edit);
+                if let Some(item) = active_item {
+                    state
+                        .borrow_mut()
+                        .commands
+                        .push_back(UiCommand::SelectOmniboxSuggestion(item));
+                } else if !text.trim().is_empty() {
+                    state
+                        .borrow_mut()
+                        .commands
+                        .push_back(UiCommand::Navigate(text));
+                } else {
+                    return 0;
+                }
+                {
+                    let mut st = state.borrow_mut();
+                    st.home_search_programmatic = true;
+                    st.native_home_search.clear();
+                }
+                unsafe {
+                    SetWindowTextW(edit, wide("").as_ptr());
+                    let parent = GetParent(edit);
+                    if !parent.is_null() {
+                        SetFocus(parent);
+                    }
+                    PostMessageW(edit, 0, 0, 0);
+                }
+                state.borrow_mut().home_search_programmatic = false;
+            }
+            return 0;
+        }
+        WM_CHAR if key == 13 => return 0,
+        WM_KEYDOWN
+            if key == usize::from(b'A') && unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0 =>
+        {
+            unsafe { SendMessageW(edit, EM_SETSEL, 0, -1) };
+            return 0;
+        }
+        WM_KEYDOWN if key == usize::from(VK_ESCAPE) => {
+            if let Some(popup) = ctx.popup.upgrade()
+                && popup.is_visible()
+            {
+                popup.hide();
+                return 0;
+            }
+            let current = read_edit_text(edit);
+            if !current.is_empty() {
+                unsafe { SetWindowTextW(edit, wide("").as_ptr()) };
+                return 0;
+            }
+            unsafe {
+                let parent = GetParent(edit);
+                if !parent.is_null() {
+                    SetFocus(parent);
+                }
+            }
+            return 0;
+        }
+        WM_KEYDOWN if key == usize::from(VK_TAB) => {
+            if let Some(popup) = ctx.popup.upgrade() {
+                popup.hide();
+            }
+            unsafe {
+                let parent = GetParent(edit);
+                if !parent.is_null() {
+                    SetFocus(parent);
+                    PostMessageW(parent, WM_KEYDOWN, key, flags);
+                }
+            }
+            return 0;
+        }
+        _ => {}
+    }
+    unsafe { DefSubclassProc(edit, message, key, flags) }
+}
+
+unsafe extern "system" fn modal_edit_proc(
+    edit: HWND,
+    message: u32,
+    key: WPARAM,
+    flags: LPARAM,
+    _: usize,
+    ctx_ptr: usize,
+) -> LRESULT {
+    // SAFETY: `ctx_ptr` stays valid until after `RemoveWindowSubclass` in `DesktopChrome::drop`.
+    let ctx = unsafe { &*(ctx_ptr as *const AddressHookCtx) };
+    match message {
+        WM_KEYDOWN if key == 13 => {
+            if let Some(state) = ctx.state.upgrade() {
+                let parent = unsafe { GetParent(edit) };
+                if !parent.is_null() {
+                    submit_shortcut_modal(parent, &state);
+                }
+            }
+            return 0;
+        }
+        WM_CHAR if key == 13 || key == 9 => return 0,
+        WM_KEYDOWN if key == usize::from(VK_ESCAPE) => {
+            if let Some(state) = ctx.state.upgrade() {
+                let parent = unsafe { GetParent(edit) };
+                if !parent.is_null() {
+                    close_overlay(parent, &state);
+                }
+            }
+            return 0;
+        }
+        WM_KEYDOWN if key == usize::from(VK_TAB) => {
+            if let Some(state) = ctx.state.upgrade() {
+                let target = {
+                    let st = state.borrow();
+                    if edit == st.modal_name_hwnd {
+                        st.modal_url_hwnd
+                    } else {
+                        st.modal_name_hwnd
+                    }
+                };
+                if !target.is_null() {
+                    unsafe {
+                        SetFocus(target);
+                        SendMessageW(target, EM_SETSEL, 0, -1);
+                    }
+                }
+            }
+            return 0;
+        }
+        WM_KEYDOWN
+            if key == usize::from(b'A') && unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0 =>
+        {
+            unsafe { SendMessageW(edit, EM_SETSEL, 0, -1) };
+            return 0;
+        }
+        _ => {}
+    }
+    unsafe { DefSubclassProc(edit, message, key, flags) }
+}
+
+fn queue_shortcut(state: &Weak<RefCell<SharedWindowState>>, hwnd: HWND, key: u16) -> bool {
     let Some(state) = state.upgrade() else {
         return false;
     };
@@ -709,6 +1047,19 @@ fn queue_shortcut(state: &Weak<RefCell<SharedWindowState>>, key: u16) -> bool {
             GetKeyState(i32::from(VK_MENU)) < 0,
         )
     };
+    if super::handle_downloads_command_key(hwnd, &state, key, ctrl, shift, alt) {
+        return true;
+    }
+    // SAFETY: GetFocus only reads the current thread's focus.
+    let downloads_search = unsafe { GetFocus() } == state.borrow().downloads_search_hwnd;
+    if !ctrl
+        && !alt
+        && (matches!(key, super::VK_TAB | super::VK_F6)
+            || (downloads_search && matches!(key, VK_UP | VK_DOWN)))
+        && handle_downloads_key(hwnd, &state, key, shift)
+    {
+        return true;
+    }
     let mut state = state.borrow_mut();
     let Some(cmd) = translate_accelerator(key, ctrl, shift, alt, state.active_tab) else {
         return false;

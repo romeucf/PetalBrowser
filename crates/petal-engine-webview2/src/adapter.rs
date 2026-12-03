@@ -2,6 +2,7 @@ use crate::{
     filter::{Filters, ResourcePolicy},
     memory,
 };
+use petal_core::engine::DownloadControl;
 use petal_core::{
     CreateTabRequest, EngineAdapter, EngineError, EngineEvent, EngineEventCallback,
     FindInPageOptions, FindInPageResult, MAX_ZOOM_FACTOR, MIN_ZOOM_FACTOR, MemoryPressureLevel,
@@ -31,7 +32,7 @@ use webview2_com::{
         COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PROCESS_KIND,
         COREWEBVIEW2_PROCESS_KIND_RENDERER, CreateCoreWebView2EnvironmentWithOptions,
         GetAvailableCoreWebView2BrowserVersionString, ICoreWebView2, ICoreWebView2_2,
-        ICoreWebView2_8, ICoreWebView2_11, ICoreWebView2_15, ICoreWebView2_28,
+        ICoreWebView2_8, ICoreWebView2_11, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_28,
         ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2Environment,
         ICoreWebView2Environment8, ICoreWebView2Environment9, ICoreWebView2Environment10,
         ICoreWebView2Environment15,
@@ -44,14 +45,14 @@ use windows::{
     Win32::{
         Foundation::{HWND, RECT},
         Graphics::Imaging::{
-            CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPRGBA, GUID_WICPixelFormat32bppRGBA,
-            IWICBitmapDecoder, IWICImagingFactory, WICBitmapDitherTypeNone,
-            WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+            CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppPRGBA,
+            GUID_WICPixelFormat32bppRGBA, IWICBitmapDecoder, IWICImagingFactory,
+            WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
             WICDecodeMetadataCacheOnDemand,
         },
         System::Com::{
-            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-            CoUninitialize, IStream,
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
+            CoCreateInstance, CoInitializeEx, CoUninitialize, IStream,
         },
         UI::WindowsAndMessaging::GetClientRect,
     },
@@ -168,6 +169,94 @@ pub fn decode_favicon_bytes(bytes: &[u8]) -> Option<Box<[u8; 1024]>> {
         decode_icon_from_decoder(&factory, &decoder).ok()
     }
 }
+
+const MAX_WALLPAPER_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Decodes a local image file (`PNG`, `JPEG`, `BMP`, `WEBP`, `GIF`) off-UI-thread via `WIC`,
+/// scaling aspect-preservingly to fit inside `max_width x max_height`, into top-down `32bpp BGRA`.
+///
+/// Initializes COM cleanly on background worker threads and never holds a file handle lock open
+/// after reading. Returns `None` if the file is missing, oversized, or unreadable.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+pub fn decode_image_file_bgra(
+    path: &std::path::Path,
+    max_width: u32,
+    max_height: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_WALLPAPER_FILE_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let max_w = max_width.max(1);
+    let max_h = max_height.max(1);
+
+    unsafe {
+        let com_init = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _com_guard = com_init.is_ok().then_some(Apartment);
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let wic_stream = factory.CreateStream().ok()?;
+        wic_stream.InitializeFromMemory(&bytes).ok()?;
+        let stream: IStream = wic_stream.cast().ok()?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let (mut src_w, mut src_h) = (0_u32, 0_u32);
+        frame.GetSize(&raw mut src_w, &raw mut src_h).ok()?;
+        if src_w == 0 || src_h == 0 {
+            return None;
+        }
+        let scale = ((max_w as f64 / src_w as f64).min(max_h as f64 / src_h as f64)).min(1.0);
+        let dst_w = ((src_w as f64 * scale).round() as u32).clamp(1, max_w);
+        let dst_h = ((src_h as f64 * scale).round() as u32).clamp(1, max_h);
+
+        let converter = factory.CreateFormatConverter().ok()?;
+        if dst_w != src_w || dst_h != src_h {
+            let scaler = factory.CreateBitmapScaler().ok()?;
+            scaler
+                .Initialize(&frame, dst_w, dst_h, WICBitmapInterpolationModeFant)
+                .ok()?;
+            converter
+                .Initialize(
+                    &scaler,
+                    &GUID_WICPixelFormat32bppBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .ok()?;
+        } else {
+            converter
+                .Initialize(
+                    &frame,
+                    &GUID_WICPixelFormat32bppBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .ok()?;
+        }
+
+        let stride = dst_w.checked_mul(4)?;
+        let total_bytes = (stride as usize).checked_mul(dst_h as usize)?;
+        let mut pixels = vec![0_u8; total_bytes];
+        converter
+            .CopyPixels(std::ptr::null(), stride, pixels.as_mut_slice())
+            .ok()?;
+        Some((dst_w, dst_h, pixels))
+    }
+}
 struct Apartment;
 impl Drop for Apartment {
     fn drop(&mut self) {
@@ -182,6 +271,10 @@ pub struct DownloadNotice {
     pub tab: TabId,
     /// Monotonic session-local download ID.
     pub download_id: u64,
+    /// Whether this operation belongs to an off-the-record profile.
+    pub private: bool,
+    /// Whether the operation supports resuming in its current state.
+    pub can_resume: bool,
     /// Source URL.
     pub url: String,
     /// Local destination path on disk.
@@ -305,6 +398,8 @@ pub struct WebView2EngineAdapter {
     host_shortcuts: Rc<RefCell<BTreeMap<isize, ShortcutHandler>>>,
     next: u64,
     events: Rc<RefCell<Vec<PageEvent>>>,
+    downloads: memory::DownloadOperations,
+    download_directory: Option<PathBuf>,
     callback: Option<EngineEventCallback>,
     shortcut: ShortcutHandler,
     processes: crate::shutdown::Processes,
@@ -351,6 +446,8 @@ impl WebView2EngineAdapter {
             host_shortcuts: Rc::new(RefCell::new(host_shortcuts)),
             next: 1,
             events: Rc::default(),
+            downloads: Rc::default(),
+            download_directory: None,
             callback: None,
             shortcut,
             processes: crate::shutdown::Processes::default(),
@@ -495,7 +592,31 @@ impl WebView2EngineAdapter {
             };
         }
         let web = unsafe { controller.CoreWebView2() }.map_err(error)?;
-        let (activity, observing) = memory::Activity::observe(&web, id, self.events.clone());
+        if !private {
+            self.download_directory = web
+                .cast::<ICoreWebView2_13>()
+                .ok()
+                .and_then(|web| {
+                    // SAFETY: The profile and the output buffer belong to this STA.
+                    let mut path = PWSTR::null();
+                    unsafe {
+                        web.Profile()
+                            .ok()?
+                            .DefaultDownloadFolderPath(&raw mut path)
+                            .ok()?;
+                    };
+                    let value = take_pwstr(path);
+                    (!value.is_empty()).then(|| PathBuf::from(value))
+                })
+                .or_else(|| self.download_directory.take());
+        }
+        let (activity, observing) = memory::Activity::observe(
+            &web,
+            id,
+            private,
+            self.events.clone(),
+            self.downloads.clone(),
+        );
         let mut pid = 0;
         unsafe { web.BrowserProcessId(&raw mut pid) }.map_err(error)?;
         self.processes.track(pid);
@@ -1067,7 +1188,7 @@ impl WebView2EngineAdapter {
                 | PageEvent::CredentialSubmitted { tab: id, .. }
                 | PageEvent::SwipeNavigate { tab: id, .. }
                 | PageEvent::OpenLinkInNewTab { tab: id, .. } => id,
-                PageEvent::Download(d) => &d.tab,
+                PageEvent::Download(_) => return true,
             };
             self.tabs.get(id).is_some_and(|tab| tab.view.is_some())
         });
@@ -1709,10 +1830,40 @@ impl EngineAdapter for WebView2EngineAdapter {
             self.processes.observe(env);
         }
         self.tabs.clear();
+        self.downloads.borrow_mut().clear();
         self.environments = [None, None];
         self.pending_environments = [None, None];
         self.stopped = true;
         self.processes.finish()
+    }
+
+    fn control_download(&mut self, id: u64, control: DownloadControl) -> Result<()> {
+        let op = self
+            .downloads
+            .borrow()
+            .get(&id)
+            .map(|(_, op)| op.clone())
+            .ok_or_else(|| error("This download is no longer active"))?;
+        // SAFETY: The operation belongs to this STA. The registry borrow is released before COM calls.
+        unsafe {
+            match control {
+                DownloadControl::Pause => op.Pause(),
+                DownloadControl::Resume => {
+                    let mut can_resume = BOOL::default();
+                    op.CanResume(&raw mut can_resume).map_err(error)?;
+                    if !can_resume.as_bool() {
+                        return Err(error("This download cannot be resumed"));
+                    }
+                    op.Resume()
+                }
+                DownloadControl::Cancel => op.Cancel(),
+            }
+            .map_err(error)
+        }
+    }
+
+    fn download_directory(&self) -> Option<&std::path::Path> {
+        self.download_directory.as_deref()
     }
 }
 
@@ -2364,5 +2515,47 @@ mod tests {
             "Open link in new tab"
         );
         assert_eq!(open_link_in_new_tab_label(""), "Abrir link em nova aba");
+    }
+
+    #[test]
+    fn decode_image_file_bgra_decodes_valid_bmp_and_rejects_missing_or_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist.png");
+        assert!(decode_image_file_bgra(&missing, 1920, 1080).is_none());
+
+        let corrupt = dir.path().join("corrupt.png");
+        std::fs::write(&corrupt, b"not a valid image").unwrap();
+        assert!(decode_image_file_bgra(&corrupt, 1920, 1080).is_none());
+
+        // Minimal 2x2 24bpp uncompressed Windows BMP (solid #123456 RGB -> BGR 0x56, 0x34, 0x12).
+        let mut bmp = Vec::new();
+        // BITMAPFILEHEADER (14 bytes): "BM", size=70, reserved=0, offBits=54
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&70_u32.to_le_bytes());
+        bmp.extend_from_slice(&0_u32.to_le_bytes());
+        bmp.extend_from_slice(&54_u32.to_le_bytes());
+        // BITMAPINFOHEADER (40 bytes): 2x2, 1 plane, 24bpp, BI_RGB
+        bmp.extend_from_slice(&40_u32.to_le_bytes());
+        bmp.extend_from_slice(&2_i32.to_le_bytes());
+        bmp.extend_from_slice(&2_i32.to_le_bytes());
+        bmp.extend_from_slice(&1_u16.to_le_bytes());
+        bmp.extend_from_slice(&24_u16.to_le_bytes());
+        bmp.extend_from_slice(&0_u32.to_le_bytes());
+        bmp.extend_from_slice(&16_u32.to_le_bytes());
+        bmp.extend_from_slice(&0_i32.to_le_bytes());
+        bmp.extend_from_slice(&0_i32.to_le_bytes());
+        bmp.extend_from_slice(&0_u32.to_le_bytes());
+        bmp.extend_from_slice(&0_u32.to_le_bytes());
+        // 2 rows x (2 pixels * 3 bytes + 2 padding bytes) = 16 bytes
+        for _ in 0..2 {
+            bmp.extend_from_slice(&[0x56, 0x34, 0x12, 0x56, 0x34, 0x12, 0, 0]);
+        }
+        let valid = dir.path().join("valid.bmp");
+        std::fs::write(&valid, &bmp).unwrap();
+
+        let (w, h, bgra) = decode_image_file_bgra(&valid, 1920, 1080).expect("valid BMP decodes");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(bgra.len(), 2 * 2 * 4);
+        assert_eq!(&bgra[0..3], &[0x56, 0x34, 0x12]);
     }
 }

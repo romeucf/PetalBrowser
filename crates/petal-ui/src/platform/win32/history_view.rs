@@ -6,14 +6,20 @@ use std::mem::{size_of, zeroed};
 use std::ptr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows_sys::Win32::Foundation::{COLORREF, RECT};
+use windows_sys::Win32::Foundation::{COLORREF, GlobalFree, HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW, GdiFlush, HDC, IntersectClipRect, RGBQUAD,
     RestoreDC, SRCCOPY, SaveDC, SelectObject, SetBkMode, SetTextColor, SetViewportOrgEx,
     TRANSPARENT,
 };
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use super::{
     ClickAction, DEFAULT_DPI, DT_LEFT_ELLIPSIS, DT_NOPREFIX_FLAG, SharedWindowState,
@@ -22,7 +28,12 @@ use super::{
 use crate::UiCommand;
 use crate::canvas::PixelCanvas;
 use crate::history_layout::{
-    HistoryPageHit, HistoryPageLayout, domain_fallback_badge, format_display_url,
+    ControlStyle, DialogLayout, EmptyKind, HistoryLayoutInput, HistoryPageHit, HistoryPageLayout,
+    MenuLayout, ToastLayout, domain_fallback_badge, entry_span, format_display_url,
+};
+use crate::history_state::{
+    DeleteSpec, Disposition, GroupKind, HistoryAction, HistoryEffect, HistoryKey, HistoryRows,
+    TimeCtx,
 };
 use crate::icons;
 use crate::motion::lerp_rgb;
@@ -33,6 +44,52 @@ const DT_RIGHT_VCENTER_NOPREFIX: u32 = 0x0000_0026 | DT_NOPREFIX_FLAG;
 const DT_CENTER_WORDBREAK_NOPREFIX: u32 = 0x0000_0811;
 const TIME_ZONE_ID_STANDARD: u32 = 1;
 const TIME_ZONE_ID_DAYLIGHT: u32 = 2;
+const CF_UNICODETEXT: u32 = 13;
+
+/// Periodic Win32 timer ID driving undo toast expiry.
+pub(super) const HISTORY_TOAST_TIMER: usize = 0x5055;
+const HISTORY_TOAST_POLL_MS: u32 = 250;
+
+/// Cached derived [`HistoryRows`] so pointer moves, scroll ticks, and repaints stay `O(log N)`.
+#[derive(Debug, Default)]
+pub(super) struct HistoryRowsCache {
+    data_rev: u64,
+    state_rev: u64,
+    today_day: i64,
+    valid: bool,
+    rows: HistoryRows,
+}
+
+/// Copies UTF-8 text to the Windows clipboard as `CF_UNICODETEXT`.
+pub fn copy_text_to_clipboard(text: &str) -> bool {
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    let byte_len = wide.len().saturating_mul(size_of::<u16>());
+    // SAFETY: Standard Win32 clipboard sequence on the UI thread with valid global memory.
+    unsafe {
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+        if hmem.is_null() {
+            return false;
+        }
+        let dst = GlobalLock(hmem).cast::<u16>();
+        if dst.is_null() {
+            GlobalFree(hmem);
+            return false;
+        }
+        ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+        let _ = GlobalUnlock(hmem);
+        if OpenClipboard(GetActiveWindow()) == 0 {
+            GlobalFree(hmem);
+            return false;
+        }
+        let ok = EmptyClipboard() != 0 && !SetClipboardData(CF_UNICODETEXT, hmem).is_null();
+        let _ = CloseClipboard();
+        if !ok {
+            GlobalFree(hmem);
+        }
+        ok
+    }
+}
 
 /// Returns the current Unix timestamp in seconds.
 pub(super) fn current_unix_secs() -> i64 {
@@ -58,19 +115,58 @@ pub(super) fn local_utc_offset_secs() -> i64 {
     total_minutes.saturating_mul(-60)
 }
 
-/// Computes the current [`HistoryPageLayout`] for `state` at the given logical `chrome_top`.
+pub(super) fn time_ctx(state: &SharedWindowState) -> TimeCtx {
+    TimeCtx {
+        now_secs: current_unix_secs(),
+        now_ms: u64::try_from(state.history_origin.elapsed().as_millis()).unwrap_or(u64::MAX),
+        utc_offset_secs: local_utc_offset_secs(),
+    }
+}
+
+fn ensure_rows_cache(state: &SharedWindowState, time: &TimeCtx) {
+    let today = time.today_day();
+    let mut cache = state.history_rows_cache.borrow_mut();
+    if cache.valid
+        && cache.data_rev == state.history_revision
+        && cache.state_rev == state.history_state.revision
+        && cache.today_day == today
+    {
+        return;
+    }
+    cache.rows = state.history_state.build_rows(&state.history, time);
+    cache.data_rev = state.history_revision;
+    cache.state_rev = state.history_state.revision;
+    cache.today_day = today;
+    cache.valid = true;
+}
+
+/// Computes the current virtualized [`HistoryPageLayout`] for `state` at logical `chrome_top`.
 pub(super) fn compute_history_layout(
     state: &SharedWindowState,
     chrome_top: u32,
 ) -> HistoryPageLayout {
-    HistoryPageLayout::compute(
-        state.chrome_width(),
+    let time = time_ctx(state);
+    ensure_rows_cache(state, &time);
+    let cache = state.history_rows_cache.borrow();
+    let closed_visible = state.history_state.closed_visible(&state.recently_closed);
+    let logical_h = chrome_logical_px(state.client_height_px, state.chrome_scale_dpi);
+    let viewport_bottom_y = if chrome_top == 0 {
+        logical_h
+    } else {
+        logical_h.max(chrome_top)
+    };
+    HistoryPageLayout::compute(&HistoryLayoutInput {
+        chrome_width: state.chrome_width(),
         chrome_top,
-        &state.history,
-        &state.native_home_search,
-        current_unix_secs(),
-        local_utc_offset_secs(),
-    )
+        viewport_bottom_y,
+        scroll_y: state.history_scroll_y,
+        items: &state.history,
+        rows: &cache.rows,
+        closed: &state.recently_closed,
+        closed_visible: &closed_visible,
+        state: &state.history_state,
+        time,
+    })
 }
 
 /// Computes maximum vertical scroll distance for the timeline area below the sticky header.
@@ -93,26 +189,211 @@ pub(super) fn hit_test_history_page(
     layout.hit_test(x, y, chrome_top, state.history_scroll_y)
 }
 
+/// Arms or disarms the undo-toast expiry timer on `hwnd`.
+pub(super) fn sync_toast_timer(hwnd: HWND, state: &mut SharedWindowState) {
+    let need = state.showing_native_home
+        && state.native_home_show_history
+        && state.history_state.toast.is_some();
+    if need && !state.history_toast_timer_armed {
+        // SAFETY: `hwnd` is a live window owned by this UI thread.
+        state.history_toast_timer_armed =
+            unsafe { SetTimer(hwnd, HISTORY_TOAST_TIMER, HISTORY_TOAST_POLL_MS, None) } != 0;
+    } else if !need && state.history_toast_timer_armed {
+        // SAFETY: `hwnd` owns `HISTORY_TOAST_TIMER` on this UI thread.
+        unsafe { KillTimer(hwnd, HISTORY_TOAST_TIMER) };
+        state.history_toast_timer_armed = false;
+    }
+}
+
+/// Advances the toast timer; returns `true` when the toast expired and a repaint is needed.
+pub(super) fn tick_toast_timer(hwnd: HWND, state: &mut SharedWindowState) -> bool {
+    let had = state.history_state.toast.is_some();
+    let time = time_ctx(state);
+    let _ = state
+        .history_state
+        .apply(&state.history, &time, HistoryAction::Tick);
+    let has = state.history_state.toast.is_some();
+    sync_toast_timer(hwnd, state);
+    had && !has
+}
+
+fn dispatch_effects(state: &mut SharedWindowState, effects: Vec<HistoryEffect>) -> ClickAction {
+    let mut action = ClickAction::None;
+    for fx in effects {
+        match fx {
+            HistoryEffect::Navigate { url, disposition } => match disposition {
+                Disposition::CurrentTab => state.commands.push_back(UiCommand::Navigate(url)),
+                Disposition::BackgroundTab => {
+                    state.commands.push_back(UiCommand::OpenUrlInNewTab {
+                        url,
+                        background: true,
+                    })
+                }
+                Disposition::Incognito => {
+                    state.commands.push_back(UiCommand::OpenUrlInIncognito(url));
+                }
+            },
+            HistoryEffect::OpenMany(urls) => {
+                for url in urls {
+                    state.commands.push_back(UiCommand::OpenUrlInNewTab {
+                        url,
+                        background: true,
+                    });
+                }
+            }
+            HistoryEffect::Delete { spec, .. } => match spec {
+                DeleteSpec::Urls(urls) if urls.len() == 1 => {
+                    if let Some(url) = urls.into_iter().next() {
+                        state.commands.push_back(UiCommand::DeleteHistoryEntry(url));
+                    }
+                }
+                DeleteSpec::Urls(urls) => {
+                    state.commands.push_back(UiCommand::DeleteHistoryUrls(urls));
+                }
+                DeleteSpec::Since { start_secs } => {
+                    state
+                        .commands
+                        .push_back(UiCommand::DeleteHistorySince(start_secs));
+                }
+                DeleteSpec::Host(host) => {
+                    state.commands.push_back(UiCommand::ForgetHistorySite(host));
+                }
+                DeleteSpec::All => {
+                    state.commands.push_back(UiCommand::ClearHistory);
+                }
+            },
+            HistoryEffect::Restore(entries) => {
+                state
+                    .commands
+                    .push_back(UiCommand::RestoreHistoryEntries(entries));
+            }
+            HistoryEffect::CopyUrl(url) => {
+                state.commands.push_back(UiCommand::CopyToClipboard(url));
+            }
+            HistoryEffect::Bookmark { url, title } => {
+                state
+                    .commands
+                    .push_back(UiCommand::BookmarkUrl { title, url });
+            }
+            HistoryEffect::RestoreClosedTab(stack_index) => {
+                state
+                    .commands
+                    .push_back(UiCommand::ReopenClosedTabAt(stack_index));
+            }
+            HistoryEffect::SetSearchText(text) => {
+                state.native_home_search.clone_from(&text);
+                if text.is_empty() {
+                    action = ClickAction::ClearHistorySearch(state.history_search_hwnd);
+                }
+            }
+            HistoryEffect::FocusSearch => {
+                if !state.history_search_hwnd.is_null() {
+                    action = ClickAction::FocusEdit(state.history_search_hwnd);
+                }
+            }
+        }
+    }
+    action
+}
+
+fn clamp_scroll(state: &mut SharedWindowState, chrome_top: u32) {
+    let max_scroll = history_max_scroll(state, chrome_top);
+    state.history_scroll_y = state.history_scroll_y.min(max_scroll);
+}
+
+fn scroll_focus_into_view(state: &mut SharedWindowState, chrome_top: u32) {
+    let Some(focus_url) = state.history_state.focus.as_deref() else {
+        return;
+    };
+    let Some(item_idx) = state.history.iter().position(|it| it.url == focus_url) else {
+        return;
+    };
+    let time = time_ctx(state);
+    ensure_rows_cache(state, &time);
+    let layout = compute_history_layout(state, 0);
+    let cache = state.history_rows_cache.borrow();
+    let Some((y1, y2)) = entry_span(&cache.rows, layout.timeline_top_y, item_idx) else {
+        return;
+    };
+    drop(cache);
+    let view_h = chrome_logical_px(state.client_height_px, state.chrome_scale_dpi)
+        .saturating_sub(chrome_top);
+    let vis_top = state
+        .history_scroll_y
+        .saturating_add(layout.header_bottom_y);
+    let vis_bot = state.history_scroll_y.saturating_add(view_h);
+    let pad = 12_u32;
+    if y1 < vis_top.saturating_add(pad) {
+        state.history_scroll_y = y1
+            .saturating_sub(layout.header_bottom_y)
+            .saturating_sub(pad);
+    } else if y2.saturating_add(pad) > vis_bot {
+        state.history_scroll_y = y2.saturating_add(pad).saturating_sub(view_h);
+    }
+    clamp_scroll(state, chrome_top);
+}
+
+fn apply_action(
+    hwnd: HWND,
+    state: &mut SharedWindowState,
+    chrome_top: u32,
+    action: HistoryAction,
+) -> ClickAction {
+    let time = time_ctx(state);
+    let effects = state.history_state.apply(&state.history, &time, action);
+    let click = dispatch_effects(state, effects);
+    clamp_scroll(state, chrome_top);
+    sync_toast_timer(hwnd, state);
+    click
+}
+
 /// Handles a primary pointer click inside the native History page and queues [`UiCommand`]s.
 pub(super) fn handle_history_page_click(
+    hwnd: HWND,
     state: &mut SharedWindowState,
     x: u32,
     y: u32,
     chrome_top: u32,
+    ctrl: bool,
+    shift: bool,
 ) -> ClickAction {
     let layout = compute_history_layout(state, chrome_top);
     let Some(hit) = layout.hit_test(x, y, chrome_top, state.history_scroll_y) else {
         return ClickAction::None;
     };
     match hit {
+        HistoryPageHit::Inert => ClickAction::None,
         HistoryPageHit::ClearHistory => {
             if !state.history.is_empty() {
-                state.commands.push_back(UiCommand::ClearHistory);
+                apply_action(hwnd, state, chrome_top, HistoryAction::OpenClearDialog)
+            } else {
+                ClickAction::None
             }
-            ClickAction::None
         }
-        HistoryPageHit::ClearSearch | HistoryPageHit::EmptyClearSearch => {
+        HistoryPageHit::ClearSearch => {
             state.native_home_search.clear();
+            let _ = apply_action(
+                hwnd,
+                state,
+                chrome_top,
+                HistoryAction::SetQuery(String::new()),
+            );
+            state
+                .commands
+                .push_back(UiCommand::SearchHistory(String::new()));
+            ClickAction::ClearHistorySearch(state.history_search_hwnd)
+        }
+        HistoryPageHit::EmptyClearSearch => {
+            state.native_home_search.clear();
+            state.history_state.date_filter = crate::history_state::DateFilter::All;
+            state.history_state.site_filter = None;
+            let _ = apply_action(
+                hwnd,
+                state,
+                chrome_top,
+                HistoryAction::SetQuery(String::new()),
+            );
+            state.history_state.revision = state.history_state.revision.wrapping_add(1);
             state
                 .commands
                 .push_back(UiCommand::SearchHistory(String::new()));
@@ -125,22 +406,256 @@ pub(super) fn handle_history_page_click(
                 ClickAction::FocusEdit(state.history_search_hwnd)
             }
         }
-        HistoryPageHit::DeleteEntry(idx) => {
-            if let Some(item) = state.history.get(idx) {
-                state
-                    .commands
-                    .push_back(UiCommand::DeleteHistoryEntry(item.url.clone()));
-            }
-            ClickAction::None
+        HistoryPageHit::Checkbox(idx) => {
+            let Some(url) = state.history.get(idx).map(|it| it.url.clone()) else {
+                return ClickAction::None;
+            };
+            apply_action(
+                hwnd,
+                state,
+                chrome_top,
+                HistoryAction::ToggleCheckbox { url, shift },
+            )
         }
         HistoryPageHit::Entry(idx) => {
-            if let Some(item) = state.history.get(idx) {
-                state
-                    .commands
-                    .push_back(UiCommand::Navigate(item.url.clone()));
-            }
-            ClickAction::None
+            let Some(url) = state.history.get(idx).map(|it| it.url.clone()) else {
+                return ClickAction::None;
+            };
+            apply_action(
+                hwnd,
+                state,
+                chrome_top,
+                HistoryAction::ClickEntry { url, ctrl, shift },
+            )
         }
+        HistoryPageHit::MenuBtn(idx) => {
+            let Some(url) = state.history.get(idx).map(|it| it.url.clone()) else {
+                return ClickAction::None;
+            };
+            apply_action(
+                hwnd,
+                state,
+                chrome_top,
+                HistoryAction::OpenMenu { url, x, y },
+            )
+        }
+        HistoryPageHit::DeleteEntry(idx) => {
+            let Some(url) = state.history.get(idx).map(|it| it.url.clone()) else {
+                return ClickAction::None;
+            };
+            apply_action(hwnd, state, chrome_top, HistoryAction::DeleteEntry(url))
+        }
+        HistoryPageHit::RunToggle(idx) => {
+            let Some(url) = state.history.get(idx).map(|it| it.url.clone()) else {
+                return ClickAction::None;
+            };
+            apply_action(hwnd, state, chrome_top, HistoryAction::ToggleRun(url))
+        }
+        HistoryPageHit::SiteHeader(group_idx) => {
+            let site = site_key_for_group(state, group_idx);
+            if let Some(site) = site {
+                apply_action(hwnd, state, chrome_top, HistoryAction::ToggleSite(site))
+            } else {
+                ClickAction::None
+            }
+        }
+        HistoryPageHit::SiteClear(group_idx) => {
+            let site = site_key_for_group(state, group_idx);
+            if let Some(site) = site {
+                apply_action(hwnd, state, chrome_top, HistoryAction::ForgetSite(site))
+            } else {
+                ClickAction::None
+            }
+        }
+        HistoryPageHit::PaneTab(pane) => {
+            apply_action(hwnd, state, chrome_top, HistoryAction::SetPane(pane))
+        }
+        HistoryPageHit::ViewToggle(view) => {
+            apply_action(hwnd, state, chrome_top, HistoryAction::SetView(view))
+        }
+        HistoryPageHit::DateChip => {
+            apply_action(hwnd, state, chrome_top, HistoryAction::CycleDateFilter)
+        }
+        HistoryPageHit::SortChip => apply_action(hwnd, state, chrome_top, HistoryAction::CycleSort),
+        HistoryPageHit::CollapseToggle => {
+            apply_action(hwnd, state, chrome_top, HistoryAction::ToggleCollapseRuns)
+        }
+        HistoryPageHit::SiteFilterClear => {
+            apply_action(hwnd, state, chrome_top, HistoryAction::ClearSiteFilter)
+        }
+        HistoryPageHit::BulkOpen => {
+            apply_action(hwnd, state, chrome_top, HistoryAction::OpenSelected)
+        }
+        HistoryPageHit::BulkDelete => {
+            apply_action(hwnd, state, chrome_top, HistoryAction::DeleteSelected)
+        }
+        HistoryPageHit::BulkCancel => {
+            apply_action(hwnd, state, chrome_top, HistoryAction::CancelSelection)
+        }
+        HistoryPageHit::ClosedEntry(ci) => {
+            let Some(stack_index) = state.recently_closed.get(ci).map(|c| c.stack_index) else {
+                return ClickAction::None;
+            };
+            apply_action(
+                hwnd,
+                state,
+                chrome_top,
+                HistoryAction::RestoreClosed(stack_index),
+            )
+        }
+        HistoryPageHit::DialogOption(range) => {
+            apply_action(hwnd, state, chrome_top, HistoryAction::DialogSelect(range))
+        }
+        HistoryPageHit::DialogConfirm => {
+            apply_action(hwnd, state, chrome_top, HistoryAction::DialogConfirm)
+        }
+        HistoryPageHit::DialogCancel | HistoryPageHit::DialogBackdrop => {
+            apply_action(hwnd, state, chrome_top, HistoryAction::DialogCancel)
+        }
+        HistoryPageHit::MenuItem(idx) => {
+            apply_action(hwnd, state, chrome_top, HistoryAction::MenuActivate(idx))
+        }
+        HistoryPageHit::MenuBackdrop => {
+            apply_action(hwnd, state, chrome_top, HistoryAction::CloseMenu)
+        }
+        HistoryPageHit::ToastUndo => apply_action(hwnd, state, chrome_top, HistoryAction::Undo),
+    }
+}
+
+/// Handles a middle-click inside the native History page (opens row in background tab).
+pub(super) fn handle_history_middle_click(
+    hwnd: HWND,
+    state: &mut SharedWindowState,
+    x: u32,
+    y: u32,
+    chrome_top: u32,
+) -> bool {
+    let layout = compute_history_layout(state, chrome_top);
+    match layout.hit_test(x, y, chrome_top, state.history_scroll_y) {
+        Some(HistoryPageHit::Entry(idx) | HistoryPageHit::Checkbox(idx)) => {
+            if let Some(url) = state.history.get(idx).map(|it| it.url.clone()) {
+                let _ = apply_action(
+                    hwnd,
+                    state,
+                    chrome_top,
+                    HistoryAction::MiddleClickEntry(url),
+                );
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Handles a right-click inside the native History page (opens context menu on row).
+pub(super) fn handle_history_right_click(
+    hwnd: HWND,
+    state: &mut SharedWindowState,
+    x: u32,
+    y: u32,
+    chrome_top: u32,
+) -> bool {
+    let layout = compute_history_layout(state, chrome_top);
+    let hit = layout.hit_test(x, y, chrome_top, state.history_scroll_y);
+    match hit {
+        Some(
+            HistoryPageHit::Entry(idx)
+            | HistoryPageHit::Checkbox(idx)
+            | HistoryPageHit::MenuBtn(idx)
+            | HistoryPageHit::DeleteEntry(idx)
+            | HistoryPageHit::RunToggle(idx),
+        ) => {
+            if let Some(url) = state.history.get(idx).map(|it| it.url.clone()) {
+                let _ = apply_action(
+                    hwnd,
+                    state,
+                    chrome_top,
+                    HistoryAction::OpenMenu { url, x, y },
+                );
+                return true;
+            }
+            false
+        }
+        _ => {
+            if state.history_state.menu.is_some() {
+                let _ = apply_action(hwnd, state, chrome_top, HistoryAction::CloseMenu);
+                return true;
+            }
+            false
+        }
+    }
+}
+
+/// Handles `WM_KEYDOWN` when the native History page is active.
+///
+/// Returns `Some(ClickAction)` when the key was consumed by the History page.
+pub(super) fn handle_history_keydown(
+    hwnd: HWND,
+    state: &mut SharedWindowState,
+    vk: u16,
+    ctrl: bool,
+    alt: bool,
+    chrome_top: u32,
+) -> Option<ClickAction> {
+    if alt {
+        return None;
+    }
+    if ctrl {
+        return match vk {
+            0x46 => Some(apply_action(
+                hwnd,
+                state,
+                chrome_top,
+                HistoryAction::FocusSearch,
+            )),
+            0x41 => Some(apply_action(
+                hwnd,
+                state,
+                chrome_top,
+                HistoryAction::SelectAll,
+            )),
+            _ => None,
+        };
+    }
+    let action = match vk {
+        0x1B => HistoryAction::Escape,
+        0x26 => HistoryAction::Key(HistoryKey::Up),
+        0x28 => HistoryAction::Key(HistoryKey::Down),
+        0x21 => HistoryAction::Key(HistoryKey::PageUp),
+        0x22 => HistoryAction::Key(HistoryKey::PageDown),
+        0x24 => HistoryAction::Key(HistoryKey::Home),
+        0x23 => HistoryAction::Key(HistoryKey::End),
+        0x0D => HistoryAction::Key(HistoryKey::Enter),
+        0x2E => HistoryAction::Key(HistoryKey::Delete),
+        0x20 => HistoryAction::Key(HistoryKey::Space),
+        _ => return None,
+    };
+    let is_nav = matches!(
+        action,
+        HistoryAction::Key(
+            HistoryKey::Up
+                | HistoryKey::Down
+                | HistoryKey::PageUp
+                | HistoryKey::PageDown
+                | HistoryKey::Home
+                | HistoryKey::End
+        )
+    );
+    let click = apply_action(hwnd, state, chrome_top, action);
+    if is_nav {
+        scroll_focus_into_view(state, chrome_top);
+    }
+    Some(click)
+}
+
+fn site_key_for_group(state: &SharedWindowState, group_idx: usize) -> Option<String> {
+    let time = time_ctx(state);
+    ensure_rows_cache(state, &time);
+    let cache = state.history_rows_cache.borrow();
+    match cache.rows.groups.get(group_idx).map(|g| &g.kind) {
+        Some(GroupKind::Site { site, .. }) => Some(site.clone()),
+        _ => None,
     }
 }
 
@@ -255,6 +770,18 @@ pub(super) fn paint_native_history_cpu(
         GdiFlush();
         paint_sticky_header_texts(mem_dc, state, &layout, dpi);
 
+        // Pass 5: In-surface overlays (toast, context menu, clear dialog) above everything.
+        if layout.toast.is_some() || layout.menu.is_some() || layout.dialog.is_some() {
+            GdiFlush();
+            {
+                let mut canvas = PixelCanvas::new(bits, w_u32, h_u32);
+                canvas.set_transform(scale, 0);
+                paint_overlay_shapes(&mut canvas, state, &layout);
+            }
+            GdiFlush();
+            paint_overlay_texts(mem_dc, state, &layout, dpi);
+        }
+
         BitBlt(hdc, 0, top, body_w, body_h, mem_dc, 0, 0, SRCCOPY);
 
         SelectObject(mem_dc, old_bmp);
@@ -310,10 +837,10 @@ fn paint_timeline_shapes(
 
             let ic_x = well.center_x() as f32;
             let ic_y = well.center_y() as f32;
-            if state.native_home_search.trim().is_empty() {
-                icons::draw_history_clock(canvas, ic_x, ic_y, colors::TEXT_MUTED);
-            } else {
+            if layout.empty_kind == Some(EmptyKind::NoMatches) {
                 icons::draw_search(canvas, ic_x, ic_y, colors::TEXT_MUTED);
+            } else {
+                icons::draw_history_clock(canvas, ic_x, ic_y, colors::TEXT_MUTED);
             }
 
             if let Some(btn) = layout.empty_clear_search_btn {
@@ -347,6 +874,47 @@ fn paint_timeline_shapes(
         return;
     }
 
+    if let Some(card) = layout.closed_card {
+        paint_rect_rounded(canvas, card, CARD_RADIUS_PX, colors::SURFACE_CARD, 255);
+        stroke_rect_rounded(
+            canvas,
+            card,
+            CARD_RADIUS_PX,
+            1.0,
+            colors::BORDER_SUBTLE,
+            255,
+        );
+        for (pos, row) in layout.closed_rows.iter().enumerate() {
+            if pos > 0 || row.row_rect.y1 > card.y1 {
+                canvas.h_line(
+                    to_i32(row.row_rect.x1.saturating_add(16)).unwrap_or(0),
+                    to_i32(row.row_rect.y1).unwrap_or(0),
+                    to_i32(row.row_rect.x2.saturating_sub(16)).unwrap_or(0),
+                    colors::BORDER_SUBTLE,
+                );
+            }
+            if state.history_hovered == Some(HistoryPageHit::ClosedEntry(row.closed_index)) {
+                let highlight = RectPx::new(
+                    row.row_rect.x1.saturating_add(5),
+                    row.row_rect.y1.saturating_add(3),
+                    row.row_rect.x2.saturating_sub(5),
+                    row.row_rect.y2.saturating_sub(3),
+                );
+                paint_rect_rounded(canvas, highlight, 9.0, colors::SURFACE_ROW_HOVER, 255);
+            }
+            if let Some(item) = state.recently_closed.get(row.closed_index) {
+                paint_avatar(
+                    canvas,
+                    row.avatar_rect,
+                    &item.url,
+                    item.favicon_rgba_16x16.as_deref(),
+                );
+            }
+        }
+        return;
+    }
+
+    let multi = state.history_state.multi_select();
     for section in &layout.sections {
         if !is_visible(section.heading_y, section.card_rect.y2, vis_min, vis_max) {
             continue;
@@ -367,11 +935,77 @@ fn paint_timeline_shapes(
             255,
         );
 
-        for (row_pos, row) in section.rows.iter().enumerate() {
+        if let Some(hdr) = &section.site_header {
+            let hdr_hovered = matches!(
+                state.history_hovered,
+                Some(HistoryPageHit::SiteHeader(gi) | HistoryPageHit::SiteClear(gi))
+                    if gi == section.group_index
+            );
+            if hdr_hovered {
+                let hi = RectPx::new(
+                    hdr.rect.x1 + 4,
+                    hdr.rect.y1 + 3,
+                    hdr.rect.x2 - 4,
+                    hdr.rect.y2 - 3,
+                );
+                paint_rect_rounded(canvas, hi, 9.0, colors::SURFACE_ROW_HOVER, 255);
+            }
+            if hdr.expanded {
+                icons::draw_chevron_down(
+                    canvas,
+                    hdr.chevron_cx as f32,
+                    hdr.chevron_cy as f32,
+                    colors::TEXT_SECONDARY,
+                );
+            } else {
+                icons::draw_chevron_right(
+                    canvas,
+                    hdr.chevron_cx as f32,
+                    hdr.chevron_cy as f32,
+                    colors::TEXT_MUTED,
+                );
+            }
+            if let Some(rep) = state.history.get(hdr.rep_item) {
+                paint_avatar(
+                    canvas,
+                    hdr.avatar_rect,
+                    &rep.url,
+                    rep.favicon_rgba_16x16.as_deref(),
+                );
+            }
+            let clr_hover =
+                state.history_hovered == Some(HistoryPageHit::SiteClear(section.group_index));
+            let rad = hdr.clear_btn.height() as f32 * 0.5;
+            paint_rect_rounded(
+                canvas,
+                hdr.clear_btn,
+                rad,
+                if clr_hover {
+                    colors::DANGER_GHOST_BG_HOVER
+                } else {
+                    colors::DANGER_GHOST_BG
+                },
+                255,
+            );
+            stroke_rect_rounded(
+                canvas,
+                hdr.clear_btn,
+                rad,
+                1.0,
+                if clr_hover {
+                    colors::DANGER_GHOST_BORDER_HOVER
+                } else {
+                    colors::DANGER_GHOST_BORDER
+                },
+                255,
+            );
+        }
+
+        for row in &section.rows {
             if !is_visible(row.row_rect.y1, row.row_rect.y2, vis_min, vis_max) {
                 continue;
             }
-            if row_pos > 0 {
+            if row.row_rect.y1 > section.card_rect.y1 {
                 canvas.h_line(
                     to_i32(row.row_rect.x1.saturating_add(16)).unwrap_or(0),
                     to_i32(row.row_rect.y1).unwrap_or(0),
@@ -380,25 +1014,141 @@ fn paint_timeline_shapes(
                 );
             }
 
+            let Some(item) = state.history.get(row.entry_index) else {
+                continue;
+            };
+            let selected = state.history_state.selected.contains(&item.url);
+            let focused = state.history_state.focus.as_deref() == Some(item.url.as_str());
             let row_hovered = matches!(
                 state.history_hovered,
-                Some(HistoryPageHit::Entry(idx) | HistoryPageHit::DeleteEntry(idx))
-                    if idx == row.entry_index
+                Some(
+                    HistoryPageHit::Entry(idx)
+                        | HistoryPageHit::Checkbox(idx)
+                        | HistoryPageHit::MenuBtn(idx)
+                        | HistoryPageHit::DeleteEntry(idx)
+                        | HistoryPageHit::RunToggle(idx)
+                ) if idx == row.entry_index
             );
-            if row_hovered {
-                let highlight = RectPx::new(
-                    row.row_rect.x1.saturating_add(5),
-                    row.row_rect.y1.saturating_add(3),
-                    row.row_rect.x2.saturating_sub(5),
-                    row.row_rect.y2.saturating_sub(3),
-                );
+            let highlight = RectPx::new(
+                row.row_rect.x1.saturating_add(5),
+                row.row_rect.y1.saturating_add(3),
+                row.row_rect.x2.saturating_sub(5),
+                row.row_rect.y2.saturating_sub(3),
+            );
+            if selected {
+                let tint = lerp_rgb(colors::SURFACE_CARD, colors::ACCENT_INDIGO, 0.16);
+                paint_rect_rounded(canvas, highlight, 9.0, tint, 255);
+            } else if row_hovered {
                 paint_rect_rounded(canvas, highlight, 9.0, colors::SURFACE_ROW_HOVER, 255);
             }
-
-            if let Some(item) = state.history.get(row.entry_index) {
-                paint_row_avatar(canvas, row.avatar_rect, item);
+            if focused {
+                stroke_rect_rounded(canvas, highlight, 9.0, 1.5, colors::ACCENT_INDIGO, 220);
             }
 
+            // Checkbox replaces the avatar on hover, selection, or active multi-select mode.
+            let show_checkbox = multi || selected || row_hovered;
+            if show_checkbox {
+                let cb_size = 20_u32;
+                let cx1 = row.avatar_rect.center_x().saturating_sub(cb_size / 2);
+                let cy1 = row.avatar_rect.center_y().saturating_sub(cb_size / 2);
+                let cb = RectPx::new(cx1, cy1, cx1 + cb_size, cy1 + cb_size);
+                let cb_hover =
+                    state.history_hovered == Some(HistoryPageHit::Checkbox(row.entry_index));
+                if selected {
+                    paint_rect_rounded(canvas, cb, 6.0, colors::ACCENT_INDIGO, 255);
+                    icons::draw_check(
+                        canvas,
+                        cb.center_x() as f32,
+                        cb.center_y() as f32,
+                        0.85,
+                        colors::WHITE,
+                    );
+                } else {
+                    paint_rect_rounded(canvas, cb, 6.0, colors::SURFACE_ELEVATED, 255);
+                    stroke_rect_rounded(
+                        canvas,
+                        cb,
+                        6.0,
+                        1.2,
+                        if cb_hover {
+                            colors::ACCENT_INDIGO
+                        } else {
+                            colors::BORDER_STRONG
+                        },
+                        255,
+                    );
+                }
+            } else {
+                paint_avatar(
+                    canvas,
+                    row.avatar_rect,
+                    &item.url,
+                    item.favicon_rgba_16x16.as_deref(),
+                );
+            }
+
+            if let Some(pill) = row.run_pill {
+                let p_hover =
+                    state.history_hovered == Some(HistoryPageHit::RunToggle(row.entry_index));
+                paint_rect_rounded(
+                    canvas,
+                    pill,
+                    pill.height() as f32 * 0.5,
+                    if row.run_expanded || p_hover {
+                        colors::SURFACE_GHOST_HOVER
+                    } else {
+                        colors::SURFACE_ELEVATED
+                    },
+                    255,
+                );
+                stroke_rect_rounded(
+                    canvas,
+                    pill,
+                    pill.height() as f32 * 0.5,
+                    1.0,
+                    if row.run_expanded {
+                        colors::ACCENT_INDIGO
+                    } else {
+                        colors::BORDER_DEFAULT
+                    },
+                    255,
+                );
+            }
+
+            // Trailing `⋯` context-menu button.
+            let menu_hovered =
+                state.history_hovered == Some(HistoryPageHit::MenuBtn(row.entry_index));
+            if menu_hovered {
+                paint_rect_rounded(
+                    canvas,
+                    row.menu_btn,
+                    ROW_ICON_BTN_RADIUS_PX,
+                    colors::SURFACE_GHOST_HOVER,
+                    255,
+                );
+                stroke_rect_rounded(
+                    canvas,
+                    row.menu_btn,
+                    ROW_ICON_BTN_RADIUS_PX,
+                    1.0,
+                    colors::BORDER_DEFAULT,
+                    255,
+                );
+            }
+            let dot_col = if menu_hovered {
+                colors::TEXT_PRIMARY
+            } else if row_hovered {
+                colors::TEXT_SECONDARY
+            } else {
+                colors::ICON_MUTED
+            };
+            let mcy = row.menu_btn.center_y() as f32;
+            let mcx = row.menu_btn.center_x() as f32;
+            for dx in [-4.5_f32, 0.0, 4.5] {
+                canvas.fill_circle(mcx + dx, mcy, 1.4, dot_col, 255);
+            }
+
+            // Trailing `×` delete button.
             let del_hovered =
                 state.history_hovered == Some(HistoryPageHit::DeleteEntry(row.entry_index));
             if del_hovered {
@@ -437,12 +1187,13 @@ fn paint_timeline_shapes(
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn paint_row_avatar(
+fn paint_avatar(
     canvas: &mut PixelCanvas<'_>,
     avatar_rect: RectPx,
-    item: &crate::HistoryViewItem,
+    url: &str,
+    favicon: Option<&[u8; 1024]>,
 ) {
-    if let Some(favicon) = item.favicon_rgba_16x16.as_deref() {
+    if let Some(favicon) = favicon {
         paint_rect_rounded(
             canvas,
             avatar_rect,
@@ -464,7 +1215,7 @@ fn paint_row_avatar(
         return;
     }
 
-    if let Some((_initial, hue)) = domain_fallback_badge(&item.url) {
+    if let Some((_initial, hue)) = domain_fallback_badge(url) {
         let base = 0x18_18_22;
         let bg = lerp_rgb(base, hue, 0.16);
         let border = lerp_rgb(base, hue, 0.34);
@@ -522,20 +1273,26 @@ fn paint_timeline_texts(
 
     if let Some(empty_card) = layout.empty_card_rect {
         if is_visible(empty_card.y1, empty_card.y2, vis_min, vis_max) {
-            let query = state.native_home_search.trim();
-            let (title, detail) = if query.is_empty() {
-                (
+            let query = state.history_state.query.trim();
+            let (title, detail) = match layout.empty_kind {
+                Some(EmptyKind::NoClosedTabs) => (
+                    "No recently closed tabs".to_owned(),
+                    "Tabs you close in this window will appear here so you can restore them in one click."
+                        .to_owned(),
+                ),
+                Some(EmptyKind::NoMatches) => {
+                    let msg = if query.is_empty() {
+                        "No history entries match the active filters.".to_owned()
+                    } else {
+                        format!("No pages matched \"{query}\". Try another keyword or clear your filters.")
+                    };
+                    ("No matching history".to_owned(), msg)
+                }
+                _ => (
                     "No browsing history yet".to_owned(),
                     "Pages you visit in Petal will appear here, stored locally on your device."
                         .to_owned(),
-                )
-            } else {
-                (
-                    "No matching history".to_owned(),
-                    format!(
-                        "No pages matched \"{query}\". Try another keyword or clear your search."
-                    ),
-                )
+                ),
             };
             draw_text_rect(
                 dc,
@@ -568,7 +1325,7 @@ fn paint_timeline_texts(
                 let hovered = state.history_hovered == Some(HistoryPageHit::EmptyClearSearch);
                 draw_text_rect(
                     dc,
-                    "Clear search",
+                    "Clear filters",
                     sc(btn.x1),
                     sc(btn.y1),
                     sc(btn.x2),
@@ -582,29 +1339,134 @@ fn paint_timeline_texts(
                 );
             }
         }
-    } else {
-        for section in &layout.sections {
-            if !is_visible(section.heading_y, section.card_rect.y2, vis_min, vis_max) {
+    } else if layout.closed_card.is_some() {
+        for row in &layout.closed_rows {
+            let Some(item) = state.recently_closed.get(row.closed_index) else {
                 continue;
+            };
+            if item.favicon_rgba_16x16.is_none() {
+                draw_monogram(dc, primary_font, row.avatar_rect, &item.url, dpi);
             }
             if !primary_font.is_null() {
                 unsafe { SelectObject(dc, primary_font.cast()) };
             }
-            let section_heading = if section.count == 1 {
-                format!("{}  ·  1 visit", section.label)
+            let display_url = format_display_url(&item.url);
+            let title_text = if item.title.trim().is_empty() {
+                display_url.as_str()
             } else {
-                format!("{}  ·  {} visits", section.label, section.count)
+                item.title.as_str()
             };
             draw_text_rect(
                 dc,
-                &section_heading,
-                sc(layout.left.saturating_add(4)),
-                sc(section.heading_y),
-                sc(layout.right),
-                sc(section.heading_y.saturating_add(22)),
-                color_from_u32(colors::TEXT_SECONDARY),
+                title_text,
+                sc(row.text_x1),
+                sc(row.row_rect.y1.saturating_add(8)),
+                sc(row.text_x2),
+                sc(row.row_rect.y1.saturating_add(30)),
+                color_from_u32(colors::TEXT_PRIMARY),
                 DT_LEFT_ELLIPSIS,
             );
+            if !state.small_font.is_null() {
+                unsafe { SelectObject(dc, state.small_font.cast()) };
+            }
+            draw_text_rect(
+                dc,
+                &display_url,
+                sc(row.text_x1),
+                sc(row.row_rect.y1.saturating_add(31)),
+                sc(row.text_x2),
+                sc(row.row_rect.y1.saturating_add(50)),
+                color_from_u32(colors::TEXT_MUTED),
+                DT_LEFT_ELLIPSIS,
+            );
+            if row.time_rect.width() > 0 {
+                draw_text_rect(
+                    dc,
+                    &row.time_label,
+                    sc(row.time_rect.x1),
+                    sc(row.time_rect.y1),
+                    sc(row.time_rect.x2),
+                    sc(row.time_rect.y2),
+                    color_from_u32(colors::TEXT_MUTED),
+                    DT_RIGHT_VCENTER_NOPREFIX,
+                );
+            }
+        }
+    } else {
+        let multi = state.history_state.multi_select();
+        for section in &layout.sections {
+            if !is_visible(section.heading_y, section.card_rect.y2, vis_min, vis_max) {
+                continue;
+            }
+            if section.has_heading {
+                if !primary_font.is_null() {
+                    unsafe { SelectObject(dc, primary_font.cast()) };
+                }
+                let section_heading = if section.count == 1 {
+                    format!("{}  ·  1 visit", section.label)
+                } else {
+                    format!("{}  ·  {} visits", section.label, section.count)
+                };
+                draw_text_rect(
+                    dc,
+                    &section_heading,
+                    sc(layout.left.saturating_add(4)),
+                    sc(section.heading_y),
+                    sc(layout.right),
+                    sc(section.heading_y.saturating_add(22)),
+                    color_from_u32(colors::TEXT_SECONDARY),
+                    DT_LEFT_ELLIPSIS,
+                );
+            }
+            if let Some(hdr) = &section.site_header {
+                if let Some(rep) = state.history.get(hdr.rep_item)
+                    && rep.favicon_rgba_16x16.is_none()
+                {
+                    draw_monogram(dc, primary_font, hdr.avatar_rect, &rep.url, dpi);
+                }
+                if !primary_font.is_null() {
+                    unsafe { SelectObject(dc, primary_font.cast()) };
+                }
+                draw_text_rect(
+                    dc,
+                    &section.label,
+                    sc(hdr.text_x1),
+                    sc(hdr.rect.y1 + 5),
+                    sc(hdr.text_x2),
+                    sc(hdr.rect.y1 + 24),
+                    color_from_u32(colors::TEXT_PRIMARY),
+                    DT_LEFT_ELLIPSIS,
+                );
+                if !state.small_font.is_null() {
+                    unsafe { SelectObject(dc, state.small_font.cast()) };
+                }
+                draw_text_rect(
+                    dc,
+                    &hdr.subtitle,
+                    sc(hdr.text_x1),
+                    sc(hdr.rect.y1 + 24),
+                    sc(hdr.text_x2),
+                    sc(hdr.rect.y1 + 42),
+                    color_from_u32(colors::TEXT_MUTED),
+                    DT_LEFT_ELLIPSIS,
+                );
+                let clr_hover =
+                    state.history_hovered == Some(HistoryPageHit::SiteClear(section.group_index));
+                draw_text_rect(
+                    dc,
+                    "Clear",
+                    sc(hdr.clear_btn.x1),
+                    sc(hdr.clear_btn.y1),
+                    sc(hdr.clear_btn.x2),
+                    sc(hdr.clear_btn.y2),
+                    color_from_u32(if clr_hover {
+                        colors::DANGER_GHOST_TEXT_HOVER
+                    } else {
+                        colors::DANGER_GHOST_TEXT
+                    }),
+                    DT_CENTER_VCENTER_NOPREFIX,
+                );
+            }
 
             for row in &section.rows {
                 if !is_visible(row.row_rect.y1, row.row_rect.y2, vis_min, vis_max) {
@@ -613,30 +1475,22 @@ fn paint_timeline_texts(
                 let Some(item) = state.history.get(row.entry_index) else {
                     continue;
                 };
-
-                // Domain-initial monogram inside fallback avatar well when no favicon is present.
-                if item.favicon_rgba_16x16.is_none()
-                    && let Some((initial, hue)) = domain_fallback_badge(&item.url)
-                {
-                    if !primary_font.is_null() {
-                        unsafe { SelectObject(dc, primary_font.cast()) };
-                    }
-                    let mut buf = [0_u8; 4];
-                    let letter = initial.encode_utf8(&mut buf);
-                    let ink = lerp_rgb(hue, colors::WHITE, 0.30);
-                    draw_text_rect(
-                        dc,
-                        letter,
-                        sc(row.avatar_rect.x1),
-                        sc(row.avatar_rect.y1),
-                        sc(row.avatar_rect.x2),
-                        sc(row.avatar_rect.y2),
-                        color_from_u32(ink),
-                        DT_CENTER_VCENTER_NOPREFIX,
-                    );
+                let selected = state.history_state.selected.contains(&item.url);
+                let row_hovered = matches!(
+                    state.history_hovered,
+                    Some(
+                        HistoryPageHit::Entry(idx)
+                            | HistoryPageHit::Checkbox(idx)
+                            | HistoryPageHit::MenuBtn(idx)
+                            | HistoryPageHit::DeleteEntry(idx)
+                            | HistoryPageHit::RunToggle(idx)
+                    ) if idx == row.entry_index
+                );
+                let show_checkbox = multi || selected || row_hovered;
+                if !show_checkbox && item.favicon_rgba_16x16.is_none() {
+                    draw_monogram(dc, primary_font, row.avatar_rect, &item.url, dpi);
                 }
 
-                // Primary page title (or display URL fallback when untitled).
                 if !primary_font.is_null() {
                     unsafe { SelectObject(dc, primary_font.cast()) };
                 }
@@ -657,7 +1511,6 @@ fn paint_timeline_texts(
                     DT_LEFT_ELLIPSIS,
                 );
 
-                // Muted single-line domain/URL subtitle + right-aligned local timestamp.
                 if !state.small_font.is_null() {
                     unsafe { SelectObject(dc, state.small_font.cast()) };
                 }
@@ -671,6 +1524,23 @@ fn paint_timeline_texts(
                     color_from_u32(colors::TEXT_MUTED),
                     DT_LEFT_ELLIPSIS,
                 );
+                if let Some(pill) = row.run_pill {
+                    let lbl = if row.run_expanded {
+                        "Hide".to_owned()
+                    } else {
+                        format!("+{}", row.run_extra)
+                    };
+                    draw_text_rect(
+                        dc,
+                        &lbl,
+                        sc(pill.x1),
+                        sc(pill.y1),
+                        sc(pill.x2),
+                        sc(pill.y2),
+                        color_from_u32(colors::TEXT_SECONDARY),
+                        DT_CENTER_VCENTER_NOPREFIX,
+                    );
+                }
                 if row.time_rect.width() > 0 {
                     draw_text_rect(
                         dc,
@@ -687,7 +1557,6 @@ fn paint_timeline_texts(
         }
     }
 
-    // Quiet local-only footer caption with low-contrast zero-renderer indicator.
     if is_visible(
         layout.footer_y,
         layout.footer_y.saturating_add(24),
@@ -715,6 +1584,36 @@ fn paint_timeline_texts(
     }
 }
 
+fn draw_monogram(
+    dc: HDC,
+    font: windows_sys::Win32::Graphics::Gdi::HFONT,
+    avatar_rect: RectPx,
+    url: &str,
+    dpi: u32,
+) {
+    let Some((initial, hue)) = domain_fallback_badge(url) else {
+        return;
+    };
+    let sc = |v: u32| to_i32(scale_px_for_dpi(v, dpi)).unwrap_or(0);
+    if !font.is_null() {
+        // SAFETY: `font` is owned by the window.
+        unsafe { SelectObject(dc, font.cast()) };
+    }
+    let mut buf = [0_u8; 4];
+    let letter = initial.encode_utf8(&mut buf);
+    let ink = lerp_rgb(hue, colors::WHITE, 0.30);
+    draw_text_rect(
+        dc,
+        letter,
+        sc(avatar_rect.x1),
+        sc(avatar_rect.y1),
+        sc(avatar_rect.x2),
+        sc(avatar_rect.y2),
+        color_from_u32(ink),
+        DT_CENTER_VCENTER_NOPREFIX,
+    );
+}
+
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn paint_sticky_header_shapes(
     canvas: &mut PixelCanvas<'_>,
@@ -724,7 +1623,6 @@ fn paint_sticky_header_shapes(
     view_w: u32,
     view_h: u32,
 ) {
-    // Opaque sticky header backdrop occluding scrolled cards cleanly.
     canvas.fill_rect(
         0,
         0,
@@ -741,7 +1639,6 @@ fn paint_sticky_header_shapes(
         );
     }
 
-    // Count pill next to "History".
     let count_rad = layout.count_pill_rect.height() as f32 * 0.5;
     paint_rect_rounded(
         canvas,
@@ -759,7 +1656,6 @@ fn paint_sticky_header_shapes(
         255,
     );
 
-    // Subtle low-contrast "0 Blink Renderers" pill badge (moved out of primary heading).
     if let Some(status_rect) = layout.status_pill_rect {
         let status_rad = status_rect.height() as f32 * 0.5;
         paint_rect_rounded(canvas, status_rect, status_rad, colors::SURFACE_CARD, 255);
@@ -773,7 +1669,6 @@ fn paint_sticky_header_shapes(
         );
     }
 
-    // Destructive "Clear History" pill button (.btn--danger-ghost parity).
     if let Some(clear_rect) = layout.clear_btn {
         let clear_hover = state.history_hovered == Some(HistoryPageHit::ClearHistory);
         let clear_rad = clear_rect.height() as f32 * 0.5;
@@ -802,7 +1697,6 @@ fn paint_sticky_header_shapes(
         );
     }
 
-    // Rounded pill search container matching Password Manager .search-box.
     let search_rad = layout.search_rect.height() as f32 * 0.5;
     let search_hovered = matches!(
         state.history_hovered,
@@ -864,6 +1758,72 @@ fn paint_sticky_header_shapes(
                 colors::TEXT_MUTED
             },
         );
+    }
+
+    // Header controls (segmented toggles, filter chips, or bulk-action bar).
+    for c in &layout.controls {
+        if c.style == ControlStyle::Caption {
+            continue;
+        }
+        let hovered = state.history_hovered == Some(c.hit);
+        let rad = match c.style {
+            ControlStyle::SegLeft | ControlStyle::SegRight => 8.0,
+            _ => c.rect.height() as f32 * 0.5,
+        };
+        let (fill, border) = match c.style {
+            ControlStyle::DangerButton => (
+                if hovered {
+                    colors::DANGER_GHOST_BG_HOVER
+                } else {
+                    colors::DANGER_GHOST_BG
+                },
+                if hovered {
+                    colors::DANGER_GHOST_BORDER_HOVER
+                } else {
+                    colors::DANGER_GHOST_BORDER
+                },
+            ),
+            ControlStyle::SegLeft
+            | ControlStyle::SegRight
+            | ControlStyle::Chip
+            | ControlStyle::ChipClose => {
+                if c.active {
+                    (
+                        lerp_rgb(colors::SURFACE_ELEVATED, colors::ACCENT_INDIGO, 0.22),
+                        colors::ACCENT_INDIGO,
+                    )
+                } else if hovered {
+                    (colors::SURFACE_GHOST_HOVER, colors::BORDER_STRONG)
+                } else {
+                    (colors::SURFACE_CARD, colors::BORDER_SUBTLE)
+                }
+            }
+            ControlStyle::Button => (
+                if hovered {
+                    colors::SURFACE_GHOST_HOVER
+                } else {
+                    colors::SURFACE_ELEVATED
+                },
+                if hovered {
+                    colors::BORDER_STRONG
+                } else {
+                    colors::BORDER_DEFAULT
+                },
+            ),
+            ControlStyle::Caption => unreachable!(),
+        };
+        paint_rect_rounded(canvas, c.rect, rad, fill, 255);
+        stroke_rect_rounded(canvas, c.rect, rad, 1.0, border, 255);
+        if c.style == ControlStyle::ChipClose {
+            icons::draw_close(
+                canvas,
+                c.rect.x2.saturating_sub(12) as f32,
+                c.rect.center_y() as f32,
+                3.2,
+                1.2,
+                colors::TEXT_PRIMARY,
+            );
+        }
     }
 
     // Minimalist scrollbar thumb when timeline content overflows the visible viewport.
@@ -928,10 +1888,9 @@ fn paint_sticky_header_texts(
     if !state.small_font.is_null() {
         unsafe { SelectObject(dc, state.small_font.cast()) };
     }
-    let count_text = state.history.len().to_string();
     draw_text_rect(
         dc,
-        &count_text,
+        &layout.count_label,
         sc(layout.count_pill_rect.x1),
         sc(layout.count_pill_rect.y1),
         sc(layout.count_pill_rect.x2),
@@ -971,16 +1930,52 @@ fn paint_sticky_header_texts(
         );
     }
 
+    for c in &layout.controls {
+        let hovered = state.history_hovered == Some(c.hit);
+        let col = match c.style {
+            ControlStyle::DangerButton => {
+                if hovered {
+                    colors::DANGER_GHOST_TEXT_HOVER
+                } else {
+                    colors::DANGER_GHOST_TEXT
+                }
+            }
+            ControlStyle::Caption => colors::TEXT_PRIMARY,
+            _ if c.active || hovered => colors::TEXT_PRIMARY,
+            _ => colors::TEXT_SECONDARY,
+        };
+        let x2 = if c.style == ControlStyle::ChipClose {
+            c.rect.x2.saturating_sub(18)
+        } else {
+            c.rect.x2
+        };
+        let flags = if c.style == ControlStyle::Caption {
+            DT_LEFT_ELLIPSIS
+        } else {
+            DT_CENTER_VCENTER_NOPREFIX
+        };
+        draw_text_rect(
+            dc,
+            &c.label,
+            sc(c.rect.x1.saturating_add(4)),
+            sc(c.rect.y1),
+            sc(x2.saturating_sub(4)),
+            sc(c.rect.y2),
+            color_from_u32(col),
+            flags,
+        );
+    }
+
     // Headless / test fallback when no native Win32 child EDIT control is attached.
     if state.history_search_hwnd.is_null() {
         if !state.ui_font.is_null() {
             unsafe { SelectObject(dc, state.ui_font.cast()) };
         }
-        let (text, color) = if state.native_home_search.is_empty() {
+        let (text, color) = if state.history_state.query.is_empty() {
             ("Search history...", color_from_u32(colors::TEXT_MUTED))
         } else {
             (
-                state.native_home_search.as_str(),
+                state.history_state.query.as_str(),
                 color_from_u32(colors::TEXT_PRIMARY),
             )
         };
@@ -993,6 +1988,351 @@ fn paint_sticky_header_texts(
             sc(layout.search_rect.y2),
             color,
             DT_LEFT_ELLIPSIS,
+        );
+    }
+
+    if !old_font.is_null() {
+        // SAFETY: Restore previous font on `dc`.
+        unsafe { SelectObject(dc, old_font) };
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn paint_overlay_shapes(
+    canvas: &mut PixelCanvas<'_>,
+    state: &SharedWindowState,
+    layout: &HistoryPageLayout,
+) {
+    if let Some(toast) = &layout.toast {
+        paint_toast_shapes(canvas, state, toast);
+    }
+    if let Some(menu) = &layout.menu {
+        paint_menu_shapes(canvas, state, menu);
+    }
+    if let Some(dlg) = &layout.dialog {
+        paint_dialog_shapes(canvas, state, dlg);
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn paint_toast_shapes(
+    canvas: &mut PixelCanvas<'_>,
+    state: &SharedWindowState,
+    toast: &ToastLayout,
+) {
+    let rad = toast.rect.height() as f32 * 0.5;
+    paint_rect_rounded(canvas, toast.rect, rad, colors::SURFACE_ELEVATED, 250);
+    stroke_rect_rounded(canvas, toast.rect, rad, 1.0, colors::BORDER_STRONG, 255);
+    if state.history_hovered == Some(HistoryPageHit::ToastUndo) {
+        paint_rect_rounded(
+            canvas,
+            toast.undo_rect,
+            toast.undo_rect.height() as f32 * 0.5,
+            colors::SURFACE_GHOST_HOVER,
+            255,
+        );
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn paint_menu_shapes(canvas: &mut PixelCanvas<'_>, state: &SharedWindowState, menu: &MenuLayout) {
+    paint_rect_rounded(canvas, menu.rect, 11.0, colors::SURFACE_ELEVATED, 255);
+    stroke_rect_rounded(canvas, menu.rect, 11.0, 1.0, colors::BORDER_STRONG, 255);
+    let key_hover = state.history_state.menu.as_ref().and_then(|m| m.hover);
+    for (i, item) in menu.items.iter().enumerate() {
+        let hovered = item.enabled
+            && (state.history_hovered == Some(HistoryPageHit::MenuItem(i)) || key_hover == Some(i));
+        if hovered {
+            let fill = if item.item.is_danger() {
+                colors::DANGER_GHOST_BG_HOVER
+            } else {
+                colors::SURFACE_GHOST_HOVER
+            };
+            paint_rect_rounded(canvas, item.rect, 7.0, fill, 255);
+        }
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn paint_dialog_shapes(
+    canvas: &mut PixelCanvas<'_>,
+    state: &SharedWindowState,
+    dlg: &DialogLayout,
+) {
+    paint_rect_rounded(canvas, dlg.backdrop, 0.0, 0x05_05_08, 175);
+    paint_rect_rounded(canvas, dlg.card, CARD_RADIUS_PX, colors::SURFACE_CARD, 255);
+    stroke_rect_rounded(
+        canvas,
+        dlg.card,
+        CARD_RADIUS_PX,
+        1.0,
+        colors::BORDER_STRONG,
+        255,
+    );
+
+    let selected_range = state.history_state.dialog.map(|d| d.range);
+    for &(rect, range, _) in &dlg.options {
+        let chosen = selected_range == Some(range);
+        let hovered = state.history_hovered == Some(HistoryPageHit::DialogOption(range));
+        let fill = if chosen {
+            lerp_rgb(colors::SURFACE_ELEVATED, colors::ACCENT_INDIGO, 0.18)
+        } else if hovered {
+            colors::SURFACE_ROW_HOVER
+        } else {
+            colors::SURFACE_ELEVATED
+        };
+        paint_rect_rounded(canvas, rect, 9.0, fill, 255);
+        stroke_rect_rounded(
+            canvas,
+            rect,
+            9.0,
+            1.0,
+            if chosen {
+                colors::ACCENT_INDIGO
+            } else {
+                colors::BORDER_SUBTLE
+            },
+            255,
+        );
+        let rcx = rect.x1.saturating_add(18) as f32;
+        let rcy = rect.center_y() as f32;
+        canvas.stroke_circle(
+            rcx,
+            rcy,
+            6.5,
+            1.4,
+            if chosen {
+                colors::ACCENT_INDIGO
+            } else {
+                colors::BORDER_STRONG
+            },
+            255,
+        );
+        if chosen {
+            canvas.fill_circle(rcx, rcy, 3.2, colors::ACCENT_INDIGO, 255);
+        }
+    }
+
+    let cancel_hover = state.history_hovered == Some(HistoryPageHit::DialogCancel);
+    paint_rect_rounded(
+        canvas,
+        dlg.cancel,
+        dlg.cancel.height() as f32 * 0.5,
+        if cancel_hover {
+            colors::SURFACE_GHOST_HOVER
+        } else {
+            colors::SURFACE_ELEVATED
+        },
+        255,
+    );
+    stroke_rect_rounded(
+        canvas,
+        dlg.cancel,
+        dlg.cancel.height() as f32 * 0.5,
+        1.0,
+        colors::BORDER_DEFAULT,
+        255,
+    );
+
+    let can_confirm = dlg.selected_count > 0;
+    let confirm_hover = can_confirm && state.history_hovered == Some(HistoryPageHit::DialogConfirm);
+    paint_rect_rounded(
+        canvas,
+        dlg.confirm,
+        dlg.confirm.height() as f32 * 0.5,
+        if !can_confirm {
+            colors::SURFACE_ELEVATED
+        } else if confirm_hover {
+            colors::DANGER_GHOST_BG_HOVER
+        } else {
+            colors::DANGER_GHOST_BG
+        },
+        255,
+    );
+    stroke_rect_rounded(
+        canvas,
+        dlg.confirm,
+        dlg.confirm.height() as f32 * 0.5,
+        1.0,
+        if !can_confirm {
+            colors::BORDER_SUBTLE
+        } else if confirm_hover {
+            colors::DANGER_GHOST_BORDER_HOVER
+        } else {
+            colors::DANGER_GHOST_BORDER
+        },
+        255,
+    );
+}
+
+#[allow(clippy::too_many_lines)]
+fn paint_overlay_texts(dc: HDC, state: &SharedWindowState, layout: &HistoryPageLayout, dpi: u32) {
+    let sc = |v: u32| to_i32(scale_px_for_dpi(v, dpi)).unwrap_or(0);
+    let primary = if state.semibold_font.is_null() {
+        state.ui_font
+    } else {
+        state.semibold_font
+    };
+    let old_font = if primary.is_null() {
+        ptr::null_mut()
+    } else {
+        // SAFETY: `primary` is owned by the window.
+        unsafe { SelectObject(dc, primary.cast()) }
+    };
+
+    if let (Some(toast), Some(toast_state)) = (&layout.toast, &state.history_state.toast) {
+        if !state.ui_font.is_null() {
+            unsafe { SelectObject(dc, state.ui_font.cast()) };
+        }
+        draw_text_rect(
+            dc,
+            &toast_state.text,
+            sc(toast.text_rect.x1),
+            sc(toast.text_rect.y1),
+            sc(toast.text_rect.x2),
+            sc(toast.text_rect.y2),
+            color_from_u32(colors::TEXT_PRIMARY),
+            DT_LEFT_ELLIPSIS,
+        );
+        if !primary.is_null() {
+            unsafe { SelectObject(dc, primary.cast()) };
+        }
+        draw_text_rect(
+            dc,
+            "Undo",
+            sc(toast.undo_rect.x1),
+            sc(toast.undo_rect.y1),
+            sc(toast.undo_rect.x2),
+            sc(toast.undo_rect.y2),
+            color_from_u32(colors::ACCENT_INDIGO),
+            DT_CENTER_VCENTER_NOPREFIX,
+        );
+    }
+
+    if let Some(menu) = &layout.menu {
+        if !state.ui_font.is_null() {
+            unsafe { SelectObject(dc, state.ui_font.cast()) };
+        }
+        let key_hover = state.history_state.menu.as_ref().and_then(|m| m.hover);
+        for (i, item) in menu.items.iter().enumerate() {
+            let hovered = item.enabled
+                && (state.history_hovered == Some(HistoryPageHit::MenuItem(i))
+                    || key_hover == Some(i));
+            let col = if !item.enabled {
+                colors::ICON_MUTED
+            } else if item.item.is_danger() {
+                if hovered {
+                    colors::DANGER_GHOST_TEXT_HOVER
+                } else {
+                    colors::DANGER_GHOST_TEXT
+                }
+            } else {
+                colors::TEXT_PRIMARY
+            };
+            draw_text_rect(
+                dc,
+                item.item.label(),
+                sc(item.rect.x1 + 12),
+                sc(item.rect.y1),
+                sc(item.rect.x2 - 12),
+                sc(item.rect.y2),
+                color_from_u32(col),
+                DT_LEFT_ELLIPSIS,
+            );
+        }
+    }
+
+    if let Some(dlg) = &layout.dialog {
+        if !primary.is_null() {
+            unsafe { SelectObject(dc, primary.cast()) };
+        }
+        draw_text_rect(
+            dc,
+            "Clear browsing history",
+            sc(dlg.title_rect.x1),
+            sc(dlg.title_rect.y1),
+            sc(dlg.title_rect.x2),
+            sc(dlg.title_rect.y1 + 24),
+            color_from_u32(colors::TEXT_PRIMARY),
+            DT_LEFT_ELLIPSIS,
+        );
+        if !state.small_font.is_null() {
+            unsafe { SelectObject(dc, state.small_font.cast()) };
+        }
+        let sub = if dlg.selected_count == 1 {
+            "1 entry will be removed".to_owned()
+        } else {
+            format!("{} entries will be removed", dlg.selected_count)
+        };
+        draw_text_rect(
+            dc,
+            &sub,
+            sc(dlg.title_rect.x1),
+            sc(dlg.title_rect.y1 + 25),
+            sc(dlg.title_rect.x2),
+            sc(dlg.title_rect.y2),
+            color_from_u32(colors::TEXT_MUTED),
+            DT_LEFT_ELLIPSIS,
+        );
+
+        for &(rect, range, count) in &dlg.options {
+            if !state.ui_font.is_null() {
+                unsafe { SelectObject(dc, state.ui_font.cast()) };
+            }
+            draw_text_rect(
+                dc,
+                range.label(),
+                sc(rect.x1 + 34),
+                sc(rect.y1),
+                sc(rect.x2 - 64),
+                sc(rect.y2),
+                color_from_u32(colors::TEXT_PRIMARY),
+                DT_LEFT_ELLIPSIS,
+            );
+            if !state.small_font.is_null() {
+                unsafe { SelectObject(dc, state.small_font.cast()) };
+            }
+            draw_text_rect(
+                dc,
+                &count.to_string(),
+                sc(rect.x2 - 64),
+                sc(rect.y1),
+                sc(rect.x2 - 14),
+                sc(rect.y2),
+                color_from_u32(colors::TEXT_MUTED),
+                DT_RIGHT_VCENTER_NOPREFIX,
+            );
+        }
+
+        if !primary.is_null() {
+            unsafe { SelectObject(dc, primary.cast()) };
+        }
+        draw_text_rect(
+            dc,
+            "Cancel",
+            sc(dlg.cancel.x1),
+            sc(dlg.cancel.y1),
+            sc(dlg.cancel.x2),
+            sc(dlg.cancel.y2),
+            color_from_u32(colors::TEXT_SECONDARY),
+            DT_CENTER_VCENTER_NOPREFIX,
+        );
+        let confirm_col = if dlg.selected_count == 0 {
+            colors::ICON_MUTED
+        } else if state.history_hovered == Some(HistoryPageHit::DialogConfirm) {
+            colors::DANGER_GHOST_TEXT_HOVER
+        } else {
+            colors::DANGER_GHOST_TEXT
+        };
+        draw_text_rect(
+            dc,
+            "Clear",
+            sc(dlg.confirm.x1),
+            sc(dlg.confirm.y1),
+            sc(dlg.confirm.x2),
+            sc(dlg.confirm.y2),
+            color_from_u32(confirm_col),
+            DT_CENTER_VCENTER_NOPREFIX,
         );
     }
 

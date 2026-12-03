@@ -8,7 +8,11 @@ mod branding;
 mod chrome_motion;
 mod default_browser;
 mod desktop;
+mod download_shell;
+mod downloads_view;
 mod history_view;
+mod home_input;
+mod home_view;
 mod import_passwords_view;
 mod main_menu;
 mod omnibox_popup;
@@ -20,6 +24,9 @@ pub use default_browser::{
     try_forward_new_window_to_running_instance, try_forward_urls_to_running_instance,
 };
 pub use desktop::{DesktopChrome, attach_parent_console, dispatch_windows, show_launch_error};
+pub use download_shell::{default_downloads_directory, open_download_path, reveal_download_path};
+pub use history_view::copy_text_to_clipboard;
+pub use home_view::pick_wallpaper_image_file;
 pub use import_passwords_view::{pick_password_csv_file, pick_password_csv_save_file};
 pub use win_auth::verify_windows_password;
 
@@ -417,6 +424,10 @@ struct SharedWindowState {
     content_hwnd: HWND,
     omnibox_hwnd: HWND,
     history_search_hwnd: HWND,
+    downloads_search_hwnd: HWND,
+    home_search_hwnd: HWND,
+    modal_name_hwnd: HWND,
+    modal_url_hwnd: HWND,
     focus: FocusRing,
     access: LazyAccessibilityBridge,
     requested_web_tree: Option<TabId>,
@@ -430,6 +441,7 @@ struct SharedWindowState {
     title_font: HFONT,
     semibold_font: HFONT,
     omnibox_brush: HBRUSH,
+    home_search_brush: HBRUSH,
     last_bitmap_delete_ok: bool,
     chrome_scale_dpi: u32,
     strip_width_px: u32,
@@ -442,6 +454,8 @@ struct SharedWindowState {
     omnibox_programmatic: bool,
     omnibox_allow_inline: bool,
     history_search_focused: bool,
+    home_search_focused: bool,
+    home_search_programmatic: bool,
     address_edited: bool,
     is_maximized: bool,
     is_fullscreen: bool,
@@ -451,12 +465,33 @@ struct SharedWindowState {
     reload_action: UiCommand,
     native_home_search: String,
     native_home_tile_count: usize,
+    pinned_tiles: Vec<crate::BookmarkTile>,
+    ntp_prefs: crate::NewTabPrefs,
+    most_visited: Vec<crate::MostVisitedSite>,
+    wallpaper: Option<std::sync::Arc<crate::WallpaperTexture>>,
+    wallpaper_missing: bool,
+    undo_removed_shortcut_title: Option<String>,
+    home_scroll_y: u32,
+    home_hovered: Option<crate::home_layout::HomePageHit>,
+    home_focus: Option<crate::home_layout::HomeFocusTarget>,
+    home_overlay: crate::home_layout::HomeOverlayKind,
+    shortcut_modal: home_view::ShortcutModalState,
+    home_tile_drag: Option<home_view::TileDragState>,
+    home_scrim_dragging: bool,
+    home_toast: Option<home_view::HomeToast>,
+    home_motion: home_view::HomeMotion,
     native_home_show_bookmarks: bool,
     native_home_show_downloads: bool,
     native_home_show_history: bool,
     native_home_show_import_passwords: bool,
-    downloads: Vec<crate::DownloadViewItem>,
-    history: Vec<crate::HistoryViewItem>,
+    downloads: Vec<std::sync::Arc<crate::DownloadViewItem>>,
+    history: std::sync::Arc<Vec<crate::HistoryViewItem>>,
+    history_revision: u64,
+    recently_closed: Vec<crate::ClosedTabViewItem>,
+    history_state: crate::history_state::HistoryState,
+    history_rows_cache: RefCell<history_view::HistoryRowsCache>,
+    history_toast_timer_armed: bool,
+    history_origin: Instant,
     detected_browsers: Vec<crate::DetectedBrowserItem>,
     selected_browser_index: Option<usize>,
     import_feedback: Option<crate::ImportFeedback>,
@@ -466,7 +501,7 @@ struct SharedWindowState {
     import_hovered: Option<crate::import_layout::ImportPageHit>,
     history_scroll_y: u32,
     history_hovered: Option<crate::history_layout::HistoryPageHit>,
-    native_list_hovered: Option<usize>,
+    downloads_page: downloads_view::DownloadsPage,
 }
 
 impl SharedWindowState {
@@ -486,6 +521,10 @@ impl SharedWindowState {
             content_hwnd: ptr::null_mut(),
             omnibox_hwnd: ptr::null_mut(),
             history_search_hwnd: ptr::null_mut(),
+            downloads_search_hwnd: ptr::null_mut(),
+            home_search_hwnd: ptr::null_mut(),
+            modal_name_hwnd: ptr::null_mut(),
+            modal_url_hwnd: ptr::null_mut(),
             focus: FocusRing::default(),
             access: LazyAccessibilityBridge::default(),
             requested_web_tree: None,
@@ -499,6 +538,7 @@ impl SharedWindowState {
             title_font: ptr::null_mut(),
             semibold_font: ptr::null_mut(),
             omnibox_brush: ptr::null_mut(),
+            home_search_brush: ptr::null_mut(),
             last_bitmap_delete_ok: true,
             chrome_scale_dpi,
             strip_width_px: width_px,
@@ -511,6 +551,8 @@ impl SharedWindowState {
             omnibox_programmatic: false,
             omnibox_allow_inline: false,
             history_search_focused: false,
+            home_search_focused: false,
+            home_search_programmatic: false,
             address_edited: false,
             is_maximized: false,
             is_fullscreen: false,
@@ -520,12 +562,33 @@ impl SharedWindowState {
             reload_action: UiCommand::Reload(ReloadMode::Normal),
             native_home_search: String::new(),
             native_home_tile_count: 0,
+            pinned_tiles: Vec::new(),
+            ntp_prefs: crate::NewTabPrefs::default(),
+            most_visited: Vec::new(),
+            wallpaper: None,
+            wallpaper_missing: false,
+            undo_removed_shortcut_title: None,
+            home_scroll_y: 0,
+            home_hovered: None,
+            home_focus: None,
+            home_overlay: crate::home_layout::HomeOverlayKind::None,
+            shortcut_modal: home_view::ShortcutModalState::default(),
+            home_tile_drag: None,
+            home_scrim_dragging: false,
+            home_toast: None,
+            home_motion: home_view::HomeMotion::new(animations),
             native_home_show_bookmarks: false,
             native_home_show_downloads: false,
             native_home_show_history: false,
             native_home_show_import_passwords: false,
             downloads: Vec::new(),
-            history: Vec::new(),
+            history: std::sync::Arc::new(Vec::new()),
+            history_revision: 0,
+            recently_closed: Vec::new(),
+            history_state: crate::history_state::HistoryState::default(),
+            history_rows_cache: RefCell::new(history_view::HistoryRowsCache::default()),
+            history_toast_timer_armed: false,
+            history_origin: Instant::now(),
             detected_browsers: Vec::new(),
             selected_browser_index: None,
             import_feedback: None,
@@ -535,7 +598,7 @@ impl SharedWindowState {
             import_hovered: None,
             history_scroll_y: 0,
             history_hovered: None,
-            native_list_hovered: None,
+            downloads_page: downloads_view::DownloadsPage::default(),
         }
     }
 
@@ -583,24 +646,41 @@ impl SharedWindowState {
         }
         if self.small_font.is_null() {
             self.small_font = create_segoe_font(
-                -to_i32(scale_px_for_dpi(13, self.chrome_scale_dpi)).unwrap_or(13),
+                -to_i32(scale_px_for_dpi(
+                    theme::PAGE_METADATA_FONT_PX,
+                    self.chrome_scale_dpi,
+                ))
+                .unwrap_or(13),
             );
         }
         if self.title_font.is_null() {
             self.title_font = create_segoe_font_with_weight(
-                -to_i32(scale_px_for_dpi(22, self.chrome_scale_dpi)).unwrap_or(22),
+                -to_i32(scale_px_for_dpi(
+                    theme::PAGE_TITLE_FONT_PX,
+                    self.chrome_scale_dpi,
+                ))
+                .unwrap_or(22),
                 FW_SEMIBOLD,
             );
         }
         if self.semibold_font.is_null() {
             self.semibold_font = create_segoe_font_with_weight(
-                -to_i32(scale_px_for_dpi(15, self.chrome_scale_dpi)).unwrap_or(15),
+                -to_i32(scale_px_for_dpi(
+                    theme::PAGE_ROW_FONT_PX,
+                    self.chrome_scale_dpi,
+                ))
+                .unwrap_or(15),
                 FW_SEMIBOLD,
             );
         }
         if self.omnibox_brush.is_null() {
             // SAFETY: Creating cached `#08080A` solid brush for `WM_CTLCOLOREDIT`.
             self.omnibox_brush = unsafe { CreateSolidBrush(color_from_u32(colors::OMNIBOX_FILL)) };
+        }
+        if self.home_search_brush.is_null() {
+            // SAFETY: Creating cached `#121217` elevated surface brush for New Tab hero search.
+            self.home_search_brush =
+                unsafe { CreateSolidBrush(color_from_u32(colors::SURFACE_CARD)) };
         }
     }
 
@@ -658,6 +738,11 @@ impl SharedWindowState {
             unsafe { DeleteObject(self.omnibox_brush.cast()) };
             self.omnibox_brush = ptr::null_mut();
         }
+        if !self.home_search_brush.is_null() {
+            // SAFETY: Owned HBRUSH created on this thread.
+            unsafe { DeleteObject(self.home_search_brush.cast()) };
+            self.home_search_brush = ptr::null_mut();
+        }
     }
 
     fn repaint_from_cached(&self) {
@@ -679,6 +764,7 @@ impl SharedWindowState {
         self.tab_motion.has_frames()
             || self.chrome_motion.has_frames()
             || self.native_swipe.has_frames()
+            || self.home_motion.has_frames()
     }
 
     fn sync_tab_timer(&mut self, hwnd: HWND) {
@@ -692,6 +778,7 @@ impl SharedWindowState {
                     self.tab_motion.clear_frames();
                     self.chrome_motion.clear_frames();
                     self.native_swipe.clear_frames();
+                    self.home_motion.clear_frames();
                 }
             } else if !active && self.tab_timer_armed {
                 KillTimer(hwnd, TAB_FRAME_TIMER);
@@ -1206,6 +1293,9 @@ impl Win32ChromeWindow {
         alt: bool,
     ) -> Option<UiCommand> {
         self.guard.assert_same_thread();
+        if !ctrl && !alt && handle_downloads_key(self.hwnd, &self.state, vk, shift) {
+            return None;
+        }
         let mut state = self.state.borrow_mut();
         if let Some(key) = focus_key(vk, ctrl, shift, alt) {
             let movement = state.focus.navigate(key)?;
@@ -1340,15 +1430,44 @@ impl Win32ChromeWindow {
                 );
             }
         }
+        let (downloads_edit, show_downloads, downloads_bounds, downloads_top) = {
+            let state = self.state.borrow();
+            (
+                state.downloads_search_hwnd,
+                showing_native_home && state.native_home_show_downloads,
+                state.downloads_page.search_bounds(state.client_width_px),
+                to_i32(downloads_view::body_top(&state)).unwrap_or(0),
+            )
+        };
+        if !downloads_edit.is_null() {
+            // SAFETY: The editor belongs to this UI thread and no state borrow is held.
+            unsafe {
+                if show_downloads {
+                    MoveWindow(
+                        downloads_edit,
+                        downloads_bounds.left,
+                        downloads_bounds.top + downloads_top,
+                        (downloads_bounds.right - downloads_bounds.left).max(1),
+                        (downloads_bounds.bottom - downloads_bounds.top).max(1),
+                        1,
+                    );
+                    ShowWindow(downloads_edit, SW_SHOW);
+                } else {
+                    ShowWindow(downloads_edit, SW_HIDE);
+                }
+            }
+        }
         let (history_hwnd, show_history, is_fullscreen, logical_w, dpi, has_query) = {
             let state = self.state.borrow();
             (
                 state.history_search_hwnd,
-                showing_native_home && state.native_home_show_history,
+                showing_native_home
+                    && state.native_home_show_history
+                    && state.history_state.dialog.is_none(),
                 state.is_fullscreen,
                 state.chrome_width(),
                 state.chrome_scale_dpi,
-                !state.native_home_search.is_empty(),
+                !state.history_state.query.is_empty(),
             )
         };
         if !history_hwnd.is_null() {
@@ -1382,6 +1501,10 @@ impl Win32ChromeWindow {
                     ShowWindow(history_hwnd, SW_HIDE);
                 }
             }
+        }
+        {
+            let state = self.state.borrow();
+            home_input::sync_home_edits(&state, show_bookmarks_bar);
         }
     }
 
@@ -1472,6 +1595,26 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
             self.rebuild_strip_dib(self.width_px, strip_h)?;
         }
 
+        // Keep downloads in their own cache so byte updates can bypass the chrome repaint.
+        let mut cached_model = model.clone();
+        let downloads = std::mem::take(&mut cached_model.native_home.downloads);
+        let downloads_dpi = self.window_dpi();
+        {
+            let mut state = self.state.borrow_mut();
+            if !needs_dib_rebuild
+                && model.showing_native_home
+                && model.native_home.show_downloads_view
+                && state.downloads_page.at_dpi(downloads_dpi)
+                && state.last_model.as_ref() == Some(&cached_model)
+                && state.downloads != downloads
+                && downloads_view::same_layout(&state.downloads, &downloads)
+                && let Some(layout) = state.last_layout.clone()
+            {
+                downloads_view::update_progress(self.hwnd, &mut state, downloads);
+                return Ok(layout);
+            }
+        }
+
         let layout = VirtualizedTabStrip::compute_layout_with_reserve(
             self.state.borrow().chrome_width(),
             RIGHT_CONTROLS_WIDTH_PX,
@@ -1513,7 +1656,9 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
             );
             state.sync_tab_timer(self.hwnd);
             state.last_layout = Some(layout.clone());
-            state.last_model = Some(model.clone());
+            state.last_model = Some(cached_model);
+            let was_plain_home = home_view::is_plain_new_tab(&state);
+            let prev_tab = state.active_tab;
             state.active_tab = active_tab;
             state.showing_native_home = model.showing_native_home;
             state.show_bookmarks_bar = model.show_bookmarks_bar;
@@ -1524,16 +1669,111 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
             } else {
                 UiCommand::Reload(ReloadMode::Normal)
             };
-            state
-                .native_home_search
-                .clone_from(&model.native_home.search_query);
             state.native_home_tile_count = model.native_home.pinned_tiles.len();
+            state
+                .pinned_tiles
+                .clone_from(&model.native_home.pinned_tiles);
+            state.ntp_prefs = model.native_home.ntp_prefs.clone();
+            state
+                .most_visited
+                .clone_from(&model.native_home.most_visited);
+            state.wallpaper = model.native_home.wallpaper.clone();
+            state.wallpaper_missing = model.native_home.wallpaper_missing;
+            state.undo_removed_shortcut_title =
+                model.native_home.undo_removed_shortcut_title.clone();
             state.native_home_show_bookmarks = model.native_home.show_bookmarks_view;
+            let was_downloads = state.native_home_show_downloads;
             state.native_home_show_downloads = model.native_home.show_downloads_view;
             state.native_home_show_history = model.native_home.show_history_view;
             state.native_home_show_import_passwords = model.native_home.show_import_passwords_view;
-            state.downloads.clone_from(&model.native_home.downloads);
-            state.history.clone_from(&model.native_home.history);
+            let now_plain_home = home_view::is_plain_new_tab(&state);
+            if now_plain_home {
+                if state.home_search_hwnd.is_null() {
+                    state
+                        .native_home_search
+                        .clone_from(&model.native_home.search_query);
+                } else if !was_plain_home || prev_tab != active_tab {
+                    state.native_home_search.clear();
+                    state.home_search_programmatic = true;
+                    unsafe {
+                        SetWindowTextW(state.home_search_hwnd, to_wide_null("").as_ptr());
+                    }
+                    state.home_search_programmatic = false;
+                }
+                let chrome_top = if state.is_fullscreen {
+                    0
+                } else {
+                    model.chrome_height_px()
+                };
+                let max_scroll = home_view::home_max_scroll(&state, chrome_top);
+                state.home_scroll_y = state.home_scroll_y.min(max_scroll);
+            } else {
+                state
+                    .native_home_search
+                    .clone_from(&model.native_home.search_query);
+                if was_plain_home {
+                    state.home_scroll_y = 0;
+                    state.home_hovered = None;
+                    state.home_focus = None;
+                    state.home_overlay = crate::home_layout::HomeOverlayKind::None;
+                    state.home_tile_drag = None;
+                    state.home_scrim_dragging = false;
+                }
+            }
+            if state.native_home_show_downloads {
+                let body_height = state
+                    .client_height_px
+                    .saturating_sub(downloads_view::body_top(&state));
+                let SharedWindowState { downloads_page, .. } = &mut *state;
+                downloads_page.set_dpi(downloads_dpi);
+                downloads_page
+                    .feedback
+                    .clone_from(&model.native_home.downloads_feedback);
+                if !was_downloads || !downloads_view::same_layout(&state.downloads, &downloads) {
+                    state.downloads_page.rebuild(&downloads);
+                }
+                state.downloads_page.clamp_scroll(body_height);
+            } else if was_downloads {
+                let scroll_grab = state.downloads_page.scroll_grab;
+                state.downloads_page.release_layout();
+                state.downloads_page.scroll_grab = scroll_grab;
+                // SAFETY: The timer belongs to the live parent HWND.
+                unsafe {
+                    KillTimer(self.hwnd, downloads_view::PROGRESS_TIMER);
+                    KillTimer(self.hwnd, downloads_view::FEEDBACK_TIMER);
+                    KillTimer(self.hwnd, downloads_view::SCROLL_TIMER);
+                };
+            }
+            state.downloads = downloads;
+            downloads_view::sync_timer(self.hwnd, &mut state);
+            let history_changed =
+                !std::sync::Arc::ptr_eq(&state.history, &model.native_home.history)
+                    || (model.native_home.history_revision != 0
+                        && state.history_revision != model.native_home.history_revision);
+            if history_changed {
+                state.history = std::sync::Arc::clone(&model.native_home.history);
+                state.history_revision = if model.native_home.history_revision != 0 {
+                    model.native_home.history_revision
+                } else {
+                    state.history_revision.wrapping_add(1)
+                };
+                let items = std::sync::Arc::clone(&state.history);
+                state.history_state.sync_with_items(&items);
+            }
+            state
+                .recently_closed
+                .clone_from(&model.native_home.recently_closed);
+            if model.native_home.show_history_view
+                && state.history_state.query != model.native_home.search_query
+                && !state.history_search_focused
+            {
+                state
+                    .history_state
+                    .query
+                    .clone_from(&model.native_home.search_query);
+                state.history_state.revision = state.history_state.revision.wrapping_add(1);
+            }
+            history_view::sync_toast_timer(self.hwnd, &mut state);
             state
                 .detected_browsers
                 .clone_from(&model.native_home.detected_browsers);
@@ -1981,6 +2221,10 @@ fn create_segoe_font(height: i32) -> HFONT {
 }
 
 fn create_segoe_font_with_weight(height: i32, weight: u32) -> HFONT {
+    create_segoe_font_variant(height, weight, false)
+}
+
+fn create_segoe_font_variant(height: i32, weight: u32, strikeout: bool) -> HFONT {
     let face = to_wide_null("Segoe UI");
     // SAFETY: `CreateFontW` creates a standard ClearType GDI font owned by caller.
     unsafe {
@@ -1992,7 +2236,7 @@ fn create_segoe_font_with_weight(height: i32, weight: u32) -> HFONT {
             i32::try_from(weight).unwrap_or(400),
             0,
             0,
-            0,
+            u32::from(strikeout),
             u32::from(DEFAULT_CHARSET),
             u32::from(OUT_DEFAULT_PRECIS),
             u32::from(CLIP_DEFAULT_PRECIS),
@@ -2449,6 +2693,12 @@ enum ClickAction {
     MainMenu(u32, u32),
     FocusEdit(HWND),
     ClearHistorySearch(HWND),
+    ClearHomeSearch(HWND),
+    SpeedDialMenu(usize, u32, u32),
+    OpenShortcutModal(Option<usize>),
+    SubmitShortcutModal,
+    CloseHomeOverlay,
+    BlurToParent,
 }
 
 fn handle_row1_click(
@@ -2527,8 +2777,12 @@ fn handle_row3_click(state: &mut SharedWindowState, _geom: &ChromeGeometry, x: u
 }
 
 fn queue_click(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, x: u32, y: u32) {
+    if handle_downloads_click(hwnd, state_cell, x, y, false) {
+        return;
+    }
     let action = {
         let mut state = state_cell.borrow_mut();
+        state.downloads_page.clear_focus();
         if state.is_fullscreen {
             return;
         }
@@ -2543,14 +2797,44 @@ fn queue_click(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, x: u32, y: u
         } else if state.show_bookmarks_bar && y < geom.total_height_px {
             handle_row3_click(&mut state, &geom, x, y);
             ClickAction::None
-        } else if state.showing_native_home && state.native_home_show_downloads {
-            handle_downloads_page_click(&mut state, x, y, geom.total_height_px);
-            ClickAction::None
         } else if state.showing_native_home && state.native_home_show_history {
-            history_view::handle_history_page_click(&mut state, x, y, geom.total_height_px)
+            // SAFETY: Reading keyboard modifier state on the UI thread.
+            let (ctrl, shift) = unsafe {
+                (
+                    GetKeyState(i32::from(VK_CONTROL)) < 0,
+                    GetKeyState(i32::from(VK_SHIFT)) < 0,
+                )
+            };
+            let act = history_view::handle_history_page_click(
+                hwnd,
+                &mut state,
+                x,
+                y,
+                geom.total_height_px,
+                ctrl,
+                shift,
+            );
+            let edit = state.history_search_hwnd;
+            let show_edit = state.showing_native_home
+                && state.native_home_show_history
+                && !state.is_fullscreen
+                && state.history_state.dialog.is_none();
+            if !edit.is_null() {
+                // SAFETY: `edit` is the owned history search child HWND on this UI thread.
+                unsafe {
+                    ShowWindow(edit, if show_edit { SW_SHOW } else { SW_HIDE });
+                }
+            }
+            // SAFETY: `hwnd` is live on this thread; repaint immediately for local UI state changes.
+            unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+            act
         } else if state.showing_native_home && state.native_home_show_import_passwords {
             import_passwords_view::handle_import_page_click(&mut state, x, y, geom.total_height_px);
             ClickAction::None
+        } else if home_view::is_plain_new_tab(&state) {
+            // SAFETY: Reading Ctrl modifier state on the UI thread.
+            let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL)) < 0 };
+            home_input::handle_home_page_click(hwnd, &mut state, x, y, geom.total_height_px, ctrl)
         } else {
             ClickAction::None
         }
@@ -2567,11 +2851,15 @@ fn queue_click(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, x: u32, y: u
             ShowWindow(hwnd, if zoomed { SW_RESTORE } else { SW_MAXIMIZE });
         },
         ClickAction::FocusEdit(edit) => {
-            // SAFETY: `edit` is the child address HWND owned by this window.
-            unsafe {
-                if GetFocus() != edit {
-                    SetFocus(edit);
-                    windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(edit, 0x00B1, 0, -1);
+            if !edit.is_null() {
+                // SAFETY: `edit` is an owned child EDIT HWND on this window.
+                unsafe {
+                    if GetFocus() != edit {
+                        SetFocus(edit);
+                        windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                            edit, 0x00B1, 0, -1,
+                        );
+                    }
                 }
             }
         }
@@ -2584,6 +2872,37 @@ fn queue_click(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, x: u32, y: u
                 }
             }
         }
+        ClickAction::ClearHomeSearch(edit) => {
+            {
+                let mut st = state_cell.borrow_mut();
+                st.home_search_programmatic = true;
+                home_input::sync_home_edits(&st, st.show_bookmarks_bar);
+            }
+            if !edit.is_null() {
+                unsafe {
+                    SetWindowTextW(edit, to_wide_null("").as_ptr());
+                    SetFocus(edit);
+                }
+            }
+            state_cell.borrow_mut().home_search_programmatic = false;
+            unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+        }
+        ClickAction::SpeedDialMenu(idx, lx, ly) => {
+            home_input::show_speed_dial_menu(hwnd, state_cell, idx, lx, ly);
+        }
+        ClickAction::OpenShortcutModal(editing_index) => {
+            home_input::open_shortcut_modal(hwnd, state_cell, editing_index);
+        }
+        ClickAction::SubmitShortcutModal => {
+            home_input::submit_shortcut_modal(hwnd, state_cell);
+        }
+        ClickAction::CloseHomeOverlay => {
+            home_input::close_overlay(hwnd, state_cell);
+        }
+        ClickAction::BlurToParent => unsafe {
+            SetFocus(hwnd);
+            InvalidateRect(hwnd, ptr::null(), 0);
+        },
         ClickAction::TabList(anchor_x, anchor_y) => {
             let dpi = state_cell.borrow().chrome_scale_dpi;
             show_tab_list_menu(
@@ -2647,48 +2966,21 @@ fn show_tab_list_menu(
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn format_download_bytes(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else if bytes < 1024 * 1024 * 1024 {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
-    } else {
-        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
-    }
-}
-
 fn format_download_subtitle(item: &crate::DownloadViewItem) -> String {
     let size_part = match item.total_bytes {
-        Some(total) if !item.is_completed && total > 0 => format!(
+        Some(total) if !item.can_open() && total > 0 => format!(
             "{} / {}",
-            format_download_bytes(item.bytes_received),
-            format_download_bytes(total)
+            downloads_view::format_bytes(item.bytes_received),
+            downloads_view::format_bytes(total)
         ),
-        _ if item.bytes_received > 0 => format_download_bytes(item.bytes_received),
+        _ if item.bytes_received > 0 => downloads_view::format_bytes(item.bytes_received),
         _ => String::new(),
     };
+    let label = item.status.label();
     if size_part.is_empty() {
-        item.status_label.clone()
+        label.to_owned()
     } else {
-        format!("{} · {size_part}", item.status_label)
-    }
-}
-
-fn handle_downloads_page_click(state: &mut SharedWindowState, x: u32, y: u32, chrome_top: u32) {
-    let list_top = chrome_top + 104;
-    if x < 32 || y < list_top {
-        return;
-    }
-    let idx = usize::try_from((y - list_top) / 52).unwrap_or(usize::MAX);
-    if let Some(item) = state.downloads.get(idx)
-        && item.is_completed
-        && !item.target_path.is_empty()
-    {
-        state
-            .commands
-            .push_back(UiCommand::OpenDownload(item.target_path.clone()));
+        format!("{label} · {size_part}")
     }
 }
 
@@ -2707,7 +2999,7 @@ fn show_downloads_menu(
             .map(|item| {
                 let subtitle = format_download_subtitle(item);
                 let label = format!("{}  ({subtitle})", item.filename);
-                let enabled = item.is_completed && !item.target_path.is_empty();
+                let enabled = item.can_open();
                 (label, item.target_path.clone(), enabled)
             })
             .collect()
@@ -2817,25 +3109,31 @@ fn update_native_surface_hover(state: &mut SharedWindowState, x: u32, y: u32) ->
         state.history_hovered = next_history_hover;
     }
 
-    let next_list_hover =
-        if state.showing_native_home && !state.is_fullscreen && state.native_home_show_downloads {
-            let right = state.chrome_width().saturating_sub(32);
-            let list_top = chrome_top + 104;
-            if lx >= 32 && lx < right && ly >= list_top {
-                let idx = usize::try_from((ly - list_top) / 52).unwrap_or(usize::MAX);
-                (idx < state.downloads.len()).then_some(idx)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-    let list_changed = next_list_hover != state.native_list_hovered;
+    let next_list_hover = if state.showing_native_home && state.native_home_show_downloads {
+        y.checked_sub(downloads_view::body_top(state))
+            .and_then(|body_y| state.downloads_page.hit(x, body_y, state.client_width_px))
+    } else {
+        None
+    };
+    let list_changed = next_list_hover != state.downloads_page.hovered;
     if list_changed {
-        state.native_list_hovered = next_list_hover;
+        state.downloads_page.hovered = next_list_hover;
     }
 
-    import_changed || history_changed || list_changed
+    let next_home_hover = if home_view::is_plain_new_tab(state) && !state.is_fullscreen {
+        home_view::hit_test_home_page(state, lx, ly, chrome_top)
+    } else {
+        None
+    };
+    let home_changed = next_home_hover != state.home_hovered;
+    if home_changed {
+        state.home_hovered = next_home_hover;
+        state
+            .home_motion
+            .set_hovered(next_home_hover, Instant::now());
+    }
+
+    import_changed || history_changed || list_changed || home_changed
 }
 
 unsafe fn handle_wm_mousemove(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, lparam: LPARAM) {
@@ -2872,6 +3170,9 @@ unsafe fn handle_wm_mousemove(hwnd: HWND, state_cell: &RefCell<SharedWindowState
             state.repaint_from_cached();
         }
         let surface_changed = update_native_surface_hover(&mut state, x, y);
+        if surface_changed {
+            state.sync_tab_timer(hwnd);
+        }
         let track = !state.tracking_mouse;
         if track {
             state.tracking_mouse = true;
@@ -2902,7 +3203,10 @@ unsafe fn handle_wm_paint(hwnd: HWND, state_ptr: *const RefCell<SharedWindowStat
         let hdc = BeginPaint(hwnd, &raw mut ps);
         if !hdc.is_null() && !state_ptr.is_null() {
             let state = (*state_ptr).borrow();
-            if !state.is_fullscreen && !state.strip_dc.is_null() {
+            if !state.is_fullscreen
+                && !state.strip_dc.is_null()
+                && ps.rcPaint.top < to_i32(state.chrome_height()).unwrap_or(0)
+            {
                 let w = to_i32(state.strip_width_px).unwrap_or(0);
                 let h = to_i32(state.strip_height_px).unwrap_or(0);
                 if state.chrome_scale_dpi == DEFAULT_DPI {
@@ -2968,7 +3272,19 @@ unsafe fn handle_wm_paint(hwnd: HWND, state_ptr: *const RefCell<SharedWindowStat
                 && (state.is_fullscreen
                     || ps.rcPaint.bottom > to_i32(state.chrome_height()).unwrap_or(0))
             {
-                paint_native_home_cpu(hdc, &state);
+                if state.native_home_show_downloads {
+                    let top = to_i32(downloads_view::body_top(&state)).unwrap_or(0);
+                    downloads_view::paint(hdc, hwnd, &state, top, &ps.rcPaint);
+                    paint_native_swipe_pill(
+                        hdc,
+                        &state,
+                        top,
+                        to_i32(state.client_width_px).unwrap_or(0),
+                        to_i32(state.client_height_px).unwrap_or(0),
+                    );
+                } else {
+                    paint_native_home_cpu(hdc, &state);
+                }
             }
         }
         EndPaint(hwnd, &raw const ps);
@@ -2989,7 +3305,52 @@ unsafe fn handle_wm_keydown(
             GetKeyState(i32::from(VK_MENU)) < 0,
         )
     };
+    if handle_downloads_command_key(hwnd, state_cell, vk, ctrl, shift, alt) {
+        return true;
+    }
+    if !ctrl && !alt && handle_downloads_key(hwnd, state_cell, vk, shift) {
+        return true;
+    }
+    if home_input::handle_home_keydown(hwnd, state_cell, vk, ctrl, shift, alt) {
+        return true;
+    }
     let mut state = state_cell.borrow_mut();
+    if state.showing_native_home && state.native_home_show_history && !state.is_fullscreen {
+        let chrome_top =
+            ChromeGeometry::compute(state.chrome_width(), state.show_bookmarks_bar).total_height_px;
+        if let Some(action) =
+            history_view::handle_history_keydown(hwnd, &mut state, vk, ctrl, alt, chrome_top)
+        {
+            let edit = state.history_search_hwnd;
+            let show_edit = state.history_state.dialog.is_none();
+            drop(state);
+            if !edit.is_null() {
+                // SAFETY: `edit` is the owned history search child HWND on this UI thread.
+                unsafe {
+                    ShowWindow(edit, if show_edit { SW_SHOW } else { SW_HIDE });
+                }
+            }
+            match action {
+                ClickAction::FocusEdit(target) => unsafe {
+                    if !target.is_null() {
+                        SetFocus(target);
+                        windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                            target, 0x00B1, 0, -1,
+                        );
+                    }
+                },
+                ClickAction::ClearHistorySearch(target) => unsafe {
+                    if !target.is_null() {
+                        SetWindowTextW(target, to_wide_null("").as_ptr());
+                    }
+                },
+                _ => {}
+            }
+            // SAFETY: `hwnd` is live on this thread.
+            unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+            return true;
+        }
+    }
     if let Some(key) = focus_key(vk, ctrl, shift, alt) {
         let movement = state.focus.navigate(key);
         drop(state);
@@ -3017,6 +3378,238 @@ unsafe fn handle_wm_keydown(
     false
 }
 
+fn handle_downloads_click(
+    hwnd: HWND,
+    state_cell: &RefCell<SharedWindowState>,
+    x: u32,
+    y: u32,
+    context_menu: bool,
+) -> bool {
+    use downloads_view::PageAction;
+    let (action, item, clear_rows, edit) = {
+        let mut state = state_cell.borrow_mut();
+        let top = downloads_view::body_top(&state);
+        if !state.showing_native_home
+            || !state.native_home_show_downloads
+            || y < top
+            || y >= state.client_height_px
+        {
+            return false;
+        }
+        let width = state.client_width_px;
+        let height = state.client_height_px - top;
+        let edit = state.downloads_search_hwnd;
+        let SharedWindowState {
+            downloads,
+            downloads_page,
+            ..
+        } = &mut *state;
+        let action = if context_menu {
+            let Some(index) = downloads_page.hit(x, y - top, width) else {
+                return true;
+            };
+            PageAction::RowMenu(index)
+        } else {
+            downloads_page.click(x, y - top, width, height, downloads)
+        };
+        let item = if let PageAction::RowMenu(index) = action {
+            downloads.get(index).cloned()
+        } else {
+            None
+        };
+        let clear_rows = matches!(action, PageAction::ClearMenu).then(|| downloads.clone());
+        (action, item, clear_rows, edit)
+    };
+    let mut point = POINT {
+        x: to_i32(x).unwrap_or(0),
+        y: to_i32(y).unwrap_or(0),
+    };
+    // SAFETY: The edits and point are owned by this thread. No RefCell borrow spans a modal call.
+    unsafe {
+        SetFocus(if matches!(action, PageAction::Search) && !edit.is_null() {
+            edit
+        } else {
+            hwnd
+        });
+        ClientToScreen(hwnd, &raw mut point);
+    }
+    let command = match action {
+        PageAction::Command(command) => Some(command),
+        PageAction::RowMenu(_) => {
+            item.and_then(|item| downloads_view::row_menu(hwnd, point, &item))
+        }
+        PageAction::ClearMenu => {
+            clear_rows.and_then(|rows| downloads_view::clear_menu(hwnd, point, &rows))
+        }
+        PageAction::Search | PageAction::None => None,
+    };
+    if let Some(command) = command {
+        state_cell.borrow_mut().commands.push_back(command);
+    }
+    // SAFETY: The parent is live on this thread.
+    unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+    true
+}
+
+fn handle_downloads_context_key(hwnd: HWND, state_cell: &RefCell<SharedWindowState>) -> bool {
+    let (item, mut point) = {
+        let state = state_cell.borrow();
+        if !state.showing_native_home || !state.native_home_show_downloads {
+            return false;
+        }
+        let Some(id) = state.downloads_page.focused() else {
+            return false;
+        };
+        (
+            state.downloads.iter().find(|row| row.id == id).cloned(),
+            POINT {
+                x: to_i32(state.client_width_px / 2).unwrap_or(0),
+                y: to_i32(downloads_view::body_top(&state)).unwrap_or(0) + 184,
+            },
+        )
+    };
+    // SAFETY: The client point belongs to the live parent HWND.
+    unsafe { ClientToScreen(hwnd, &raw mut point) };
+    if let Some(command) = item.and_then(|row| downloads_view::row_menu(hwnd, point, &row)) {
+        state_cell.borrow_mut().commands.push_back(command);
+    }
+    true
+}
+
+fn handle_downloads_command_key(
+    hwnd: HWND,
+    state_cell: &RefCell<SharedWindowState>,
+    vk: u16,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+) -> bool {
+    use crate::DownloadAction as Action;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_RETURN};
+    if alt {
+        return false;
+    }
+    let mut state = state_cell.borrow_mut();
+    if !state.showing_native_home || !state.native_home_show_downloads {
+        return false;
+    }
+    let edit = state.downloads_search_hwnd;
+    // SAFETY: GetFocus only reads the current UI thread's focus.
+    let focused = unsafe { GetFocus() };
+    match (vk, ctrl, shift) {
+        (0x46, true, false) if !edit.is_null() => {
+            drop(state);
+            // SAFETY: The native Downloads search edit is a live child owned by this thread.
+            unsafe { SetFocus(edit) };
+        }
+        (VK_ESCAPE, false, _) if (focused == edit || focused == hwnd) && !edit.is_null() => {
+            drop(state);
+            // SAFETY: Setting EDIT text may synchronously dispatch EN_CHANGE, after the borrow.
+            unsafe { SetWindowTextW(edit, to_wide_null("").as_ptr()) };
+        }
+        (VK_F5, false, _) => state.commands.push_back(UiCommand::RefreshDownloads),
+        (0x5A, true, false) if focused == hwnd => {
+            state.commands.push_back(UiCommand::UndoDownloads);
+        }
+        (VK_RETURN, false, _) | (VK_DELETE, false, false) | (0x4F, true, false)
+            if focused == hwnd =>
+        {
+            let Some(id) = state.downloads_page.focused() else {
+                return false;
+            };
+            let action = match (vk, shift) {
+                (VK_RETURN, false) => Action::Open,
+                (VK_DELETE, _) => Action::Remove,
+                _ => Action::Reveal,
+            };
+            if state
+                .downloads
+                .iter()
+                .find(|row| row.id == id)
+                .is_some_and(|row| {
+                    if action == Action::Remove {
+                        !row.status.is_active()
+                    } else {
+                        row.can_open()
+                    }
+                })
+            {
+                state
+                    .commands
+                    .push_back(UiCommand::DownloadAction(id, action));
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn handle_downloads_key(
+    hwnd: HWND,
+    state_cell: &RefCell<SharedWindowState>,
+    vk: u16,
+    shift: bool,
+) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_UP};
+
+    let mut state = state_cell.borrow_mut();
+    if !state.showing_native_home || !state.native_home_show_downloads {
+        return false;
+    }
+    // SAFETY: GetFocus reads the current UI thread's focus without dispatching messages.
+    if unsafe { GetFocus() } != hwnd {
+        state.downloads_page.clear_focus();
+    }
+    let focused = state.downloads_page.focused();
+    let enter_or_step = match vk {
+        VK_F6 => focused.is_none(),
+        VK_TAB if focused.is_some() => true,
+        VK_TAB if shift => state.focus.target() == FocusTarget::Tabs,
+        VK_TAB => {
+            let last = if state.show_bookmarks_bar {
+                FocusTarget::Bookmarks
+            } else {
+                FocusTarget::Address
+            };
+            state.focus.target() == last
+        }
+        VK_UP | VK_DOWN => true,
+        _ => return false,
+    };
+    let body_height = state
+        .client_height_px
+        .saturating_sub(downloads_view::body_top(&state));
+    let animate = state.chrome_motion.enabled;
+    let SharedWindowState {
+        downloads,
+        downloads_page,
+        ..
+    } = &mut *state;
+    let previous_scroll = downloads_page.scroll_offset();
+    let moved = if enter_or_step {
+        downloads_page.focus_step(downloads, shift || vk == VK_UP, body_height)
+    } else {
+        downloads_page.clear_focus();
+        false
+    };
+    if focused.is_some() && !moved && matches!(vk, VK_UP | VK_DOWN) {
+        downloads_page.focus_step(downloads, vk == VK_DOWN, body_height);
+    }
+    if animate {
+        downloads_page.animate_focus_scroll(hwnd, previous_scroll);
+    }
+    drop(state);
+    if moved || focused.is_some() {
+        // SAFETY: The HWND belongs to the current thread. The state borrow is released.
+        unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+    }
+    if moved {
+        // SAFETY: SetFocus can synchronously dispatch messages, after the state borrow above.
+        unsafe { SetFocus(hwnd) };
+    }
+    moved || (focused.is_some() && matches!(vk, VK_UP | VK_DOWN))
+}
+
 fn read_edit_text(edit: HWND) -> String {
     if edit.is_null() {
         return String::new();
@@ -3031,6 +3624,25 @@ fn read_edit_text(edit: HWND) -> String {
             i32::try_from(capacity).unwrap_or(i32::MAX),
         );
         String::from_utf16_lossy(&text[..usize::try_from(len.max(0)).unwrap_or(0)])
+    }
+}
+
+fn handle_downloads_edit(state: &mut SharedWindowState, ctrl_hwnd: HWND, notify_code: u32) -> bool {
+    match notify_code {
+        EN_CHANGE_CODE => {
+            let query = read_edit_text(ctrl_hwnd);
+            let SharedWindowState {
+                downloads,
+                downloads_page,
+                ..
+            } = state;
+            downloads_page.set_query(query, downloads)
+        }
+        EN_SETFOCUS_CODE | EN_KILLFOCUS_CODE => {
+            state.downloads_page.search_focused = notify_code == EN_SETFOCUS_CODE;
+            true
+        }
+        _ => false,
     }
 }
 
@@ -3085,6 +3697,8 @@ unsafe fn handle_wm_command(
                 }
                 _ => false,
             }
+        } else if !ctrl_hwnd.is_null() && ctrl_hwnd == state.downloads_search_hwnd {
+            handle_downloads_edit(&mut state, ctrl_hwnd, notify_code)
         } else if !ctrl_hwnd.is_null() && ctrl_hwnd == state.history_search_hwnd {
             match notify_code {
                 EN_SETFOCUS_CODE if !state.history_search_focused => {
@@ -3097,12 +3711,71 @@ unsafe fn handle_wm_command(
                 }
                 EN_CHANGE_CODE => {
                     let query = read_edit_text(ctrl_hwnd);
-                    if query == state.native_home_search {
+                    if query == state.history_state.query {
                         false
                     } else {
                         state.native_home_search.clone_from(&query);
+                        let time = history_view::time_ctx(&state);
+                        let items = std::sync::Arc::clone(&state.history);
+                        let _ = state.history_state.apply(
+                            &items,
+                            &time,
+                            crate::history_state::HistoryAction::SetQuery(query.clone()),
+                        );
+                        state.history_scroll_y = 0;
                         state.commands.push_back(UiCommand::SearchHistory(query));
                         true
+                    }
+                }
+                _ => false,
+            }
+        } else if !ctrl_hwnd.is_null() && ctrl_hwnd == state.home_search_hwnd {
+            match notify_code {
+                EN_SETFOCUS_CODE if !state.home_search_focused => {
+                    state.home_search_focused = true;
+                    state.home_focus = None;
+                    state.home_motion.set_search_focused(true, Instant::now());
+                    state.sync_tab_timer(hwnd);
+                    true
+                }
+                EN_KILLFOCUS_CODE if state.home_search_focused => {
+                    state.home_search_focused = false;
+                    state.home_motion.set_search_focused(false, Instant::now());
+                    state.sync_tab_timer(hwnd);
+                    true
+                }
+                EN_CHANGE_CODE if !state.home_search_programmatic => {
+                    let query = read_edit_text(ctrl_hwnd);
+                    let had_text = !state.native_home_search.is_empty();
+                    let has_text = !query.is_empty();
+                    state.native_home_search.clone_from(&query);
+                    if had_text != has_text {
+                        home_input::sync_home_edits(&state, state.show_bookmarks_bar);
+                    }
+                    state
+                        .commands
+                        .push_back(UiCommand::HomeSearchInputChanged { query });
+                    true
+                }
+                _ => false,
+            }
+        } else if !ctrl_hwnd.is_null()
+            && (ctrl_hwnd == state.modal_name_hwnd || ctrl_hwnd == state.modal_url_hwnd)
+        {
+            match notify_code {
+                EN_SETFOCUS_CODE => {
+                    state.shortcut_modal.focused_field = if ctrl_hwnd == state.modal_name_hwnd {
+                        home_view::ShortcutModalField::Name
+                    } else {
+                        home_view::ShortcutModalField::Url
+                    };
+                    true
+                }
+                EN_CHANGE_CODE => {
+                    if state.shortcut_modal.error.take().is_some() {
+                        true
+                    } else {
+                        false
                     }
                 }
                 _ => false,
@@ -3125,14 +3798,19 @@ unsafe fn handle_wm_mouseleave(hwnd: HWND, state_cell: &RefCell<SharedWindowStat
         let chrome_cleared = state.hovered.take().is_some();
         let import_cleared = state.import_hovered.take().is_some();
         let history_cleared = state.history_hovered.take().is_some();
-        let list_cleared = state.native_list_hovered.take().is_some();
+        let list_cleared = state.downloads_page.hovered.take().is_some();
+        let home_cleared = state.home_hovered.take().is_some();
+        if home_cleared {
+            state.home_motion.set_hovered(None, now);
+            state.sync_tab_timer(hwnd);
+        }
         if chrome_cleared {
             state.chrome_motion.set_hovered(None, now);
             state.tab_motion.set_hovered_tab(None, now);
             state.sync_tab_timer(hwnd);
             state.repaint_from_cached();
         }
-        chrome_cleared || import_cleared || history_cleared || list_cleared
+        chrome_cleared || import_cleared || history_cleared || list_cleared || home_cleared
     };
     if needs_repaint {
         // SAFETY: `hwnd` is live on this thread.
@@ -3221,7 +3899,7 @@ fn handle_tab_input(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_TIMER if wparam == TAB_FRAME_TIMER => {
-            let (showing_native, swipe_animating) = {
+            let (showing_native, body_animating) = {
                 let mut state = state.borrow_mut();
                 if state.tab_timer_armed {
                     let now = Instant::now();
@@ -3229,17 +3907,22 @@ fn handle_tab_input(
                     state.chrome_motion.advance(now);
                     let was_swipe_active = state.native_swipe.has_frames();
                     state.native_swipe.advance(now);
+                    let was_home_active = state.home_motion.has_frames();
+                    state.home_motion.advance(now);
                     state.sync_tab_timer(hwnd);
                     repaint_chrome_strip(hwnd, &state);
                     (
                         state.showing_native_home,
-                        was_swipe_active || state.native_swipe.has_frames(),
+                        was_swipe_active
+                            || state.native_swipe.has_frames()
+                            || was_home_active
+                            || state.home_motion.has_frames(),
                     )
                 } else {
                     (false, false)
                 }
             };
-            if showing_native && swipe_animating {
+            if showing_native && body_animating {
                 // SAFETY: `hwnd` is valid on the UI thread.
                 unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
             }
@@ -3278,9 +3961,12 @@ fn handle_tab_input(
             let mut state = state.borrow_mut();
             state.tab_motion.enabled = enabled;
             state.chrome_motion.enabled = enabled;
+            state.home_motion.enabled = enabled;
+            downloads_view::sync_timer(hwnd, &mut state);
             if !enabled {
                 state.tab_motion.clear_frames();
                 state.chrome_motion.clear_frames();
+                state.home_motion.clear_frames();
                 state.native_swipe.clear_frames();
                 state.sync_tab_timer(hwnd);
                 repaint_chrome_strip(hwnd, &state);
@@ -3291,6 +3977,190 @@ fn handle_tab_input(
     })
 }
 
+fn handle_downloads_scrollbar(
+    hwnd: HWND,
+    state_cell: &RefCell<SharedWindowState>,
+    msg: u32,
+    lparam: LPARAM,
+) -> bool {
+    if !matches!(
+        msg,
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE
+    ) {
+        return false;
+    }
+    let mut state = state_cell.borrow_mut();
+    let top = to_i32(downloads_view::body_top(&state)).unwrap_or(0);
+    let client_y = unpack_signed_coord(lparam >> 16);
+    let y = u32::try_from(client_y.saturating_sub(top)).unwrap_or(0);
+    let width = state.client_width_px;
+    let height = state
+        .client_height_px
+        .saturating_sub(u32::try_from(top).unwrap_or(0));
+    let page_active = state.showing_native_home && state.native_home_show_downloads;
+    let page = &mut state.downloads_page;
+    match msg {
+        WM_LBUTTONDOWN if page_active && client_y >= top => {
+            let x = u32::try_from(unpack_signed_coord(lparam)).unwrap_or(0);
+            if !page.grab_scrollbar(x, y, width, height) {
+                return false;
+            }
+        }
+        WM_MOUSEMOVE | WM_LBUTTONUP if page.scroll_grab.is_some() => {
+            if page_active {
+                page.drag_scrollbar(y, width, height);
+            }
+            if msg == WM_LBUTTONUP {
+                page.scroll_grab = None;
+            }
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE if page.scroll_grab.is_some() => {
+            page.scroll_grab = None;
+        }
+        _ => return false,
+    }
+    drop(state);
+    // SAFETY: This parent belongs to the current UI thread. Capture changes can dispatch messages.
+    unsafe {
+        if msg == WM_LBUTTONDOWN {
+            SetCapture(hwnd);
+        } else if matches!(msg, WM_LBUTTONUP | WM_CANCELMODE) && GetCapture() == hwnd {
+            ReleaseCapture();
+        }
+        InvalidateRect(hwnd, ptr::null(), 0);
+    }
+    !matches!(msg, WM_CAPTURECHANGED | WM_CANCELMODE)
+}
+
+fn handle_downloads_message(
+    hwnd: HWND,
+    state: &RefCell<SharedWindowState>,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<LRESULT> {
+    if handle_downloads_scrollbar(hwnd, state, msg, lparam) {
+        return Some(0);
+    }
+    if msg == WM_TIMER && wparam == downloads_view::SCROLL_TIMER {
+        let mut state = state.borrow_mut();
+        let height = state
+            .client_height_px
+            .saturating_sub(downloads_view::body_top(&state));
+        let enabled = state.chrome_motion.enabled;
+        state
+            .downloads_page
+            .tick_focus_scroll(hwnd, height, enabled);
+        return Some(0);
+    }
+    if home_input::handle_home_drag_message(hwnd, state, msg, lparam) {
+        return Some(0);
+    }
+    if msg == WM_TIMER && wparam == home_input::HOME_TOAST_TIMER {
+        let repaint = home_input::tick_toast_timer(hwnd, &mut state.borrow_mut());
+        if repaint {
+            // SAFETY: `hwnd` is live on this thread.
+            unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+        }
+        return Some(0);
+    }
+    if msg == WM_TIMER && wparam == downloads_view::FEEDBACK_TIMER {
+        // SAFETY: This timer and invalidation target are owned by this window.
+        unsafe {
+            KillTimer(hwnd, downloads_view::FEEDBACK_TIMER);
+            InvalidateRect(hwnd, ptr::null(), 0);
+        }
+        return Some(0);
+    }
+    if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_CONTEXTMENU {
+        let mut point = POINT {
+            x: unpack_signed_coord(lparam),
+            y: unpack_signed_coord(lparam >> 16),
+        };
+        if point.x == -1 && point.y == -1 {
+            if handle_downloads_context_key(hwnd, state) {
+                return Some(0);
+            }
+        } else {
+            // SAFETY: The menu coordinates are screen-relative and hwnd is live.
+            unsafe { ScreenToClient(hwnd, &raw mut point) };
+            if let (Ok(x), Ok(y)) = (u32::try_from(point.x), u32::try_from(point.y))
+                && handle_downloads_click(hwnd, state, x, y, true)
+            {
+                return Some(0);
+            }
+        }
+    }
+    if msg == WM_TIMER && wparam == downloads_view::PROGRESS_TIMER {
+        downloads_view::tick(hwnd, &state.borrow());
+        return Some(0);
+    }
+    if msg == WM_TIMER && wparam == history_view::HISTORY_TOAST_TIMER {
+        let repaint = history_view::tick_toast_timer(hwnd, &mut state.borrow_mut());
+        if repaint {
+            // SAFETY: `hwnd` is live on this thread.
+            unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+        }
+        return Some(0);
+    }
+    if msg == 0x0208 || msg == 0x0205 {
+        // WM_MBUTTONUP (0x0208) / WM_RBUTTONUP (0x0205) on native History and New Tab surfaces.
+        let x = unpack_signed_coord(lparam);
+        let y = unpack_signed_coord(lparam >> 16);
+        let mut plain_home_right: Option<(u32, u32, u32)> = None;
+        let handled = {
+            let mut st = state.borrow_mut();
+            if st.showing_native_home && st.native_home_show_history && !st.is_fullscreen {
+                if let (Ok(px), Ok(py)) = (u32::try_from(x), u32::try_from(y)) {
+                    let lx = chrome_logical_px(px, st.chrome_scale_dpi);
+                    let ly = chrome_logical_px(py, st.chrome_scale_dpi);
+                    let chrome_top =
+                        ChromeGeometry::compute(st.chrome_width(), st.show_bookmarks_bar)
+                            .total_height_px;
+                    if msg == 0x0208 {
+                        history_view::handle_history_middle_click(hwnd, &mut st, lx, ly, chrome_top)
+                    } else {
+                        history_view::handle_history_right_click(hwnd, &mut st, lx, ly, chrome_top)
+                    }
+                } else {
+                    false
+                }
+            } else if home_view::is_plain_new_tab(&st) && !st.is_fullscreen {
+                if let (Ok(px), Ok(py)) = (u32::try_from(x), u32::try_from(y)) {
+                    let lx = chrome_logical_px(px, st.chrome_scale_dpi);
+                    let ly = chrome_logical_px(py, st.chrome_scale_dpi);
+                    let chrome_top =
+                        ChromeGeometry::compute(st.chrome_width(), st.show_bookmarks_bar)
+                            .total_height_px;
+                    if msg == 0x0208 {
+                        home_input::handle_home_middle_click(&mut st, lx, ly, chrome_top)
+                    } else {
+                        plain_home_right = Some((lx, ly, chrome_top));
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if let Some((lx, ly, chrome_top)) = plain_home_right
+            && home_input::handle_home_right_click(hwnd, state, lx, ly, chrome_top)
+        {
+            // SAFETY: `hwnd` is live on this thread.
+            unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+            return Some(0);
+        }
+        if handled {
+            // SAFETY: `hwnd` is live on this thread.
+            unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+            return Some(0);
+        }
+    }
+    None
+}
+
 unsafe fn handle_state_submessage(
     hwnd: HWND,
     state: &RefCell<SharedWindowState>,
@@ -3298,6 +4168,9 @@ unsafe fn handle_state_submessage(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> Option<LRESULT> {
+    if let Some(result) = handle_downloads_message(hwnd, state, msg, wparam, lparam) {
+        return Some(result);
+    }
     if let Some(result) = handle_accessibility_message(hwnd, state, msg, wparam, lparam) {
         return Some(result);
     }
@@ -3366,8 +4239,21 @@ unsafe extern "system" fn wnd_proc(
             let hdc = wparam as HDC;
             // SAFETY: `state_ptr` is valid on the UI thread.
             let mut state = unsafe { (*state_ptr).borrow_mut() };
+            if !edit_hwnd.is_null() && edit_hwnd == state.home_search_hwnd {
+                state.ensure_fonts_and_brushes();
+                // SAFETY: Setting elevated card fill and primary text color for New Tab hero search.
+                unsafe {
+                    SetTextColor(hdc, color_from_u32(colors::TEXT_PRIMARY));
+                    SetBkColor(hdc, color_from_u32(colors::SURFACE_CARD));
+                }
+                return state.home_search_brush as LRESULT;
+            }
             if !edit_hwnd.is_null()
-                && (edit_hwnd == state.omnibox_hwnd || edit_hwnd == state.history_search_hwnd)
+                && (edit_hwnd == state.omnibox_hwnd
+                    || edit_hwnd == state.history_search_hwnd
+                    || edit_hwnd == state.downloads_search_hwnd
+                    || edit_hwnd == state.modal_name_hwnd
+                    || edit_hwnd == state.modal_url_hwnd)
             {
                 state.ensure_fonts_and_brushes();
                 // SAFETY: Setting ultra-dark omnibox text/background colors on `hdc`.
@@ -3396,13 +4282,19 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         0x020A if !state_ptr.is_null() => {
-            // WM_MOUSEWHEEL: scroll the native Import Passwords or History view cleanly.
+            // WM_MOUSEWHEEL: scroll the active native page.
             #[allow(clippy::cast_possible_wrap)]
             let delta = i32::from(u16::try_from((wparam >> 16) & 0xFFFF).unwrap_or(0) as i16);
             let scrolled = {
                 let mut state = unsafe { (*state_ptr).borrow_mut() };
                 let step = (delta.abs() / 3).max(36).unsigned_abs();
-                if state.showing_native_home && state.native_home_show_import_passwords {
+                if state.showing_native_home && state.native_home_show_downloads {
+                    let body_height = state
+                        .client_height_px
+                        .saturating_sub(downloads_view::body_top(&state));
+                    let delta = (delta / 3).saturating_neg();
+                    state.downloads_page.scroll(delta, body_height)
+                } else if state.showing_native_home && state.native_home_show_import_passwords {
                     let model = import_passwords_view::build_import_home_model(&state);
                     let chrome_top = if state.is_fullscreen {
                         0
@@ -3446,6 +4338,28 @@ unsafe extern "system" fn wnd_proc(
                         false
                     } else {
                         state.history_scroll_y = next;
+                        true
+                    }
+                } else if home_view::is_plain_new_tab(&state)
+                    && state.home_overlay == crate::home_layout::HomeOverlayKind::None
+                {
+                    let chrome_top = if state.is_fullscreen {
+                        0
+                    } else {
+                        ChromeGeometry::compute(state.chrome_width(), state.show_bookmarks_bar)
+                            .total_height_px
+                    };
+                    let max_scroll = home_view::home_max_scroll(&state, chrome_top);
+                    let next = if delta < 0 {
+                        state.home_scroll_y.saturating_add(step).min(max_scroll)
+                    } else {
+                        state.home_scroll_y.saturating_sub(step)
+                    };
+                    if next == state.home_scroll_y {
+                        false
+                    } else {
+                        state.home_scroll_y = next;
+                        home_input::sync_home_edits(&state, state.show_bookmarks_bar);
                         true
                     }
                 } else {
@@ -4325,56 +5239,43 @@ fn paint_native_home_cpu(hdc: HDC, state: &SharedWindowState) {
         return;
     }
 
+    if !state.native_home_show_bookmarks {
+        home_view::paint_native_home_surface_cpu(hdc, state, top, w, h);
+        paint_native_swipe_pill(hdc, state, top, w, h);
+        return;
+    }
+
     fill_solid_rect(hdc, 0, top, w, h, color_from_u32(colors::NATIVE_HOME_BG));
-    let heading = if state.native_home_show_downloads {
-        "Petal Downloads (0 Blink Renderers)"
-    } else if state.native_home_show_bookmarks {
-        "Petal Bookmarks (0 Blink Renderers)"
-    } else {
-        "Petal Home (0 Blink Renderers)"
-    };
-    let branded = !state.native_home_show_bookmarks
-        && !state.native_home_show_downloads
-        && branding::paint_home_logo(hdc, w, h, top);
     let old_font = if state.ui_font.is_null() {
         ptr::null_mut()
     } else {
-        // SAFETY: Selecting cached `ui_font` into `hdc` for native Home surface text.
+        // SAFETY: Selecting cached `ui_font` into `hdc` for native Bookmarks surface text.
         unsafe { SelectObject(hdc, state.ui_font.cast()) }
     };
-    if !branded {
-        let sx = to_i32(scale_px_for_dpi(32, state.chrome_scale_dpi)).unwrap_or(32);
-        let sy1 = top + to_i32(scale_px_for_dpi(24, state.chrome_scale_dpi)).unwrap_or(24);
-        let sy2 = top + to_i32(scale_px_for_dpi(56, state.chrome_scale_dpi)).unwrap_or(56);
-        let right = w - sx;
-        draw_text_line(
-            hdc,
-            heading,
-            sx,
-            sy1,
-            right.max(sx),
-            sy2,
-            color_from_u32(colors::TEXT_PRIMARY),
-        );
-    }
-    if state.native_home_show_downloads {
-        paint_native_downloads_cpu(hdc, state, top, w, h);
-    } else {
-        let summary_top = if branded { top + 156 } else { top + 64 };
-        let summary = format!(
-            "Search: \"{}\" | Pinned Tiles: {}",
-            state.native_home_search, state.native_home_tile_count
-        );
-        draw_text_line(
-            hdc,
-            &summary,
-            32,
-            summary_top,
-            w - 32,
-            summary_top + 28,
-            color_from_u32(colors::TEXT_SECONDARY),
-        );
-    }
+    let sx = to_i32(scale_px_for_dpi(32, state.chrome_scale_dpi)).unwrap_or(32);
+    let sy1 = top + to_i32(scale_px_for_dpi(24, state.chrome_scale_dpi)).unwrap_or(24);
+    let sy2 = top + to_i32(scale_px_for_dpi(56, state.chrome_scale_dpi)).unwrap_or(56);
+    let right = w - sx;
+    draw_text_line(
+        hdc,
+        "Petal Bookmarks (0 Blink Renderers)",
+        sx,
+        sy1,
+        right.max(sx),
+        sy2,
+        color_from_u32(colors::TEXT_PRIMARY),
+    );
+    let summary_top = top + to_i32(scale_px_for_dpi(64, state.chrome_scale_dpi)).unwrap_or(64);
+    let summary = format!("Saved Bookmarks: {}", state.native_home_tile_count);
+    draw_text_line(
+        hdc,
+        &summary,
+        sx,
+        summary_top,
+        right.max(sx),
+        summary_top + to_i32(scale_px_for_dpi(28, state.chrome_scale_dpi)).unwrap_or(28),
+        color_from_u32(colors::TEXT_SECONDARY),
+    );
     if !old_font.is_null() {
         // SAFETY: Restoring previous font on `hdc`.
         unsafe { SelectObject(hdc, old_font) };
@@ -4513,85 +5414,6 @@ fn paint_native_swipe_pill(hdc: HDC, state: &SharedWindowState, top: i32, w: i32
         SelectObject(mem_dc, old_bmp);
         DeleteObject(bmp.cast());
         DeleteDC(mem_dc);
-    }
-}
-
-fn paint_native_downloads_cpu(hdc: HDC, state: &SharedWindowState, top: i32, w: i32, h: i32) {
-    let count_text = if state.downloads.is_empty() {
-        "No downloads recorded yet.".to_owned()
-    } else {
-        format!(
-            "{} download(s) — Click a completed file to open",
-            state.downloads.len()
-        )
-    };
-    draw_text_line(
-        hdc,
-        &count_text,
-        32,
-        top + 64,
-        w - 32,
-        top + 92,
-        color_from_u32(colors::TEXT_SECONDARY),
-    );
-    let row_h = to_i32(scale_px_for_dpi(52, state.chrome_scale_dpi)).unwrap_or(52);
-    let mut row_y = top + to_i32(scale_px_for_dpi(104, state.chrome_scale_dpi)).unwrap_or(104);
-    for (idx, item) in state.downloads.iter().enumerate() {
-        if row_y + row_h > h {
-            break;
-        }
-        if state.native_list_hovered == Some(idx) {
-            fill_solid_rect(
-                hdc,
-                24,
-                row_y + 1,
-                w - 24,
-                row_y + row_h,
-                color_from_u32(colors::TAB_HOVER_FILL),
-            );
-        }
-        fill_solid_rect(
-            hdc,
-            32,
-            row_y,
-            w - 32,
-            row_y + 1,
-            color_from_u32(colors::BORDER_SUBTLE),
-        );
-        draw_text_line(
-            hdc,
-            &item.filename,
-            32,
-            row_y + 6,
-            w - 32,
-            row_y + 28,
-            color_from_u32(colors::TEXT_PRIMARY),
-        );
-        let detail = format!(
-            "{}  ·  {}",
-            format_download_subtitle(item),
-            if item.url.is_empty() {
-                &item.target_path
-            } else {
-                &item.url
-            }
-        );
-        if !state.small_font.is_null() {
-            unsafe { SelectObject(hdc, state.small_font.cast()) };
-        }
-        draw_text_line(
-            hdc,
-            &detail,
-            32,
-            row_y + 28,
-            w - 32,
-            row_y + 48,
-            color_from_u32(colors::TEXT_SECONDARY),
-        );
-        if !state.ui_font.is_null() {
-            unsafe { SelectObject(hdc, state.ui_font.cast()) };
-        }
-        row_y += row_h;
     }
 }
 
@@ -5302,24 +6124,31 @@ mod tests {
             .expect("hidden Win32ChromeWindow should create cleanly");
         let mut model = sample_model(false, true);
         model.native_home.show_downloads_view = true;
-        model.native_home.downloads = vec![crate::DownloadViewItem {
+        model.native_home.downloads = vec![std::sync::Arc::new(crate::DownloadViewItem {
+            id: 1,
+            operation_id: None,
+            can_resume: false,
+            private: false,
+            mime_type: String::new(),
+            started_at_secs: history_view::current_unix_secs(),
             filename: "petal-setup.exe".to_owned(),
             url: "https://petal.invalid/petal-setup.exe".to_owned(),
             target_path: r"C:\Users\Test\Downloads\petal-setup.exe".to_owned(),
             bytes_received: 1_048_576,
             total_bytes: Some(1_048_576),
-            status_label: "Completed".to_owned(),
-            is_completed: true,
-        }];
+            status: crate::DownloadViewStatus::Completed,
+            timestamp_secs: history_view::current_unix_secs(),
+            bytes_per_second: None,
+        })];
         win.render(&model).expect("render downloads view");
         win.drain_commands();
 
-        queue_click(win.hwnd, &win.state, 100, 72 + 120);
+        let dpi = win.window_dpi();
+        let y = win.state.borrow().chrome_height() + scale_px_for_dpi(231, dpi);
+        queue_click(win.hwnd, &win.state, 100, y);
         assert_eq!(
             win.drain_commands(),
-            vec![UiCommand::OpenDownload(
-                r"C:\Users\Test\Downloads\petal-setup.exe".to_owned()
-            )]
+            vec![UiCommand::DownloadAction(1, crate::DownloadAction::Open)]
         );
     }
 
@@ -5327,15 +6156,17 @@ mod tests {
     fn history_page_renders_and_dispatches_open_delete_clear_and_search_clear() {
         let mut win = Win32ChromeWindow::new("Petal History Test", 960, 640, false)
             .expect("hidden Win32ChromeWindow should create cleanly");
+        let now = history_view::current_unix_secs();
         let mut model = sample_model(false, true);
         model.native_home.show_history_view = true;
         model.native_home.search_query = "rust".to_owned();
-        model.native_home.history = vec![crate::HistoryViewItem {
+        model.native_home.history = std::sync::Arc::new(vec![crate::HistoryViewItem {
             title: "Rust & Cargo Documentation".to_owned(),
             url: "https://www.rust-lang.org/?a=1&b=2".to_owned(),
-            visited_at_secs: 1_700_000_000,
-            favicon_rgba_16x16: Some(Box::new([0xFF_u8; FAVICON_RGBA_BYTES])),
-        }];
+            visited_at_secs: now - 120,
+            visit_count: 3,
+            favicon_rgba_16x16: Some(std::sync::Arc::new([0xFF_u8; FAVICON_RGBA_BYTES])),
+        }]);
         win.render(&model).expect("render history view");
         unsafe {
             windows_sys::Win32::Graphics::Gdi::UpdateWindow(win.hwnd);
@@ -5359,7 +6190,7 @@ mod tests {
             )]
         );
 
-        // Click on the row's trailing delete "×" button -> DeleteHistoryEntry.
+        // Click on the row's trailing delete "×" button -> DeleteHistoryEntry + undo toast.
         queue_click(
             win.hwnd,
             &win.state,
@@ -5371,6 +6202,19 @@ mod tests {
             vec![UiCommand::DeleteHistoryEntry(
                 "https://www.rust-lang.org/?a=1&b=2".to_owned()
             )]
+        );
+        let toast_layout = history_view::compute_history_layout(&win.state.borrow(), 72);
+        let toast = toast_layout.toast.expect("undo toast visible after delete");
+        queue_click(
+            win.hwnd,
+            &win.state,
+            toast.undo_rect.center_x(),
+            toast.undo_rect.center_y(),
+        );
+        let undo_cmds = win.drain_commands();
+        assert!(
+            matches!(undo_cmds.as_slice(), [UiCommand::RestoreHistoryEntries(v)] if v.len() == 1),
+            "expected RestoreHistoryEntries, got {undo_cmds:?}"
         );
 
         // Click the search bar clear button -> SearchHistory("").
@@ -5386,13 +6230,32 @@ mod tests {
             vec![UiCommand::SearchHistory(String::new())]
         );
 
-        // Click "Clear History" in the sticky header -> ClearHistory.
+        // Click "Clear History" -> opens confirmation dialog -> pick All time -> confirm -> ClearHistory.
         let clear_btn = layout.clear_btn.expect("clear history visible");
         queue_click(
             win.hwnd,
             &win.state,
             clear_btn.center_x(),
             clear_btn.center_y(),
+        );
+        assert!(
+            win.drain_commands().is_empty(),
+            "Clear History must open confirmation dialog instead of wiping immediately"
+        );
+        let dlg_layout = history_view::compute_history_layout(&win.state.borrow(), 72);
+        let dlg = dlg_layout.dialog.expect("clear dialog open");
+        let all_time_rect = dlg.options[4].0;
+        queue_click(
+            win.hwnd,
+            &win.state,
+            all_time_rect.center_x(),
+            all_time_rect.center_y(),
+        );
+        queue_click(
+            win.hwnd,
+            &win.state,
+            dlg.confirm.center_x(),
+            dlg.confirm.center_y(),
         );
         assert_eq!(win.drain_commands(), vec![UiCommand::ClearHistory]);
     }
@@ -5404,14 +6267,17 @@ mod tests {
         let now = history_view::current_unix_secs();
         let mut model = sample_model(false, true);
         model.native_home.show_history_view = true;
-        model.native_home.history = (0..24)
-            .map(|i| crate::HistoryViewItem {
-                title: format!("Site & Page {i}"),
-                url: format!("https://site{i}.example/?x=1&y={i}"),
-                visited_at_secs: now - i64::from(i) * 14_400,
-                favicon_rgba_16x16: None,
-            })
-            .collect();
+        model.native_home.history = std::sync::Arc::new(
+            (0..24)
+                .map(|i| crate::HistoryViewItem {
+                    title: format!("Site & Page {i}"),
+                    url: format!("https://site{i}.example/?x=1&y={i}"),
+                    visited_at_secs: now - i64::from(i) * 14_400,
+                    visit_count: 1,
+                    favicon_rgba_16x16: None,
+                })
+                .collect(),
+        );
         win.render(&model).expect("render scrollable history view");
         win.drain_commands();
 
@@ -5454,8 +6320,7 @@ mod tests {
             )]
         );
 
-        // Render no-matches empty state and verify "Clear search" CTA clears query.
-        model.native_home.history.clear();
+        // Render no-matches empty state and verify "Clear filters" CTA clears query.
         model.native_home.search_query = "unmatched-token".to_owned();
         win.render(&model).expect("render empty search state");
         unsafe {
@@ -5470,6 +6335,97 @@ mod tests {
         assert_eq!(
             win.drain_commands(),
             vec![UiCommand::SearchHistory(String::new())]
+        );
+    }
+
+    #[test]
+    fn history_page_middle_click_context_menu_and_keyboard_nav() {
+        let mut win = Win32ChromeWindow::new("Petal History Interactive Test", 1040, 640, false)
+            .expect("hidden Win32ChromeWindow should create cleanly");
+        let now = history_view::current_unix_secs();
+        let mut model = sample_model(false, true);
+        model.native_home.show_history_view = true;
+        model.native_home.history = std::sync::Arc::new(vec![
+            crate::HistoryViewItem {
+                title: "First".to_owned(),
+                url: "https://first.example/a".to_owned(),
+                visited_at_secs: now - 60,
+                visit_count: 2,
+                favicon_rgba_16x16: None,
+            },
+            crate::HistoryViewItem {
+                title: "Second".to_owned(),
+                url: "https://second.example/b".to_owned(),
+                visited_at_secs: now - 120,
+                visit_count: 1,
+                favicon_rgba_16x16: None,
+            },
+        ]);
+        win.render(&model).expect("render history view");
+        win.drain_commands();
+
+        let layout = history_view::compute_history_layout(&win.state.borrow(), 72);
+        let row0 = &layout.sections[0].rows[0];
+        let dpi = win.window_dpi();
+        let pack = |lx: u32, ly: u32| -> LPARAM {
+            let px = scale_px_for_dpi(lx, dpi);
+            let py = scale_px_for_dpi(ly, dpi);
+            isize::try_from(px).unwrap_or(0) | (isize::try_from(py).unwrap_or(0) << 16)
+        };
+
+        // Middle-click -> OpenUrlInNewTab (background).
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                win.hwnd,
+                0x0208,
+                0,
+                pack(row0.row_rect.x1 + 80, row0.row_rect.center_y()),
+            );
+        }
+        assert_eq!(
+            win.drain_commands(),
+            vec![UiCommand::OpenUrlInNewTab {
+                url: "https://first.example/a".to_owned(),
+                background: true,
+            }]
+        );
+
+        // Right-click opens context menu; clicking "Open in incognito" (index 1) dispatches OpenUrlInIncognito.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                win.hwnd,
+                0x0205,
+                0,
+                pack(row0.row_rect.x1 + 80, row0.row_rect.center_y()),
+            );
+        }
+        let menu_layout = history_view::compute_history_layout(&win.state.borrow(), 72);
+        let incog_rect = menu_layout.menu.expect("context menu open").items[1].rect;
+        queue_click(
+            win.hwnd,
+            &win.state,
+            incog_rect.center_x(),
+            incog_rect.center_y(),
+        );
+        assert_eq!(
+            win.drain_commands(),
+            vec![UiCommand::OpenUrlInIncognito(
+                "https://first.example/a".to_owned()
+            )]
+        );
+
+        // Right-click focused row0; Down advances to row1 -> Enter opens row1.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                win.hwnd, WM_KEYDOWN, 0x28, 0,
+            );
+            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                win.hwnd, WM_KEYDOWN, 0x0D, 0,
+            );
+        }
+        assert_eq!(
+            win.drain_commands(),
+            vec![UiCommand::Navigate("https://second.example/b".to_owned())]
         );
     }
 
@@ -5831,5 +6787,294 @@ mod tests {
         }
         assert!(win.drain_commands().is_empty());
         assert!(!win.state.borrow().native_swipe.is_visible(Instant::now()));
+    }
+
+    #[test]
+    fn native_home_page_renders_transparent_brand_and_dispatches_speed_dial_quick_access_and_customize()
+     {
+        use crate::home_layout::{HomeOverlayKind, QuickAccessKind};
+        use crate::ntp_state::{AmbientPreset, MostVisitedSite, NewTabBackground};
+        use windows_sys::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+            DIB_RGB_COLORS, DeleteDC, DeleteObject, RGBQUAD, SelectObject,
+        };
+
+        let mut win = Win32ChromeWindow::new("Petal Home Visual Test", 1280, 800, false)
+            .expect("hidden Win32ChromeWindow should create cleanly");
+        let mut model = sample_model(false, true);
+        model.native_home.pinned_tiles = vec![
+            crate::BookmarkTile {
+                id: 1,
+                title: "Docs & Specs".to_owned(),
+                url: "https://docs.example.com".to_owned(),
+                accent_rgb: 0x6E_7B_F2,
+                favicon_rgba_16x16: None,
+            },
+            crate::BookmarkTile {
+                id: 2,
+                title: "Rust".to_owned(),
+                url: "https://www.rust-lang.org".to_owned(),
+                accent_rgb: 0xF5_9E_0B,
+                favicon_rgba_16x16: None,
+            },
+        ];
+        model.native_home.ntp_prefs.show_most_visited = true;
+        model.native_home.most_visited = vec![MostVisitedSite {
+            title: "Wikipedia".to_owned(),
+            url: "https://en.wikipedia.org/".to_owned(),
+            host: "en.wikipedia.org".to_owned(),
+            visit_count: 14,
+            favicon_rgba_16x16: None,
+        }];
+        win.render(&model).expect("render native new tab");
+        win.drain_commands();
+
+        // Render the native New Tab surface into an off-screen 32bpp DIB and verify zero white logo box.
+        let (w, h, top) = (1280_i32, 800_i32, 72_i32);
+        unsafe {
+            let mem_dc = CreateCompatibleDC(ptr::null_mut());
+            assert!(!mem_dc.is_null());
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: u32::try_from(size_of::<BITMAPINFOHEADER>()).unwrap_or(40),
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: [RGBQUAD {
+                    rgbBlue: 0,
+                    rgbGreen: 0,
+                    rgbRed: 0,
+                    rgbReserved: 0,
+                }],
+            };
+            let mut bits_ptr: *mut c_void = ptr::null_mut();
+            let bmp = CreateDIBSection(
+                mem_dc,
+                &raw const bmi,
+                DIB_RGB_COLORS,
+                &raw mut bits_ptr,
+                ptr::null_mut(),
+                0,
+            );
+            assert!(!bmp.is_null() && !bits_ptr.is_null());
+            let old = SelectObject(mem_dc, bmp.cast());
+            {
+                let st = win.state.borrow();
+                home_view::paint_native_home_surface_cpu(mem_dc, &st, top, w, h);
+            }
+            let pixels =
+                std::slice::from_raw_parts(bits_ptr.cast::<u8>(), (w as usize) * (h as usize) * 4);
+            // The logo region must contain zero solid white (#FFFFFF) background box pixels.
+            let layout = home_view::compute_home_layout(&win.state.borrow(), 72);
+            let logo = layout.logo_rect;
+            let corner_off = ((logo.y1 + 1) as usize * w as usize + (logo.x1 + 1) as usize) * 4;
+            assert_eq!(
+                &pixels[corner_off..corner_off + 3],
+                &[0x0F, 0x0C, 0x0C],
+                "logo corner must be transparent over #0C0C0F obsidian canvas"
+            );
+            let mut pure_white_in_logo = 0_usize;
+            for y in logo.y1..logo.y2 {
+                for x in logo.x1..logo.x2 {
+                    let off = (y as usize * w as usize + x as usize) * 4;
+                    if pixels[off] == 255 && pixels[off + 1] == 255 && pixels[off + 2] == 255 {
+                        pure_white_in_logo += 1;
+                    }
+                }
+            }
+            assert_eq!(pure_white_in_logo, 0, "no white box pixels in brand lockup");
+
+            SelectObject(mem_dc, old);
+            DeleteObject(bmp.cast());
+            DeleteDC(mem_dc);
+        }
+
+        // Left-click first Speed Dial tile navigates in current tab.
+        let layout = home_view::compute_home_layout(&win.state.borrow(), 72);
+        let tile0 = layout.pinned_tiles[0].card_rect;
+        queue_click(win.hwnd, &win.state, tile0.center_x(), tile0.center_y());
+        assert_eq!(
+            win.drain_commands(),
+            vec![UiCommand::Navigate("https://docs.example.com".to_owned())]
+        );
+
+        // Middle-click second Speed Dial tile opens in new background tab.
+        let tile1 = layout.pinned_tiles[1].card_rect;
+        assert!(home_input::handle_home_middle_click(
+            &mut win.state.borrow_mut(),
+            tile1.center_x(),
+            tile1.center_y(),
+            72,
+        ));
+        assert_eq!(
+            win.drain_commands(),
+            vec![UiCommand::OpenUrlInNewTab {
+                url: "https://www.rust-lang.org".to_owned(),
+                background: true,
+            }]
+        );
+
+        // Clicking Most Visited pin button emits PinMostVisitedSite.
+        let mv_pin = layout.most_visited[0].pin_btn_rect;
+        queue_click(win.hwnd, &win.state, mv_pin.center_x(), mv_pin.center_y());
+        assert_eq!(
+            win.drain_commands(),
+            vec![UiCommand::PinMostVisitedSite {
+                title: "Wikipedia".to_owned(),
+                url: "https://en.wikipedia.org/".to_owned(),
+            }]
+        );
+
+        // Clicking Quick Access "History" emits OpenHistory.
+        let hist_pill = layout
+            .quick_access
+            .iter()
+            .find(|s| s.kind == QuickAccessKind::History)
+            .expect("history quick access pill")
+            .rect;
+        queue_click(
+            win.hwnd,
+            &win.state,
+            hist_pill.center_x(),
+            hist_pill.center_y(),
+        );
+        assert_eq!(win.drain_commands(), vec![UiCommand::OpenHistory]);
+
+        // Clicking Customize opens the drawer; selecting an ambient gradient emits UpdateNewTabPrefs.
+        queue_click(
+            win.hwnd,
+            &win.state,
+            layout.customize_btn.center_x(),
+            layout.customize_btn.center_y(),
+        );
+        assert_eq!(
+            win.state.borrow().home_overlay,
+            HomeOverlayKind::CustomizeDrawer
+        );
+        let drawer_layout = home_view::compute_home_layout(&win.state.borrow(), 72);
+        let indigo_swatch = drawer_layout.drawer.bg_ambient_rects[0].1;
+        queue_click(
+            win.hwnd,
+            &win.state,
+            indigo_swatch.center_x(),
+            indigo_swatch.center_y(),
+        );
+        let cmds = win.drain_commands();
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            UiCommand::UpdateNewTabPrefs(p)
+                if p.background == NewTabBackground::Ambient(AmbientPreset::MidnightIndigo)
+        )));
+    }
+
+    #[test]
+    fn native_home_page_keyboard_navigation_modal_validation_and_undo() {
+        use crate::home_layout::{HomeFocusTarget, HomeOverlayKind};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            VK_DELETE, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_RIGHT,
+        };
+
+        let mut win = Win32ChromeWindow::new("Petal Home Keyboard Test", 1200, 780, false)
+            .expect("hidden Win32ChromeWindow should create cleanly");
+        let mut model = sample_model(false, true);
+        model.native_home.pinned_tiles = vec![
+            crate::BookmarkTile {
+                id: 1,
+                title: "GitHub".to_owned(),
+                url: "https://github.com".to_owned(),
+                accent_rgb: 0x6E_7B_F2,
+                favicon_rgba_16x16: None,
+            },
+            crate::BookmarkTile {
+                id: 2,
+                title: "MDN".to_owned(),
+                url: "https://developer.mozilla.org".to_owned(),
+                accent_rgb: 0x34_D3_99,
+                favicon_rgba_16x16: None,
+            },
+        ];
+        win.render(&model).expect("render native new tab");
+        win.drain_commands();
+
+        // Down arrow enters New Tab focus (SearchBox -> PinnedTile(0)), Right moves to PinnedTile(1), Enter navigates.
+        assert!(home_input::handle_home_keydown(
+            win.hwnd, &win.state, VK_DOWN, false, false, false
+        ));
+        if win.state.borrow().home_focus == Some(HomeFocusTarget::SearchBox) {
+            assert!(home_input::handle_home_keydown(
+                win.hwnd, &win.state, VK_DOWN, false, false, false
+            ));
+        }
+        assert_eq!(
+            win.state.borrow().home_focus,
+            Some(HomeFocusTarget::PinnedTile(0))
+        );
+        assert!(home_input::handle_home_keydown(
+            win.hwnd, &win.state, VK_RIGHT, false, false, false
+        ));
+        assert_eq!(
+            win.state.borrow().home_focus,
+            Some(HomeFocusTarget::PinnedTile(1))
+        );
+        assert!(home_input::handle_home_keydown(
+            win.hwnd, &win.state, VK_RETURN, false, false, false
+        ));
+        assert_eq!(
+            win.drain_commands(),
+            vec![UiCommand::Navigate(
+                "https://developer.mozilla.org".to_owned()
+            )]
+        );
+
+        // Delete on focused tile emits RemoveSpeedDialTile; Ctrl+Z emits UndoRemoveSpeedDialTile.
+        assert!(home_input::handle_home_keydown(
+            win.hwnd, &win.state, VK_DELETE, false, false, false
+        ));
+        assert_eq!(
+            win.drain_commands(),
+            vec![UiCommand::RemoveSpeedDialTile(1)]
+        );
+        assert!(home_input::handle_home_keydown(
+            win.hwnd, &win.state, 0x5A, true, false, false
+        ));
+        assert_eq!(
+            win.drain_commands(),
+            vec![UiCommand::UndoRemoveSpeedDialTile]
+        );
+
+        // Clicking "+ Add shortcut" opens modal; Escape closes it cleanly.
+        let layout = home_view::compute_home_layout(&win.state.borrow(), 72);
+        let add_card = layout.add_tile_rect.expect("add shortcut card visible");
+        queue_click(
+            win.hwnd,
+            &win.state,
+            add_card.center_x(),
+            add_card.center_y(),
+        );
+        assert_eq!(
+            win.state.borrow().home_overlay,
+            HomeOverlayKind::ShortcutModal
+        );
+        // Submitting with empty URL fails validation and keeps modal open with error.
+        home_input::submit_shortcut_modal(win.hwnd, &win.state);
+        assert_eq!(
+            win.state.borrow().home_overlay,
+            HomeOverlayKind::ShortcutModal
+        );
+        assert!(win.state.borrow().shortcut_modal.error.is_some());
+
+        // Escape dismisses the modal.
+        assert!(home_input::handle_home_keydown(
+            win.hwnd, &win.state, VK_ESCAPE, false, false, false
+        ));
+        assert_eq!(win.state.borrow().home_overlay, HomeOverlayKind::None);
     }
 }

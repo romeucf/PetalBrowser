@@ -127,6 +127,8 @@ pub enum StorageWriteOp {
     },
     /// Insert or update a local download history record (normal profile only).
     UpsertDownload(DownloadRecord),
+    /// Remove download history by exact destination path. Does not access the files.
+    DeleteDownloads(Vec<String>),
     /// Insert or update an imported/saved password login record.
     UpsertPassword(PasswordRecord),
     /// Delete a saved password record by row ID.
@@ -224,6 +226,10 @@ enum ActorMessage {
         op: StorageReadOp,
         reply: SyncSender<Result<StorageReadResult, StorageError>>,
     },
+    ReadDownloads {
+        limit: usize,
+        done: Box<dyn FnOnce(Result<Vec<DownloadRecord>, StorageError>) + Send>,
+    },
     Shutdown {
         reply: SyncSender<Result<FlushStats, StorageError>>,
     },
@@ -272,6 +278,31 @@ impl std::fmt::Debug for StorageHandle {
 }
 
 impl StorageHandle {
+    /// Schedules a download history snapshot on the storage actor without waiting for `SQLite`.
+    pub fn request_downloads(
+        &self,
+        limit: usize,
+        done: impl FnOnce(Result<Vec<DownloadRecord>, StorageError>) + Send + 'static,
+    ) -> Result<(), StorageError> {
+        self.sender()?
+            .try_send(ActorMessage::ReadDownloads {
+                limit,
+                done: Box::new(done),
+            })
+            .map_err(|err| {
+                StorageError::Io(format!("could not queue download history read: {err}"))
+            })
+    }
+
+    /// Tries to queue an atomic write batch without waiting for the storage actor.
+    pub fn try_enqueue_write_batch(&self, ops: Vec<StorageWriteOp>) -> Result<(), StorageError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        self.sender()?
+            .try_send(ActorMessage::WriteBatch(ops))
+            .map_err(|err| StorageError::Io(format!("could not queue storage writes: {err}")))
+    }
     /// Opens (or creates) a unified file-backed `SQLite` WAL database at `path` using the
     /// mandatory `500 ms` write-batching cadence and verified PRAGMAs.
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self, StorageError> {
@@ -793,6 +824,15 @@ fn run_actor_loop(
                 let _ = reply.send(res);
                 return;
             }
+            ActorMessage::ReadDownloads { limit, done } => {
+                let result =
+                    commit_write_batch(&mut conn, &mut pending_writes, max_retained_capacity)
+                        .and_then(|_| {
+                            batch_deadline = None;
+                            query_recent_downloads(&conn, limit)
+                        });
+                done(result);
+            }
         }
     }
 
@@ -941,6 +981,7 @@ fn apply_write_op(tx: &rusqlite::Transaction<'_>, op: StorageWriteOp) -> Result<
         } => save_session(tx, &slot_key, &payload_json, updated_at_secs)?,
         StorageWriteOp::SetMetadata { key, value } => set_metadata(tx, &key, &value)?,
         StorageWriteOp::UpsertDownload(record) => upsert_download(tx, &record)?,
+        StorageWriteOp::DeleteDownloads(paths) => delete_downloads(tx, &paths)?,
         StorageWriteOp::UpsertPassword(record) => upsert_password(tx, &record)?,
         StorageWriteOp::DeletePassword { id } => delete_password_by_id(tx, id)?,
         StorageWriteOp::ClearPasswords => clear_all_passwords(tx)?,
@@ -1205,6 +1246,17 @@ fn upsert_download(
         ],
     )
     .map_err(|err| StorageError::Io(format!("upsert download failed: {err}")))?;
+    Ok(())
+}
+
+fn delete_downloads(tx: &rusqlite::Transaction<'_>, paths: &[String]) -> Result<(), StorageError> {
+    let mut stmt = tx
+        .prepare_cached("DELETE FROM downloads WHERE target_path = ?1")
+        .map_err(|err| StorageError::Io(format!("prepare download removal: {err}")))?;
+    for path in paths {
+        stmt.execute([path])
+            .map_err(|err| StorageError::Io(format!("remove download: {err}")))?;
+    }
     Ok(())
 }
 

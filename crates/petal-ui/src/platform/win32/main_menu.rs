@@ -203,12 +203,146 @@ fn tab_list_rows(tabs: &[(TabId, String, bool)]) -> Vec<ActiveRow> {
     rows
 }
 
+/// Action chosen from a Speed Dial tile context menu (`⋯` button or right-click).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SpeedDialMenuAction {
+    /// Open shortcut URL in a new normal tab.
+    OpenInNewTab(String),
+    /// Open shortcut URL in a new private (incognito) tab.
+    OpenInPrivateTab(String),
+    /// Open the native Edit Shortcut modal prefilled for `index`.
+    EditShortcut(usize),
+    /// Move shortcut left by one slot.
+    MoveLeft(usize),
+    /// Move shortcut right by one slot.
+    MoveRight(usize),
+    /// Copy shortcut URL to the Windows clipboard.
+    CopyUrl(String),
+    /// Remove shortcut at `index` (with non-blocking Undo toast).
+    RemoveShortcut(usize),
+}
+
+pub(super) fn track_speed_dial_menu(
+    hwnd: HWND,
+    anchor: POINT,
+    index: usize,
+    url: &str,
+    can_move_left: bool,
+    can_move_right: bool,
+) -> Option<SpeedDialMenuAction> {
+    let url_owned = url.to_owned();
+    let rows = vec![
+        ActiveRow::Padding,
+        ActiveRow::Item {
+            title: "Open in new tab".to_owned(),
+            shortcut: "",
+            command: UiCommand::OpenUrlInNewTab {
+                url: url_owned.clone(),
+                background: false,
+            },
+            checked: false,
+            enabled: true,
+        },
+        ActiveRow::Item {
+            title: "Open in incognito".to_owned(),
+            shortcut: "",
+            command: UiCommand::OpenUrlInPrivateTab(url_owned.clone()),
+            checked: false,
+            enabled: true,
+        },
+        ActiveRow::Divider,
+        ActiveRow::Item {
+            title: "Edit shortcut...".to_owned(),
+            shortcut: "",
+            command: UiCommand::EditSpeedDialTile {
+                index,
+                title: String::new(),
+                url: url_owned.clone(),
+            },
+            checked: false,
+            enabled: true,
+        },
+        ActiveRow::Item {
+            title: "Move left".to_owned(),
+            shortcut: "",
+            command: UiCommand::MoveSpeedDialTile {
+                from: index,
+                to: index.saturating_sub(1),
+            },
+            checked: false,
+            enabled: can_move_left,
+        },
+        ActiveRow::Item {
+            title: "Move right".to_owned(),
+            shortcut: "",
+            command: UiCommand::MoveSpeedDialTile {
+                from: index,
+                to: index.saturating_add(1),
+            },
+            checked: false,
+            enabled: can_move_right,
+        },
+        ActiveRow::Item {
+            title: "Copy URL".to_owned(),
+            shortcut: "",
+            command: UiCommand::OpenExternalUrl(url_owned.clone()),
+            checked: false,
+            enabled: true,
+        },
+        ActiveRow::Divider,
+        ActiveRow::Item {
+            title: "Remove shortcut".to_owned(),
+            shortcut: "Del",
+            command: UiCommand::RemoveSpeedDialTile(index),
+            checked: false,
+            enabled: true,
+        },
+        ActiveRow::Padding,
+    ];
+    let cmd = track_rows(hwnd, anchor, rows)?;
+    match cmd {
+        UiCommand::OpenUrlInNewTab { url, .. } => Some(SpeedDialMenuAction::OpenInNewTab(url)),
+        UiCommand::OpenUrlInPrivateTab(url) => Some(SpeedDialMenuAction::OpenInPrivateTab(url)),
+        UiCommand::EditSpeedDialTile { index, .. } => {
+            Some(SpeedDialMenuAction::EditShortcut(index))
+        }
+        UiCommand::MoveSpeedDialTile { from, to } if to < from => {
+            Some(SpeedDialMenuAction::MoveLeft(from))
+        }
+        UiCommand::MoveSpeedDialTile { from, .. } => Some(SpeedDialMenuAction::MoveRight(from)),
+        UiCommand::OpenExternalUrl(url) => Some(SpeedDialMenuAction::CopyUrl(url)),
+        UiCommand::RemoveSpeedDialTile(idx) => Some(SpeedDialMenuAction::RemoveShortcut(idx)),
+        _ => None,
+    }
+}
+
 pub(super) fn track_downloads(
     hwnd: HWND,
     anchor: POINT,
     items: &[(String, String, bool)],
 ) -> Option<UiCommand> {
     let rows = downloads_rows(items);
+    track_rows(hwnd, anchor, rows)
+}
+
+pub(super) fn track_download_actions(
+    hwnd: HWND,
+    anchor: POINT,
+    actions: impl IntoIterator<Item = (&'static str, UiCommand, bool)>,
+) -> Option<UiCommand> {
+    let mut rows = vec![ActiveRow::Padding];
+    rows.extend(
+        actions
+            .into_iter()
+            .map(|(title, command, enabled)| ActiveRow::Item {
+                title: title.to_owned(),
+                shortcut: "",
+                command,
+                checked: false,
+                enabled,
+            }),
+    );
+    rows.push(ActiveRow::Padding);
     track_rows(hwnd, anchor, rows)
 }
 

@@ -300,7 +300,7 @@ fn same_site_host(a: &str, b: &str) -> bool {
     !a_clean.is_empty() && a_clean.eq_ignore_ascii_case(b_clean)
 }
 
-fn winhttp_get(session: *mut c_void, url: &str, max_bytes: usize) -> Option<HttpResponse> {
+fn open_response(session: *mut c_void, url: &str) -> Option<(WinHttpHandle, WinHttpHandle, u32)> {
     let parsed = parse_http_url(url)?;
     let host_wide = to_wide_null(&parsed.host);
     let path_wide = to_wide_null(&parsed.path_and_query);
@@ -358,7 +358,87 @@ fn winhttp_get(session: *mut c_void, url: &str, max_bytes: usize) -> Option<Http
             ptr::null_mut(),
         ) != 0
     };
-    if !has_status || !(200..300).contains(&status_code) {
+    if !has_status {
+        return None;
+    }
+    Some((request, connect, status_code))
+}
+
+pub(super) struct DownloadResponse {
+    request: WinHttpHandle,
+    _connection: WinHttpHandle,
+    _session: WinHttpHandle,
+    pub(super) length: Option<u64>,
+}
+
+impl DownloadResponse {
+    pub(super) fn open(url: &str) -> std::io::Result<Self> {
+        let agent = to_wide_null("Petal");
+        // SAFETY: These WinHTTP handles and buffers are owned by the download worker.
+        let session = unsafe {
+            WinHttpHandle(WinHttpOpen(
+                agent.as_ptr(),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                ptr::null(),
+                ptr::null(),
+                0,
+            ))
+        };
+        if session.0.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        unsafe { WinHttpSetTimeouts(session.0, 5000, 5000, 5000, 8000) };
+        let (request, connection, status) =
+            open_response(session.0, url).ok_or_else(std::io::Error::last_os_error)?;
+        if !(200..300).contains(&status) || status == 206 {
+            return Err(std::io::Error::other(format!(
+                "The download server returned HTTP {status}"
+            )));
+        }
+        let mut length = [0u16; 32];
+        let mut bytes = u32::try_from(size_of_val(&length)).unwrap_or(64);
+        let length = if unsafe {
+            WinHttpQueryHeaders(
+                request.0,
+                windows_sys::Win32::Networking::WinHttp::WINHTTP_QUERY_CONTENT_LENGTH,
+                ptr::null(),
+                length.as_mut_ptr().cast(),
+                &raw mut bytes,
+                ptr::null_mut(),
+            )
+        } != 0
+        {
+            let end = length.iter().position(|&c| c == 0).unwrap_or(length.len());
+            String::from_utf16_lossy(&length[..end]).parse::<u64>().ok()
+        } else {
+            None
+        };
+        Ok(Self {
+            request,
+            _connection: connection,
+            _session: session,
+            length,
+        })
+    }
+}
+
+impl std::io::Read for DownloadResponse {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        let mut read = 0;
+        // SAFETY: WinHTTP writes at most len bytes into the supplied slice.
+        if unsafe { WinHttpReadData(self.request.0, buf.as_mut_ptr().cast(), len, &raw mut read) }
+            == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(read as usize)
+    }
+}
+
+fn winhttp_get(session: *mut c_void, url: &str, max_bytes: usize) -> Option<HttpResponse> {
+    let (request, _connect, status) = open_response(session, url)?;
+    if !(200..300).contains(&status) {
         return None;
     }
 

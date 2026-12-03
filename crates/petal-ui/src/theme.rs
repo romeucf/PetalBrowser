@@ -52,8 +52,18 @@ pub mod colors {
     pub const SURFACE_ELEVATED: RgbHex = 0x17_17_1F;
     /// Subtle hover fill for rows inside grouped surface cards (`#1A1A22`).
     pub const SURFACE_ROW_HOVER: RgbHex = 0x1A_1A_22;
+    /// Subtle hover fill for elevated tile cards (`#1C1C26`, Password Manager `--bg-surface-hover`).
+    pub const SURFACE_CARD_HOVER: RgbHex = 0x1C_1C_26;
     /// Subtle hover fill for ghost buttons and search-clear pills (`#23232D`).
     pub const SURFACE_GHOST_HOVER: RgbHex = 0x23_23_2D;
+    /// Floating toast surface fill (`#1B1D2B`, Password Manager `.toast`).
+    pub const TOAST_BG: RgbHex = 0x1B_1D_2B;
+    /// Dark overlay scrim base color (`#050508`).
+    pub const SURFACE_SCRIM: RgbHex = 0x05_05_08;
+    /// High-contrast primary button fill (`#E4E4E7`, Password Manager `.btn--primary`).
+    pub const BTN_PRIMARY_BG: RgbHex = 0xE4_E4_E7;
+    /// High-contrast primary button hover fill (`#F4F4F5`).
+    pub const BTN_PRIMARY_HOVER: RgbHex = 0xF4_F4_F5;
     /// Default hairline border (`#2D2D36`, Password Manager `--border-default`).
     pub const BORDER_DEFAULT: RgbHex = 0x2D_2D_36;
     /// Strong interactive border on hover (`#3C3C48`, Password Manager `--border-strong`).
@@ -88,6 +98,12 @@ pub mod colors {
 
 /// Shared corner radius for grouped native page cards (`14px`).
 pub const CARD_RADIUS_PX: f32 = 14.0;
+
+/// Shared corner radius for Speed Dial mini-cards (`12px`, Password Manager `--radius-md`).
+pub const TILE_CARD_RADIUS_PX: f32 = 12.0;
+
+/// Shared corner radius for modal/drawer surfaces (`16px`, Password Manager `--radius-lg`).
+pub const MODAL_RADIUS_PX: f32 = 16.0;
 
 /// Shared corner radius for site favicon / domain-initial wells (`8px`).
 pub const AVATAR_RADIUS_PX: f32 = 8.0;

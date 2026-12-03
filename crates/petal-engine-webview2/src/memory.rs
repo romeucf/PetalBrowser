@@ -2,6 +2,7 @@ use crate::adapter::{DownloadNotice, PageEvent};
 use petal_core::{TabId, features::DownloadState};
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     rc::Rc,
     sync::{
         Once,
@@ -14,10 +15,10 @@ use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler, BytesReceivedChangedEventHandler,
     CoreWebView2EnvironmentOptions, DownloadStartingEventHandler,
     Microsoft::Web::WebView2::Win32::{
-        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
         COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED, COREWEBVIEW2_DOWNLOAD_STATE,
-        COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
-        COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
+        COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
         COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
         COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CAMERA,
         COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, ICoreWebView2, ICoreWebView2_3, ICoreWebView2_4,
@@ -30,12 +31,16 @@ use webview2_com::{
 };
 use windows::core::{BOOL, HSTRING, Interface, PWSTR, Result};
 
+pub(super) type DownloadOperations =
+    Rc<RefCell<BTreeMap<u64, (TabId, ICoreWebView2DownloadOperation)>>>;
+
 static NEXT_DOWNLOAD_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
 struct DownloadRate {
     sample: Cell<Option<(Instant, u64)>>,
     rate: Cell<Option<u64>>,
+    private: bool,
 }
 
 impl DownloadRate {
@@ -50,7 +55,12 @@ impl DownloadRate {
                 self.rate.set(None);
             } else if elapsed_ms >= 500 {
                 let rate = u128::from(received - previous) * 1000 / elapsed_ms;
-                self.rate.set(u64::try_from(rate).ok().filter(|&rate| rate > 0));
+                let smoothed = self
+                    .rate
+                    .get()
+                    .map_or(rate, |previous| (3 * u128::from(previous) + rate) / 4);
+                self.rate
+                    .set(u64::try_from(smoothed).ok().filter(|&rate| rate > 0));
                 self.sample.set(Some((now, received)));
             }
         } else {
@@ -91,16 +101,27 @@ unsafe fn download_notice(
     } else {
         DownloadState::InProgress
     };
+    let mut can_resume = BOOL::default();
+    if state == DownloadState::Paused {
+        // SAFETY: The current operation belongs to this STA and the output is writable.
+        let _ = unsafe { op.CanResume(&raw mut can_resume) };
+    }
     let bytes_received = u64::try_from(received.max(0)).unwrap_or(0);
     DownloadNotice {
         tab,
         download_id,
+        private: rate.private,
+        can_resume: can_resume.as_bool(),
         url: url.to_owned(),
         target_path: target_path.to_owned(),
         mime_type: mime_type.to_owned(),
         bytes_received,
         total_bytes: (total > 0).then(|| u64::try_from(total).unwrap_or(0)),
-        bytes_per_second: rate.update(Instant::now(), bytes_received, state == DownloadState::InProgress),
+        bytes_per_second: rate.update(
+            Instant::now(),
+            bytes_received,
+            state == DownloadState::InProgress,
+        ),
         state,
     }
 }
@@ -172,18 +193,26 @@ pub(super) fn resume(web: &ICoreWebView2) -> Result<()> {
 
 /// Capture and peer-connection notifications only add protection. A document cannot revoke
 /// another frame's protection. Retain it conservatively for the controller lifetime.
-#[derive(Default)]
 pub(super) struct Activity {
     capture: Rc<Cell<bool>>,
-    downloads: Rc<RefCell<Vec<ICoreWebView2DownloadOperation>>>,
+    downloads: DownloadOperations,
+    tab: TabId,
+    private: bool,
 }
 impl Activity {
     pub(super) fn observe(
         web: &ICoreWebView2,
         tab: TabId,
+        private: bool,
         events: Rc<RefCell<Vec<PageEvent>>>,
+        downloads: DownloadOperations,
     ) -> (Self, Option<mpsc::Receiver<Result<()>>>) {
-        let activity = Self::default();
+        let activity = Self {
+            capture: Rc::default(),
+            downloads,
+            tab,
+            private,
+        };
         let pending = activity.subscribe(web, tab, events).ok();
         if pending.is_none() {
             activity.capture.set(true);
@@ -207,7 +236,8 @@ impl Activity {
         events: Rc<RefCell<Vec<PageEvent>>>,
     ) -> Result<()> {
         let mut token = 0;
-        let downloads = self.downloads.clone();
+        let downloads = Rc::downgrade(&self.downloads);
+        let private = self.private;
         unsafe {
             web.cast::<ICoreWebView2_4>()?.add_DownloadStarting(
                 &DownloadStartingEventHandler::create(Box::new(move |_, args| {
@@ -220,71 +250,73 @@ impl Activity {
                         let _ = args.ResultFilePath(&raw mut path);
                         let _ = op.MimeType(&raw mut mime);
                         let url = take_pwstr(uri);
-                        let target_path = take_pwstr(path);
+                        let initial_path = take_pwstr(path);
                         let mime_type = take_pwstr(mime);
                         let download_id = NEXT_DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed);
-                        let rate = Rc::new(DownloadRate::default());
-                        events
-                            .borrow_mut()
-                            .push(PageEvent::Download(download_notice(
+                        let rate = DownloadRate {
+                            private,
+                            ..DownloadRate::default()
+                        };
+                        let events = events.clone();
+                        let downloads = downloads.clone();
+                        let publish = Rc::new(move |op: &ICoreWebView2DownloadOperation| {
+                            let mut path = PWSTR::null();
+                            let _ = op.ResultFilePath(&raw mut path);
+                            let path = take_pwstr(path);
+                            let path = if path.is_empty() {
+                                &initial_path
+                            } else {
+                                &path
+                            };
+                            let notice = download_notice(
                                 tab,
                                 download_id,
-                                &op,
+                                op,
                                 &url,
-                                &target_path,
+                                path,
                                 &mime_type,
                                 &rate,
-                            )));
-
-                        let mut dl_token = 0;
-                        let ev_bytes = events.clone();
-                        let bytes_rate = rate.clone();
-                        let (u_bytes, p_bytes, m_bytes) =
-                            (url.clone(), target_path.clone(), mime_type.clone());
-                        let _ = op.add_BytesReceivedChanged(
+                            );
+                            if let Some(registry) = downloads.upgrade() {
+                                if matches!(
+                                    notice.state,
+                                    DownloadState::InProgress | DownloadState::Paused
+                                ) {
+                                    registry
+                                        .borrow_mut()
+                                        .entry(download_id)
+                                        .or_insert_with(|| (tab, op.clone()));
+                                } else {
+                                    registry.borrow_mut().remove(&download_id);
+                                }
+                            }
+                            events.borrow_mut().push(PageEvent::Download(notice));
+                        });
+                        let publish_bytes = publish.clone();
+                        let mut bytes_token = 0;
+                        op.add_BytesReceivedChanged(
                             &BytesReceivedChangedEventHandler::create(Box::new(
                                 move |sender, _| {
                                     if let Some(op) = sender {
-                                        ev_bytes.borrow_mut().push(PageEvent::Download(
-                                            download_notice(
-                                                tab,
-                                                download_id,
-                                                &op,
-                                                &u_bytes,
-                                                &p_bytes,
-                                                &m_bytes,
-                                                &bytes_rate,
-                                            ),
-                                        ));
+                                        publish_bytes(&op);
                                     }
                                     Ok(())
                                 },
                             )),
-                            &raw mut dl_token,
-                        );
-
-                        let ev_state = events.clone();
-                        let _ = op.add_StateChanged(
+                            &raw mut bytes_token,
+                        )?;
+                        let publish_state = publish.clone();
+                        let mut state_token = 0;
+                        op.add_StateChanged(
                             &StateChangedEventHandler::create(Box::new(move |sender, _| {
                                 if let Some(op) = sender {
-                                    ev_state.borrow_mut().push(PageEvent::Download(
-                                        download_notice(
-                                            tab,
-                                            download_id,
-                                            &op,
-                                            &url,
-                                            &target_path,
-                                            &mime_type,
-                                        &rate,
-                                        ),
-                                    ));
+                                    publish_state(&op);
                                 }
                                 Ok(())
                             })),
-                            &raw mut dl_token,
-                        );
-
-                        downloads.borrow_mut().push(op);
+                            &raw mut state_token,
+                        )?;
+                        publish(&op);
                     }
                     Ok(())
                 })),
@@ -376,12 +408,13 @@ impl Activity {
         }
     }
     pub(super) fn protected(&self, web: &ICoreWebView2) -> bool {
-        self.downloads.borrow_mut().retain(|op| {
-            let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
-            unsafe { op.State(&raw mut state) }.is_err()
-                || state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS
-        });
-        if self.capture.get() || !self.downloads.borrow().is_empty() {
+        if self.capture.get()
+            || self
+                .downloads
+                .borrow()
+                .values()
+                .any(|(tab, _)| *tab == self.tab)
+        {
             return true;
         }
         let Ok(audio) = web.cast::<ICoreWebView2_8>() else {
@@ -400,6 +433,23 @@ impl Activity {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn download_rate_smooths_samples_and_resets_after_pause() {
+        use std::time::Duration;
+        let meter = DownloadRate::default();
+        let t = Instant::now();
+        assert_eq!(meter.update(t, 0, true), None);
+        assert_eq!(
+            meter.update(t + Duration::from_millis(500), 1000, true),
+            Some(2000)
+        );
+        assert_eq!(
+            meter.update(t + Duration::from_secs(1), 3000, true),
+            Some(2500)
+        );
+        assert_eq!(meter.update(t + Duration::from_secs(2), 3000, false), None);
+        assert_eq!(meter.update(t + Duration::from_secs(3), 3000, true), None);
+    }
     #[test]
     fn options_do_not_override_evergreen_browser_flags() {
         let opts = options().unwrap();

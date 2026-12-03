@@ -7,11 +7,14 @@ pub mod accessibility;
 pub mod canvas;
 pub mod focus;
 pub mod history_layout;
+pub mod history_state;
+pub mod home_layout;
 pub mod icons;
 pub mod import_layout;
 pub mod model;
 pub mod motion;
 pub mod native_home;
+pub mod ntp_state;
 pub mod platform;
 pub mod tab_strip;
 pub mod task_manager;
@@ -23,14 +26,21 @@ use petal_core::ThreadAffinityGuard;
 
 pub use model::{
     AudioState, BOOKMARKS_BAR_HEIGHT_PX, CHROME_STRIP_HEIGHT_PX, CHROME_WITH_BOOKMARKS_HEIGHT_PX,
-    ChromeViewModel, FAVICON_RGBA_BYTES, GROUP_PILL_WIDTH_PX, MAX_TAB_WIDTH_PX, MIN_TAB_WIDTH_PX,
-    NativeSurfaceHandle, OmniboxPopupItem, OmniboxPopupKind, PINNED_TAB_WIDTH_PX,
-    PasswordPromptModel, TabGroupId, TabGroupMeta, TabStripItem, UiCommand, UiError,
+    ChromeViewModel, DownloadAction, DownloadClearScope, FAVICON_RGBA_BYTES, GROUP_PILL_WIDTH_PX,
+    MAX_TAB_WIDTH_PX, MIN_TAB_WIDTH_PX, NativeSurfaceHandle, OmniboxPopupItem, OmniboxPopupKind,
+    PINNED_TAB_WIDTH_PX, PasswordPromptModel, TabGroupId, TabGroupMeta, TabStripItem, UiCommand,
+    UiError,
 };
 pub use native_home::{
-    BookmarkTile, BookmarkTreeNode, BrowserKind, DetectedBrowserItem, DownloadViewItem,
-    DownloadViewStatus, HistoryViewItem, ImportFeedback, ImportStatusTone, NativeHomeModel,
-    SavedPasswordViewItem,
+    BookmarkTile, BookmarkTreeNode, BrowserKind, ClosedTabViewItem, DetectedBrowserItem,
+    DownloadViewItem, DownloadViewStatus, DownloadsFeedback, HistoryViewItem, ImportFeedback,
+    ImportStatusTone, NativeHomeModel, SavedPasswordViewItem,
+};
+pub use ntp_state::{
+    AmbientPreset, HistoryVisitInput, MAX_MOST_VISITED_TILES, MAX_SPEED_DIAL_TILES,
+    META_KEY_NTP_DISMISSED_SITES, META_KEY_NTP_PREFS, META_KEY_NTP_SHORTCUTS, MostVisitedSite,
+    NewTabBackground, NewTabPrefs, NewTabState, RemovedShortcutUndo, SpeedDialShortcut,
+    WallpaperTexture, compute_most_visited, normalize_shortcut_url,
 };
 pub use tab_strip::{
     TabStripHit, TabStripLayout, VirtualizedTabStrip, VisibleGroupPill, VisibleTabSlot,

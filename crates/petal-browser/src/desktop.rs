@@ -1,5 +1,7 @@
 mod autofill_match;
 mod browser_import;
+mod download_jobs;
+mod downloads;
 mod favicon_fetch;
 mod import_page;
 mod reclaim;
@@ -104,22 +106,22 @@ impl ResourcePolicy for Shields {
     }
 }
 use petal_core::{
-    BookmarkRecord, CreateTabRequest, DownloadRecord, EngineAdapter, FindInPageOptions,
-    HistoryEntry, HistoryRecord, NavigationTarget, PasswordRecord, ProfileMode, TabId,
-    TabLifecycleState,
+    BookmarkRecord, CreateTabRequest, EngineAdapter, FindInPageOptions, HistoryEntry,
+    HistoryRecord, NavigationTarget, PasswordRecord, ProfileMode, TabId, TabLifecycleState,
     essentials::omnibox::{InMemoryOmniboxFtsIndex, OmniboxEngine, OmniboxSuggestionKind},
     extract_host_from_url,
-    features::{DownloadState, TabManager},
+    features::TabManager,
 };
-use petal_engine_webview2::{DownloadNotice, PageEvent, WebView2EngineAdapter};
-use petal_storage::{StorageHandle, StorageWriteOp};
+use petal_engine_webview2::{PageEvent, WebView2EngineAdapter};
+use petal_storage::{HistoryRow, StorageHandle, StorageWriteOp};
 use petal_ui::{
-    AudioState, ChromeViewModel, DownloadViewItem, DownloadViewStatus, HistoryViewItem, ImportFeedback,
+    AudioState, ChromeViewModel, ClosedTabViewItem, HistoryViewItem, ImportFeedback,
     ImportStatusTone, NativeHomeModel, NativeSurfaceHandle, NativeWindowChrome, OmniboxPopupItem,
     OmniboxPopupKind, PasswordPromptModel, SavedPasswordViewItem, TabStripItem, UiCommand,
+    history_state::MAX_HISTORY_SNAPSHOT,
     platform::win32::{
-        DesktopChrome, dispatch_windows, pick_password_csv_file, pick_password_csv_save_file,
-        verify_windows_password,
+        DesktopChrome, copy_text_to_clipboard, dispatch_windows, pick_password_csv_file,
+        pick_password_csv_save_file, verify_windows_password,
     },
 };
 use std::time::Instant;
@@ -178,16 +180,6 @@ fn timestamp() -> i64 {
         .ok()
         .and_then(|d| i64::try_from(d.as_secs()).ok())
         .unwrap_or_default()
-}
-
-fn refresh_download_file(item: &mut DownloadViewItem) {
-    if matches!(item.status, DownloadViewStatus::Completed | DownloadViewStatus::Missing) {
-        match std::path::Path::new(&item.target_path).try_exists() {
-            Ok(true) => item.status = DownloadViewStatus::Completed,
-            Ok(false) => item.status = DownloadViewStatus::Missing,
-            Err(_) => {}
-        }
-    }
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -286,8 +278,9 @@ struct Browser {
     favicon_fetch_attempted: BTreeSet<String>,
     omnibox: OmniboxEngine,
     bookmarks: Vec<BookmarkRecord>,
-    downloads: Vec<DownloadViewItem>,
-    history: Vec<HistoryViewItem>,
+    downloads: downloads::Downloads,
+    history: std::sync::Arc<Vec<HistoryViewItem>>,
+    history_revision: u64,
     history_query: String,
     detected_browsers: Vec<browser_import::DetectedBrowserProfile>,
     browsers_scanned: bool,
@@ -337,43 +330,27 @@ pub(super) fn run(initial_urls: &[String]) -> Result<()> {
     }
     let bookmarks = storage.list_bookmarks().unwrap_or_default();
     let (site_favicons, host_favicons) = load_cached_favicons(&storage);
-    let history = storage
-        .recent_history(200)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|h| {
-            let favicon_rgba_16x16 = site_favicons
-                .get(&h.url)
-                .cloned()
-                .or_else(|| host_favicons.get(&extract_host_from_url(&h.url)).cloned());
-            HistoryViewItem {
-                title: h.title,
-                url: h.url,
-                visited_at_secs: h.visited_at_secs,
-                favicon_rgba_16x16,
-            }
-        })
-        .collect();
-    let downloads = storage
-        .list_downloads(200)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|d| DownloadViewItem {
-            timestamp_secs: d.completed_at_secs.unwrap_or(d.started_at_secs),
-            filename: d.filename,
-            url: d.url,
-            target_path: d.target_path,
-            bytes_received: d.bytes_received,
-            total_bytes: d.total_bytes,
-            bytes_per_second: None,
-            status: match d.state.as_str() {
-                "completed" => DownloadViewStatus::Completed,
-                "cancelled" | "canceled" => DownloadViewStatus::Canceled,
-                "paused" => DownloadViewStatus::Paused,
-                _ => DownloadViewStatus::Failed,
-            },
-        })
-        .collect();
+    let history = std::sync::Arc::new(
+        storage
+            .history_snapshot(MAX_HISTORY_SNAPSHOT)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|h| {
+                let favicon_rgba_16x16 = site_favicons
+                    .get(&h.url)
+                    .or_else(|| host_favicons.get(&extract_host_from_url(&h.url)))
+                    .map(|b| std::sync::Arc::new(**b));
+                HistoryViewItem {
+                    title: h.title,
+                    url: h.url,
+                    visited_at_secs: h.visited_at_secs,
+                    visit_count: h.visit_count,
+                    favicon_rgba_16x16,
+                }
+            })
+            .collect(),
+    );
+    let downloads = downloads::Downloads::new(&storage);
     let mut browser = Browser {
         engine,
         windows: vec![BrowserWindow::new(chrome, hwnd)],
@@ -391,6 +368,7 @@ pub(super) fn run(initial_urls: &[String]) -> Result<()> {
         bookmarks,
         downloads,
         history,
+        history_revision: 1,
         history_query: String::new(),
         detected_browsers: Vec::new(),
         browsers_scanned: false,
@@ -574,6 +552,11 @@ impl Browser {
                 if self.drain_fetched_favicons() {
                     did_work = true;
                 }
+                let showing_downloads = self
+                    .windows
+                    .iter()
+                    .any(|win| win.last_downloads_tab.is_some());
+                did_work |= self.downloads.drain(&self.storage, showing_downloads);
                 let mut w_idx = 0;
                 while w_idx < self.windows.len() {
                     let commands = self.windows[w_idx].chrome.window.drain_commands();
@@ -807,20 +790,116 @@ impl Browser {
     }
     fn refresh_history(&mut self) -> Result<()> {
         let _ = self.storage.flush(false);
-        self.history = self
-            .storage
-            .search_history(&self.history_query, 200)?
-            .into_iter()
-            .map(|h| {
-                let favicon_rgba_16x16 = self.lookup_cached_favicon(&h.url);
-                HistoryViewItem {
-                    title: h.title,
-                    url: h.url,
-                    visited_at_secs: h.visited_at_secs,
-                    favicon_rgba_16x16,
-                }
-            })
-            .collect();
+        self.history = std::sync::Arc::new(
+            self.storage
+                .history_snapshot(MAX_HISTORY_SNAPSHOT)?
+                .into_iter()
+                .map(|h| {
+                    let favicon_rgba_16x16 = self.lookup_cached_favicon_arc(&h.url);
+                    HistoryViewItem {
+                        title: h.title,
+                        url: h.url,
+                        visited_at_secs: h.visited_at_secs,
+                        visit_count: h.visit_count,
+                        favicon_rgba_16x16,
+                    }
+                })
+                .collect(),
+        );
+        self.history_revision = self.history_revision.wrapping_add(1);
+        Ok(())
+    }
+    fn mutate_history(&mut self, f: impl FnOnce(&mut Vec<HistoryViewItem>)) {
+        let mut next = (*self.history).clone();
+        f(&mut next);
+        self.history = std::sync::Arc::new(next);
+        self.history_revision = self.history_revision.wrapping_add(1);
+    }
+    fn open_url_tab_in(
+        &mut self,
+        w_idx: usize,
+        active: TabId,
+        raw_url: &str,
+        profile: ProfileMode,
+        background: bool,
+    ) -> Result<()> {
+        let target = self.omnibox.query(raw_url, 0)?.primary_target;
+        let title = match &target {
+            NavigationTarget::Url(u) => u.clone(),
+            _ => raw_url.to_owned(),
+        };
+        let host_hwnd = self.windows[w_idx].content_hwnd;
+        let id = self.engine.create_tab_in_host(
+            host_hwnd,
+            CreateTabRequest {
+                profile,
+                initial_target: target.clone(),
+                pinned: false,
+            },
+        )?;
+        if !target.is_native_surface() {
+            self.windows[w_idx].loading.insert(id);
+        }
+        self.windows[w_idx]
+            .tabs
+            .open_tab(id, profile, target, title, false)?;
+        if background {
+            let _ = self.windows[w_idx].tabs.activate_tab(active);
+        }
+        self.sync_visibility(w_idx)?;
+        Ok(())
+    }
+    fn reopen_closed_tab_at_in(&mut self, w_idx: usize, stack_index: usize) -> Result<()> {
+        if let Some(record) = self.windows[w_idx]
+            .tabs
+            .recently_closed()
+            .get(stack_index)
+            .cloned()
+        {
+            let target = record.target.clone();
+            let host_hwnd = self.windows[w_idx].content_hwnd;
+            let id = self.engine.create_tab_in_host(
+                host_hwnd,
+                CreateTabRequest {
+                    profile: ProfileMode::Normal,
+                    initial_target: record.target,
+                    pinned: record.pinned,
+                },
+            )?;
+            self.windows[w_idx]
+                .tabs
+                .reopen_closed_tab_at(stack_index, id)?;
+            self.sync_visibility(w_idx)?;
+            if target == NavigationTarget::NativeHistory {
+                let _ = self.refresh_history();
+            } else if target == NavigationTarget::NativeImportPasswords {
+                self.ensure_import_state_loaded();
+                self.mount_import_page_if_needed(id)?;
+            }
+        }
+        Ok(())
+    }
+    fn bookmark_url(&mut self, title: String, url: String) -> Result<()> {
+        if url.trim().is_empty() || self.bookmarks.iter().any(|b| b.url == url) {
+            return Ok(());
+        }
+        let record = BookmarkRecord {
+            id: 0,
+            title: if title.trim().is_empty() {
+                url.clone()
+            } else {
+                title
+            },
+            url,
+            folder: String::new(),
+            created_at_secs: timestamp(),
+        };
+        self.storage.enqueue_write(StorageWriteOp::UpsertBookmark {
+            record: record.clone(),
+            tags: String::new(),
+        })?;
+        self.bookmarks.push(record);
+        self.schedule_missing_favicons();
         Ok(())
     }
     fn open_history_tab_in(&mut self, w_idx: usize, active: TabId) -> Result<()> {
@@ -1254,15 +1333,36 @@ impl Browser {
             UiCommand::ToggleMute(id) => self
                 .engine
                 .set_audio_muted(id, !self.engine.is_audio_muted(id)?)?,
-            UiCommand::Reload(mode) => self.reload_active_tab_in(w_idx, active, mode)?,
+            UiCommand::Reload(mode) => {
+                let current = self.windows[w_idx].tabs.active_tab();
+                if let Some(tab) =
+                    current.filter(|tab| tab.target == NavigationTarget::NativeDownloads)
+                {
+                    if let Err(error) = self.downloads.refresh() {
+                        self.downloads
+                            .toast(tab.profile == ProfileMode::Incognito, error.to_string());
+                    }
+                } else {
+                    self.reload_active_tab_in(w_idx, active, mode)?;
+                }
+            }
             UiCommand::Stop => self.engine.stop(active)?,
             UiCommand::ZoomDelta(delta) => self
                 .engine
                 .set_zoom_level(active, self.engine.zoom_level(active)? + delta)?,
             UiCommand::ZoomReset => self.engine.set_zoom_level(active, 1.0)?,
             UiCommand::OpenFindInPage => {
-                self.engine
-                    .find_in_page(active, "", FindInPageOptions::default())?;
+                let win = &self.windows[w_idx];
+                if win
+                    .tabs
+                    .active_tab()
+                    .is_some_and(|tab| tab.target == NavigationTarget::NativeDownloads)
+                {
+                    win.chrome.focus_downloads_search();
+                } else {
+                    self.engine
+                        .find_in_page(active, "", FindInPageOptions::default())?;
+                }
             }
             UiCommand::ToggleDevTools => {
                 self.engine.toggle_devtools(active)?;
@@ -1411,25 +1511,106 @@ impl Browser {
                 self.windows[w_idx].password_prompt = None;
             }
             UiCommand::SearchHistory(query) => {
+                // Filtering runs instantaneously in memory on the cached snapshot; zero blocking disk I/O.
                 self.history_query = query;
-                self.refresh_history()?;
             }
             UiCommand::DeleteHistoryEntry(url) => {
+                self.mutate_history(|list| list.retain(|item| item.url != url));
                 self.storage
                     .enqueue_write(StorageWriteOp::DeleteHistoryUrl { url })?;
-                self.refresh_history()?;
+            }
+            UiCommand::DeleteHistoryUrls(urls) => {
+                let doomed: BTreeSet<&str> = urls.iter().map(String::as_str).collect();
+                self.mutate_history(|list| list.retain(|item| !doomed.contains(item.url.as_str())));
+                self.storage
+                    .enqueue_write(StorageWriteOp::DeleteHistoryUrls { urls })?;
+            }
+            UiCommand::DeleteHistorySince(start_secs) => {
+                self.mutate_history(|list| list.retain(|item| item.visited_at_secs < start_secs));
+                self.storage
+                    .enqueue_write(StorageWriteOp::DeleteHistoryRange {
+                        start_secs,
+                        end_secs: i64::MAX,
+                    })?;
+            }
+            UiCommand::ForgetHistorySite(host) => {
+                self.mutate_history(|list| {
+                    list.retain(|item| petal_core::site_key_from_url(&item.url) != host);
+                });
+                self.storage
+                    .enqueue_write(StorageWriteOp::DeleteHistoryHost { host })?;
+            }
+            UiCommand::RestoreHistoryEntries(entries) => {
+                let rows: Vec<HistoryRow> = entries
+                    .iter()
+                    .map(|e| HistoryRow {
+                        url: e.url.clone(),
+                        title: e.title.clone(),
+                        visit_count: e.visit_count,
+                        visited_at_secs: e.visited_at_secs,
+                    })
+                    .collect();
+                let restored: Vec<HistoryViewItem> = entries
+                    .into_iter()
+                    .map(|e| {
+                        let favicon_rgba_16x16 = self.lookup_cached_favicon_arc(&e.url);
+                        HistoryViewItem {
+                            title: e.title,
+                            url: e.url,
+                            visited_at_secs: e.visited_at_secs,
+                            visit_count: e.visit_count,
+                            favicon_rgba_16x16,
+                        }
+                    })
+                    .collect();
+                self.mutate_history(|list| {
+                    let incoming: BTreeSet<&str> =
+                        restored.iter().map(|r| r.url.as_str()).collect();
+                    list.retain(|item| !incoming.contains(item.url.as_str()));
+                    list.extend(restored);
+                    list.sort_by(|a, b| b.visited_at_secs.cmp(&a.visited_at_secs));
+                });
+                self.storage
+                    .enqueue_write(StorageWriteOp::RestoreHistory(rows))?;
             }
             UiCommand::ClearHistory => {
+                self.mutate_history(Vec::clear);
                 self.storage.enqueue_write(StorageWriteOp::ClearHistory)?;
-                self.refresh_history()?;
             }
-            UiCommand::OpenDownload(path) if !path.is_empty() => {
-                if let Some(item) = self.downloads.iter_mut().find(|item| item.target_path == path) {
-                    refresh_download_file(item);
-                    if item.can_open() {
-                        let _ = std::process::Command::new("explorer.exe").arg(&path).spawn();
-                    }
-                }
+            UiCommand::OpenUrlInNewTab { url, background } => {
+                self.open_url_tab_in(w_idx, active, &url, ProfileMode::Normal, background)?;
+            }
+            UiCommand::OpenUrlInIncognito(url) => {
+                self.open_url_tab_in(w_idx, active, &url, ProfileMode::Incognito, false)?;
+            }
+            UiCommand::CopyToClipboard(text) => {
+                let _ = copy_text_to_clipboard(&text);
+            }
+            UiCommand::BookmarkUrl { title, url } => {
+                self.bookmark_url(title, url)?;
+            }
+            UiCommand::ReopenClosedTabAt(stack_index) => {
+                self.reopen_closed_tab_at_in(w_idx, stack_index)?;
+            }
+            command @ (UiCommand::OpenDownload(_)
+            | UiCommand::DownloadAction(..)
+            | UiCommand::OpenDownloadsFolder
+            | UiCommand::ClearDownloads(_)
+            | UiCommand::UndoDownloads
+            | UiCommand::RefreshDownloads) => {
+                let win = &self.windows[w_idx];
+                let private = win
+                    .tabs
+                    .active_tab()
+                    .is_some_and(|tab| tab.profile == ProfileMode::Incognito);
+                self.downloads.command(
+                    &self.storage,
+                    &mut self.engine,
+                    &win.chrome,
+                    active,
+                    private,
+                    command,
+                );
             }
             UiCommand::OmniboxInputChanged {
                 query,
@@ -1718,71 +1899,6 @@ impl Browser {
         self.sync_fullscreen(w_idx)?;
         Ok(false)
     }
-    fn record_download(&mut self, notice: DownloadNotice) -> Result<()> {
-        let filename = std::path::Path::new(&notice.target_path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("download")
-            .to_owned();
-        let (state_key, status) = match notice.state {
-            DownloadState::Completed => ("completed", DownloadViewStatus::Completed),
-            DownloadState::Cancelled => ("cancelled", DownloadViewStatus::Canceled),
-            DownloadState::Paused => ("paused", DownloadViewStatus::Paused),
-            DownloadState::Failed(_) => ("failed", DownloadViewStatus::Failed),
-            DownloadState::Queued | DownloadState::InProgress => {
-                ("in_progress", DownloadViewStatus::InProgress)
-            }
-        };
-        let now = timestamp();
-        let existing = self.downloads.iter().position(|d| d.target_path == notice.target_path);
-        let previous = existing.map(|pos| &self.downloads[pos]);
-        let started_at = previous
-            .filter(|d| matches!(d.status, DownloadViewStatus::InProgress | DownloadViewStatus::Paused))
-            .map_or(now, |d| d.timestamp_secs);
-        let completed_at = (status == DownloadViewStatus::Completed).then(|| {
-            previous
-                .filter(|d| matches!(d.status, DownloadViewStatus::Completed | DownloadViewStatus::Missing))
-                .map_or(now, |d| d.timestamp_secs)
-        });
-        let mut view_item = DownloadViewItem {
-            filename: filename.clone(),
-            url: notice.url.clone(),
-            target_path: notice.target_path.clone(),
-            bytes_received: notice.bytes_received,
-            total_bytes: notice.total_bytes,
-            status,
-            timestamp_secs: completed_at.unwrap_or(started_at),
-            bytes_per_second: notice.bytes_per_second,
-        };
-        refresh_download_file(&mut view_item);
-        if let Some(pos) = existing {
-            self.downloads[pos] = view_item;
-        } else {
-            self.downloads.insert(0, view_item);
-            self.downloads.truncate(200);
-        }
-        let is_normal_profile = self
-            .window_index_for_tab(notice.tab)
-            .and_then(|w| self.windows[w].tabs.get_tab(notice.tab))
-            .is_none_or(|t| t.profile == ProfileMode::Normal);
-        if is_normal_profile && !notice.target_path.is_empty() {
-            self.storage
-                .enqueue_write(StorageWriteOp::UpsertDownload(DownloadRecord {
-                    id: 0,
-                    url: notice.url,
-                    filename,
-                    target_path: notice.target_path,
-                    mime_type: notice.mime_type,
-                    bytes_received: notice.bytes_received,
-                    total_bytes: notice.total_bytes,
-                    state: state_key.to_owned(),
-                    started_at_secs: started_at,
-                    completed_at_secs: completed_at,
-                }))?;
-        }
-        Ok(())
-    }
     fn toggle_bookmark_in(&mut self, w_idx: usize, active: TabId) -> Result<()> {
         if let Some(tab) = self.windows[w_idx].tabs.get_tab(active)
             && let NavigationTarget::Url(url) = &tab.target
@@ -2011,7 +2127,7 @@ impl Browser {
                 }
             }
             PageEvent::Download(notice) => {
-                self.record_download(notice)?;
+                self.downloads.notice(&self.storage, notice);
             }
             PageEvent::WebMessage(id, raw_json) => self.handle_web_message_event(id, &raw_json)?,
             PageEvent::CredentialQuery { tab, origin_url } => {
@@ -2087,13 +2203,19 @@ impl Browser {
     #[allow(clippy::too_many_lines)]
     fn render_window(&mut self, w_idx: usize) -> Result<()> {
         let win = &mut self.windows[w_idx];
-        let downloads_tab = win.tabs.active_tab().and_then(|tab| {
-            (tab.target == NavigationTarget::NativeDownloads).then_some(tab.id)
-        });
-        if downloads_tab.is_some() && win.last_downloads_tab != downloads_tab {
-            for item in &mut self.downloads {
-                refresh_download_file(item);
-            }
+        let downloads_tab = win
+            .tabs
+            .active_tab()
+            .and_then(|tab| (tab.target == NavigationTarget::NativeDownloads).then_some(tab.id));
+        if downloads_tab.is_some()
+            && win.last_downloads_tab != downloads_tab
+            && let Err(error) = self.downloads.refresh()
+        {
+            let private = win
+                .tabs
+                .active_tab()
+                .is_some_and(|tab| tab.profile == ProfileMode::Incognito);
+            self.downloads.toast(private, error.to_string());
         }
         win.last_downloads_tab = downloads_tab;
         let mergeable_windows = self.mergeable_windows_for(w_idx);
@@ -2167,19 +2289,46 @@ impl Browser {
         native_home.show_import_passwords_view = false;
         if native_home.show_history_view {
             native_home.search_query.clone_from(&self.history_query);
-            native_home.history = self
-                .history
+            native_home.history = std::sync::Arc::clone(&self.history);
+            native_home.history_revision = self.history_revision;
+            native_home.recently_closed = win
+                .tabs
+                .recently_closed()
                 .iter()
-                .map(|item| {
-                    let mut hydrated = item.clone();
-                    if hydrated.favicon_rgba_16x16.is_none() {
-                        hydrated.favicon_rgba_16x16 = self.lookup_cached_favicon(&item.url);
+                .enumerate()
+                .rev()
+                .map(|(stack_index, rec)| {
+                    let url = match &rec.target {
+                        NavigationTarget::Url(u) => u.clone(),
+                        NavigationTarget::NativeHome => "petal://home".to_owned(),
+                        NavigationTarget::NativeBookmarks => "petal://bookmarks".to_owned(),
+                        NavigationTarget::NativeDownloads => "petal://downloads".to_owned(),
+                        NavigationTarget::NativeHistory => "petal://history".to_owned(),
+                        NavigationTarget::NativeImportPasswords => "petal://import".to_owned(),
+                    };
+                    let favicon_rgba_16x16 = self.lookup_cached_favicon_arc(&url);
+                    ClosedTabViewItem {
+                        title: rec.title.clone(),
+                        url,
+                        closed_at_secs: rec.closed_at_secs,
+                        stack_index,
+                        favicon_rgba_16x16,
                     }
-                    hydrated
                 })
                 .collect();
         }
-        native_home.downloads.clone_from(&self.downloads);
+        let private = active.profile == ProfileMode::Incognito;
+        let downloads = self
+            .downloads
+            .entries
+            .iter()
+            .filter(|row| row.private == private);
+        native_home.downloads = if native_home.show_downloads_view {
+            downloads.cloned().collect()
+        } else {
+            downloads.take(10).cloned().collect()
+        };
+        native_home.downloads_feedback = self.downloads.feedback(private);
         let showing_native_home = is_gdi_native_surface(&active.target);
         let password_prompt = if !win.is_fullscreen()
             && !showing_native_home
@@ -2233,6 +2382,11 @@ impl Browser {
                 self.host_favicons.get(&host).cloned()
             }
         })
+    }
+
+    fn lookup_cached_favicon_arc(&self, url: &str) -> Option<std::sync::Arc<[u8; 1024]>> {
+        self.lookup_cached_favicon(url)
+            .map(|b| std::sync::Arc::new(*b))
     }
 
     fn record_favicon_for_url(&mut self, url: &str, pixels: &[u8; 1024]) {

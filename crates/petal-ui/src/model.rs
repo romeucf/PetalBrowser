@@ -295,6 +295,27 @@ pub enum UiCommand {
     SearchHistory(String),
     /// Delete a single browsing history URL entry.
     DeleteHistoryEntry(String),
+    /// Delete multiple browsing history URLs in a single transaction.
+    DeleteHistoryUrls(Vec<String>),
+    /// Delete all browsing history entries visited at or after `start_secs` (inclusive).
+    DeleteHistorySince(i64),
+    /// Delete all browsing history entries matching the normalized site key (`example.com`).
+    ForgetHistorySite(String),
+    /// Re-insert previously deleted history entries with their original visit counts and timestamps (undo).
+    RestoreHistoryEntries(Vec<crate::history_state::DeletedEntry>),
+    /// Open a URL in a new incognito tab.
+    OpenUrlInIncognito(String),
+    /// Copy plain UTF-8 text to the OS clipboard.
+    CopyToClipboard(String),
+    /// Bookmark a specific URL and title without requiring it to be the active tab.
+    BookmarkUrl {
+        /// Page title.
+        title: String,
+        /// Page URL.
+        url: String,
+    },
+    /// Reopen a specific recently-closed tab by its `TabManager` stack index.
+    ReopenClosedTabAt(usize),
     /// Open an external URL or local file passed from the OS shell in a new tab.
     OpenExternalUrl(String),
     /// Open a new standalone browser window (`Ctrl+N`).
@@ -311,6 +332,16 @@ pub enum UiCommand {
     ClearHistory,
     /// Open a downloaded file at the given local path.
     OpenDownload(String),
+    /// Invoke a download manager action on a stable row.
+    DownloadAction(u64, DownloadAction),
+    /// Open the configured downloads folder.
+    OpenDownloadsFolder,
+    /// Remove the selected category of inactive list entries.
+    ClearDownloads(DownloadClearScope),
+    /// Restore the most recently removed download entries.
+    UndoDownloads,
+    /// Refresh existence status for files in Downloads.
+    RefreshDownloads,
     /// Open the native zero-renderer Import Passwords & Logins surface.
     OpenImportPasswords,
     /// Rescan the machine for installed browsers and saved login profiles.
@@ -340,6 +371,98 @@ pub enum UiCommand {
     DismissPasswordPrompt,
     /// Trigger page translation for the active tab.
     TranslatePage,
+    /// User edited the New Tab hero search input and wants local autocomplete predictions.
+    HomeSearchInputChanged {
+        /// Current typed query string.
+        query: String,
+    },
+    /// Open a URL in a new normal tab (optionally in the background).
+    OpenUrlInNewTab {
+        /// Target URL to navigate.
+        url: String,
+        /// When `true`, keep the current tab active.
+        background: bool,
+    },
+    /// Open a URL in a new isolated private (incognito) tab.
+    OpenUrlInPrivateTab(String),
+    /// Add a new Speed Dial shortcut on the New Tab page.
+    AddSpeedDialTile {
+        /// Display name (may be empty to derive from domain).
+        title: String,
+        /// Normalized URL.
+        url: String,
+    },
+    /// Edit an existing Speed Dial shortcut at `index`.
+    EditSpeedDialTile {
+        /// Zero-based tile index.
+        index: usize,
+        /// Updated display name.
+        title: String,
+        /// Updated normalized URL.
+        url: String,
+    },
+    /// Reorder a Speed Dial shortcut from `from` to `to`.
+    MoveSpeedDialTile {
+        /// Source index.
+        from: usize,
+        /// Destination index.
+        to: usize,
+    },
+    /// Remove the Speed Dial shortcut at `index` (retaining Undo rollback).
+    RemoveSpeedDialTile(usize),
+    /// Undo the most recent Speed Dial shortcut removal.
+    UndoRemoveSpeedDialTile,
+    /// Dismiss the active Undo banner without restoring.
+    DismissUndoToast,
+    /// Permanently pin a suggested Most Visited site into Speed Dial.
+    PinMostVisitedSite {
+        /// Display title.
+        title: String,
+        /// Target URL.
+        url: String,
+    },
+    /// Dismiss a Most Visited host so it no longer appears in suggestions.
+    DismissMostVisitedSite(String),
+    /// Persist updated New Tab visibility/background customization preferences.
+    UpdateNewTabPrefs(crate::ntp_state::NewTabPrefs),
+    /// Open the native Windows image file picker for a custom New Tab wallpaper.
+    PickNewTabWallpaper,
+}
+
+/// Operations exposed for a single download manager row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadAction {
+    /// Open the completed file.
+    Open,
+    /// Reveal the completed file in Explorer.
+    Reveal,
+    /// Copy the full download source URL.
+    CopyLink,
+    /// Copy the local file path.
+    CopyPath,
+    /// Pause the live transfer.
+    Pause,
+    /// Resume the live transfer.
+    Resume,
+    /// Cancel the live transfer.
+    Cancel,
+    /// Request the original URL again.
+    Retry,
+    /// Remove this entry from the list only.
+    Remove,
+    /// Delete the file and then remove its entry, after confirmation.
+    DeleteFile,
+}
+
+/// Inactive entries selected by the Clear downloads confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadClearScope {
+    /// Completed entries, including moved or deleted files.
+    Completed,
+    /// Failed and canceled entries.
+    Failed,
+    /// All inactive entries.
+    All,
 }
 
 impl UiCommand {
