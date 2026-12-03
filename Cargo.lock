@@ -3442,6 +3442,8 @@ version = "0.1.0"
 dependencies = [
  "memmap2",
  "petal-core",
+ "serde",
+ "serde_json",
  "tempfile",
  "webview2-com",
  "windows",

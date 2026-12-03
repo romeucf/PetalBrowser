@@ -73,6 +73,11 @@ impl Shields {
 }
 
 impl ResourcePolicy for Shields {
+    fn prepare(&self) {
+        // Verify and deserialize once before WebView2 starts delivering resource requests.
+        self.engine();
+    }
+
     fn enabled(&self, document: &str) -> bool {
         !document.is_empty() && !self.engine().is_domain_allowlisted(document)
     }

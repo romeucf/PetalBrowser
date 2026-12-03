@@ -1,6 +1,8 @@
+use serde::Deserialize;
 use std::{cell::RefCell, fmt::Write as _, rc::Rc, sync::mpsc};
 use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+    CallDevToolsProtocolMethodCompletedHandler, DevToolsProtocolEventReceivedEventHandler,
     Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_CSP_VIOLATION_REPORT,
@@ -17,8 +19,25 @@ use webview2_com::{
 };
 use windows::core::{HSTRING, Interface, PWSTR, Result, w};
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PausedFetch {
+    request_id: String,
+    redirected_request_id: Option<serde::de::IgnoredAny>,
+    request: FetchRequest,
+}
+
+#[derive(Deserialize)]
+struct FetchRequest {
+    url: String,
+    method: String,
+}
+
 /// A tab's local shields policy, supplied by the composition root.
 pub trait ResourcePolicy {
+    /// Prepares local rules before a browser-initiated web navigation can request resources.
+    fn prepare(&self) {}
+
     /// Whether to enforce subresource and cosmetic filters for this top-level URL.
     fn enabled(&self, document: &str) -> bool;
 
@@ -253,9 +272,98 @@ pub(super) struct Filters {
     token: Option<i64>,
     registered_with_source_kinds: bool,
     filter_registered: bool,
+    intercepts_redirects: bool,
 }
 
 impl Filters {
+    pub(super) fn bind_redirects(filters: &Rc<RefCell<Self>>, web: &ICoreWebView2) -> Result<()> {
+        let filters = Rc::downgrade(filters);
+        let mut token = 0;
+        unsafe {
+            web.GetDevToolsProtocolEventReceiver(w!("Fetch.requestPaused"))?
+                .add_DevToolsProtocolEventReceived(
+                    &DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |web, args| {
+                        let (Some(web), Some(args)) = (web, args) else {
+                            return Ok(());
+                        };
+                        let mut json = PWSTR::null();
+                        let event = args
+                            .ParameterObjectAsJson(&raw mut json)
+                            .ok()
+                            .and_then(|()| serde_json::from_str::<PausedFetch>(&take_pwstr(json)).ok());
+                        let Some(event) = event else {
+                            // Release paused requests if the runtime returns an unknown event shape.
+                            return web.CallDevToolsProtocolMethod(
+                                w!("Fetch.disable"),
+                                w!("{}"),
+                                &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|s, _| s)),
+                            );
+                        };
+                        let blocked = event.redirected_request_id.is_some()
+                            && filters.upgrade().is_some_and(|filters| {
+                                filters.borrow().blocks_fetch_redirect(&event.request)
+                            });
+                        let (command, params) = if blocked {
+                            (w!("Fetch.failRequest"), serde_json::json!({
+                                "requestId": event.request_id, "errorReason": "BlockedByClient"
+                            }))
+                        } else {
+                            (w!("Fetch.continueRequest"), serde_json::json!({"requestId": event.request_id}))
+                        };
+                        web.CallDevToolsProtocolMethod(
+                            command,
+                            &HSTRING::from(params.to_string()),
+                            &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|s, _| s)),
+                        )
+                    })),
+                    &raw mut token,
+                )
+        }
+    }
+
+    fn blocks_fetch_redirect(&self, request: &FetchRequest) -> bool {
+        let doc = self.document.borrow();
+        is_filterable_scheme(&request.url)
+            && self.policy.as_ref().is_some_and(|policy| {
+                policy.enabled(&doc)
+                    && policy.blocks(&request.url, &doc, "xmlhttprequest", &request.method)
+            })
+    }
+
+    pub(super) fn configure_redirects(
+        filters: &RefCell<Self>,
+        web: &ICoreWebView2,
+    ) -> webview2_com::Result<()> {
+        let enabled = filters.borrow().has_policy();
+        if filters.borrow().intercepts_redirects == enabled {
+            return Ok(());
+        }
+        // WebResourceRequested can miss the follow-up of a fetch/XHR redirect.
+        // Pause these requests at the next URL and leave other contexts on the native hook.
+        let (command, params) = if enabled {
+            (
+                w!("Fetch.enable"),
+                w!(r#"{"patterns":[{"resourceType":"XHR"},{"resourceType":"Fetch"}]}"#),
+            )
+        } else {
+            (w!("Fetch.disable"), w!("{}"))
+        };
+        let (tx, rx) = mpsc::channel();
+        unsafe {
+            web.CallDevToolsProtocolMethod(
+                command,
+                params,
+                &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, _| {
+                    let _ = tx.send(status);
+                    Ok(())
+                })),
+            )?;
+        }
+        wait_with_pump(rx)??;
+        filters.borrow_mut().intercepts_redirects = enabled;
+        Ok(())
+    }
+
     pub(super) fn install_cosmetic_script(web: &ICoreWebView2) -> webview2_com::Result<()> {
         let (tx, rx) = mpsc::channel();
         unsafe {

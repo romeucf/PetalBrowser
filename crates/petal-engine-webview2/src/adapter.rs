@@ -491,6 +491,8 @@ impl WebView2EngineAdapter {
         self.bind_events(id, &view, env).map_err(error)?;
         self.size_view(id, &view)?;
         Filters::install_cosmetic_script(&view.web).map_err(error)?;
+        Filters::bind_redirects(&view.filters, &view.web).map_err(error)?;
+        Filters::configure_redirects(&view.filters, &view.web).map_err(error)?;
         view.activity.finish_observing(observing);
         Ok(view)
     }
@@ -1112,7 +1114,7 @@ impl WebView2EngineAdapter {
         }
         Ok(())
     }
-    /// Update the resource filter for one tab. Disabled tabs have no request handler.
+    /// Update the resource filter for one tab. Disabled tabs leave resource requests unfiltered.
     pub fn set_resource_policy(
         &mut self,
         id: TabId,
@@ -1131,6 +1133,7 @@ impl WebView2EngineAdapter {
                 .borrow_mut()
                 .set(policy.clone(), &v.web, env, current_url)
                 .map_err(error)?;
+            Filters::configure_redirects(&v.filters, &v.web).map_err(error)?;
             if !current_url.is_empty() && !v.internal_html.get() {
                 v.filters.borrow().apply_domain_cosmetic(&v.web);
             }
@@ -1265,6 +1268,9 @@ impl EngineAdapter for WebView2EngineAdapter {
                 s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("http")
             }) {
                 return Err(EngineError::InvalidTarget(url.clone()));
+            }
+            if let Some(policy) = &t.policy {
+                policy.prepare();
             }
             let private = t.state.profile == ProfileMode::Incognito;
             if t.view.is_none() {
@@ -1911,10 +1917,17 @@ mod tests {
             DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
         };
 
-        struct LiveTestPolicy;
+        #[derive(Default)]
+        struct LiveTestPolicy {
+            prepared: Cell<bool>,
+        }
         impl ResourcePolicy for LiveTestPolicy {
+            fn prepare(&self) {
+                self.prepared.set(true);
+            }
+
             fn enabled(&self, document: &str) -> bool {
-                !document.is_empty()
+                self.prepared.get() && !document.is_empty()
             }
             fn blocks(&self, url: &str, _document: &str, kind: &str, method: &str) -> bool {
                 (kind == "script" && url.contains("/blocked-ad.js"))
@@ -1964,14 +1977,18 @@ mod tests {
                 "<button onclick=\"window.open('/click-popup');fetch('/download-action')\">Download</button>",
                 "<a href='/target-popup' target='_blank'>Open another window</a>",
                 "<script>fetch('/blocked-track').catch(()=>{});",
+                "fetch('/tracker-redirect').finally(()=>fetch('/redirect-finished')).catch(()=>{});",
                 "navigator.sendBeacon('/blocked-beacon','test');navigator.sendBeacon('/ok-beacon','test');",
                 "setTimeout(()=>window.open('/automatic-popup'), 50);</script>",
                 "</body></html>"
             );
-            while !done_for_server.load(std::sync::atomic::Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+            std::thread::scope(|scope| {
+                while !done_for_server.load(std::sync::atomic::Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let seen_for_server = &seen_for_server;
+                            scope.spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut request = BufReader::new(&mut stream);
                         let mut line = String::new();
                         if let Ok(n) = request.read_line(&mut line)
@@ -1993,6 +2010,10 @@ mod tests {
                             let _ =
                                 std::io::copy(&mut request.take(body_len), &mut std::io::sink());
                             seen_for_server.lock().unwrap().push(path.clone());
+                            if path == "/tracker-redirect" {
+                                let _ = stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /blocked-track-redirect\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                return;
+                            }
                             let (ctype, body) = match path.as_str() {
                                 "/" => ("text/html; charset=utf-8", html),
                                 "/ok-app.js" => ("text/javascript", "window.__ok_loaded = true;"),
@@ -2009,13 +2030,15 @@ mod tests {
                             );
                             let _ = stream.write_all(resp.as_bytes());
                         }
+                        });
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
                 }
-            }
+            });
         });
 
         let folder = tempfile::tempdir().unwrap();
@@ -2023,15 +2046,15 @@ mod tests {
         let mut engine =
             WebView2EngineAdapter::new(parent.0 as isize, folder.path().into(), |_| false).unwrap();
         engine
-            .set_default_resource_policy(Some(Rc::new(LiveTestPolicy)))
+            .set_default_resource_policy(Some(Rc::new(LiveTestPolicy::default())))
             .unwrap();
         let url = format!("http://{addr}/");
         let id = engine
             .create_tab(CreateTabRequest::normal(NavigationTarget::Url(url)))
             .unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut finished = false;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut finished = None;
         while Instant::now() < deadline {
             let mut msg = MSG::default();
             unsafe {
@@ -2041,25 +2064,40 @@ mod tests {
                 }
             }
             for ev in engine.drain_events() {
-                if matches!(ev, PageEvent::Finished(tab, true) if tab == id) {
-                    finished = true;
+                if let PageEvent::Finished(tab, success) = ev
+                    && tab == id
+                {
+                    finished = Some(success);
                 }
             }
-            if finished {
+            if finished.is_some() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(finished, "page navigation did not finish");
+        assert_eq!(
+            finished,
+            Some(true),
+            "fixture navigation failed, server requests: {:?}",
+            seen_paths.lock().unwrap()
+        );
 
         // Let the first cosmetic round-trip settle before the page inserts another ad slot.
-        let settle = Instant::now() + Duration::from_millis(500);
-        while Instant::now() < settle {
+        let settle = Instant::now();
+        while settle.elapsed() < Duration::from_secs(10) {
             let mut msg = MSG::default();
             unsafe {
                 while PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     let _ = TranslateMessage(&raw const msg);
                     DispatchMessageW(&raw const msg);
+                }
+            }
+            if settle.elapsed() >= Duration::from_millis(500) {
+                let paths = seen_paths.lock().unwrap();
+                if paths.iter().any(|p| p == "/ok-beacon")
+                    && paths.iter().any(|p| p == "/redirect-finished")
+                {
+                    break;
                 }
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -2079,14 +2117,23 @@ mod tests {
         }
         .unwrap();
         wait_with_pump(rx).unwrap().unwrap();
-        let settle = Instant::now() + Duration::from_millis(500);
-        while Instant::now() < settle {
+        let settle = Instant::now();
+        while settle.elapsed() < Duration::from_secs(10) {
             let mut msg = MSG::default();
             unsafe {
                 while PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     let _ = TranslateMessage(&raw const msg);
                     DispatchMessageW(&raw const msg);
                 }
+            }
+            if settle.elapsed() >= Duration::from_millis(500)
+                && seen_paths
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p == "/download-action")
+            {
+                break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -2145,8 +2192,12 @@ mod tests {
             "blocked ad iframe leaked to network! seen: {paths:?}"
         );
         assert!(
-            !paths.iter().any(|p| p == "/blocked-track"),
-            "blocked tracker fetch leaked to network! seen: {paths:?}"
+            !paths.iter().any(|p| p.starts_with("/blocked-track")),
+            "blocked tracker fetch or redirect reached the server: {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p == "/redirect-finished"),
+            "redirect did not finish: {paths:?}"
         );
         assert!(
             paths.iter().any(|p| p == "/ok-beacon"),
