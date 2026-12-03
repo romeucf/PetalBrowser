@@ -1,5 +1,6 @@
-use std::{cell::RefCell, fmt::Write as _, rc::Rc};
+use std::{cell::RefCell, fmt::Write as _, rc::Rc, sync::mpsc};
 use webview2_com::{
+    AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_CSP_VIOLATION_REPORT,
@@ -12,7 +13,7 @@ use webview2_com::{
         COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL, ICoreWebView2, ICoreWebView2_22,
         ICoreWebView2Environment, ICoreWebView2WebResourceRequest,
     },
-    WebResourceRequestedEventHandler, take_pwstr,
+    WebResourceRequestedEventHandler, take_pwstr, wait_with_pump,
 };
 use windows::core::{HSTRING, Interface, PWSTR, Result, w};
 
@@ -59,75 +60,71 @@ pub(crate) const COSMETIC_OBSERVER_SCRIPT: &str = r"(() => {
 
   const seenClasses = new Set();
   const seenIds = new Set();
+  const pendingRoots = new Set();
+  const batchSize = 512;
+  let domainSheet = null;
   let generichide = false;
   let observer = null;
   let flushTimer = null;
 
-  function ensureStyle(id) {
-    let el = document.getElementById(id);
-    if (!el) {
-      el = document.createElement('style');
-      el.id = id;
-      (document.head || document.documentElement).appendChild(el);
-    }
-    return el;
-  }
-
   function applyCss(kind, css) {
-    if (!css) return;
-    if (kind === 'domain') {
-      ensureStyle('__petal_cosmetic_domain__').textContent = css;
-    } else {
-      ensureStyle('__petal_cosmetic_generic__').appendChild(document.createTextNode(css));
-    }
+    // The browser's stylesheet does not depend on the page permitting inline <style>.
+    const sheet = (kind === 'domain' && domainSheet) || new CSSStyleSheet();
+    sheet.replaceSync(css);
+    if (!document.adoptedStyleSheets.includes(sheet)) document.adoptedStyleSheets.push(sheet);
+    if (kind === 'domain') domainSheet = sheet;
   }
 
-  function collectFromNode(root, classes, ids) {
-    if (!root || root.nodeType !== 1) return;
-    const stack = [root];
-    while (stack.length > 0 && classes.length + ids.length < 512) {
-      const node = stack.pop();
-      if (!node || node.nodeType !== 1) continue;
-      const id = node.id;
-      if (id && typeof id === 'string' && !seenIds.has(id)) {
-        seenIds.add(id);
-        ids.push(id);
-      }
-      const cl = node.classList;
-      if (cl && cl.length > 0) {
-        for (let i = 0; i < cl.length; i++) {
-          const cls = cl[i];
-          if (cls && !seenClasses.has(cls)) {
-            seenClasses.add(cls);
-            classes.push(cls);
-          }
-        }
-      }
-      const children = node.children;
-      if (children) {
-        for (let i = children.length - 1; i >= 0; i--) {
-          stack.push(children[i]);
-        }
-      }
-    }
-  }
-
-  function scanDocument() {
-    if (generichide || !document.documentElement) return;
+  function scanRoots() {
     const classes = [];
     const ids = [];
-    collectFromNode(document.documentElement, classes, ids);
-    if (classes.length > 0 || ids.length > 0) {
+    function sendBatch() {
       wv.postMessage({ __petal_cosmetic__: 1, classes, ids });
+      classes.length = 0;
+      ids.length = 0;
     }
+    function collect(value, seen, tokens) {
+      if (!value || seen.has(value)) return;
+      seen.add(value);
+      tokens.push(value);
+      if (classes.length + ids.length === batchSize) sendBatch();
+    }
+    for (const root of pendingRoots) {
+      if (!root.isConnected) continue;
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+      for (let node = root; node; node = walker.nextNode()) {
+        collect(node.id, seenIds, ids);
+        for (const name of node.classList) collect(name, seenClasses, classes);
+      }
+    }
+    pendingRoots.clear();
+    if (classes.length + ids.length > 0) sendBatch();
   }
 
-  function scheduleScan() {
-    if (generichide || flushTimer) return;
-    flushTimer = setTimeout(() => {
-      flushTimer = null;
-      scanDocument();
-    }, 120);
+  function queueRoot(node) {
+    if (node?.nodeType === Node.ELEMENT_NODE) pendingRoots.add(node);
+  }
+
+  function scheduleScan(records) {
+    for (const record of records) {
+      if (pendingRoots.has(document.documentElement)) break;
+      if (record.type === 'attributes') queueRoot(record.target);
+      for (const node of record.addedNodes) {
+        queueRoot(node);
+        if (pendingRoots.size >= batchSize) break;
+      }
+      if (pendingRoots.size >= batchSize) {
+        pendingRoots.clear();
+        queueRoot(document.documentElement);
+        break;
+      }
+    }
+    if (!flushTimer && pendingRoots.size > 0) {
+      flushTimer = setTimeout(() => {
+        flushTimer = null;
+        scanRoots();
+      }, 120);
+    }
   }
 
   wv.addEventListener('message', (evt) => {
@@ -139,26 +136,33 @@ pub(crate) const COSMETIC_OBSERVER_SCRIPT: &str = r"(() => {
         observer.disconnect();
         observer = null;
       }
+      clearTimeout(flushTimer);
+      pendingRoots.clear();
     }
     if (typeof msg.css === 'string' && msg.css.length > 0) {
       applyCss(msg.kind === 'domain' ? 'domain' : 'generic', msg.css);
     }
   });
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', scanDocument, { once: true });
-  } else {
-    scanDocument();
-  }
-
-  if (document.documentElement) {
+  function startScanning() {
+    if (generichide) return;
+    if (document.documentElement) {
+      queueRoot(document.documentElement);
+      scanRoots();
+    }
     observer = new MutationObserver(scheduleScan);
-    observer.observe(document.documentElement, {
+    observer.observe(document, {
       childList: true,
       subtree: true,
       attributes: true,
       attributeFilter: ['class', 'id'],
     });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', startScanning, { once: true });
+  } else {
+    startScanning();
   }
 })();";
 
@@ -252,6 +256,23 @@ pub(super) struct Filters {
 }
 
 impl Filters {
+    pub(super) fn install_cosmetic_script(web: &ICoreWebView2) -> webview2_com::Result<()> {
+        let (tx, rx) = mpsc::channel();
+        unsafe {
+            web.AddScriptToExecuteOnDocumentCreated(
+                &HSTRING::from(COSMETIC_OBSERVER_SCRIPT),
+                &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+                    move |status, _| {
+                        let _ = tx.send(status);
+                        Ok(())
+                    },
+                )),
+            )?;
+        }
+        wait_with_pump(rx)??;
+        Ok(())
+    }
+
     pub(super) fn has_policy(&self) -> bool {
         self.policy.is_some()
     }
@@ -403,18 +424,6 @@ impl Filters {
         let payload = serialize_cosmetic_reply("domain", &css, generichide);
         unsafe {
             let _ = web.PostWebMessageAsJson(&HSTRING::from(payload));
-        }
-        if !css.is_empty() {
-            let script = format!(
-                "(()=>{{let e=document.getElementById('__petal_cosmetic_domain__');if(!e){{e=document.createElement('style');e.id='__petal_cosmetic_domain__';(document.head||document.documentElement)?.appendChild(e);}}if(e)e.textContent={};}})();",
-                json_quote(&css),
-            );
-            unsafe {
-                let _ = web.ExecuteScript(
-                    &HSTRING::from(script),
-                    &webview2_com::ExecuteScriptCompletedHandler::create(Box::new(|s, _| s)),
-                );
-            }
         }
     }
 

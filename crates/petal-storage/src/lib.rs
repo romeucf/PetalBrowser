@@ -20,8 +20,8 @@ use petal_core::{
 };
 
 pub use actor::{
-    DEFAULT_IDLE_FTS_BATCH, FlushStats, MAX_WRITE_BATCH_OPS, STORAGE_CHANNEL_CAPACITY,
-    SearchQueryRecord, StorageActorConfig, StorageHandle, StorageWriteOp,
+    DEFAULT_IDLE_FTS_BATCH, FaviconRecord, FlushStats, MAX_WRITE_BATCH_OPS,
+    STORAGE_CHANNEL_CAPACITY, SearchQueryRecord, StorageActorConfig, StorageHandle, StorageWriteOp,
 };
 pub use export::{export_bookmarks_html, export_bookmarks_json, import_bookmarks_json};
 pub use fts::{

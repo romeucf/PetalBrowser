@@ -38,6 +38,19 @@ pub const MAX_WRITE_BATCH_OPS: usize = 256;
 /// Default maximum `omnibox_fts` pending rows applied per idle tick.
 pub const DEFAULT_IDLE_FTS_BATCH: usize = 256;
 
+/// Persisted `16x16` `RGBA8` site favicon cached offline in `SQLite`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FaviconRecord {
+    /// Canonical page URL associated with the favicon.
+    pub url: String,
+    /// Lowercase hostname for host-level fallback hydration.
+    pub host: String,
+    /// Strictly `16x16` `RGBA8` pixel buffer (`1024` bytes).
+    pub rgba_16x16: Box<[u8; 1024]>,
+    /// Unix epoch seconds of the most recent update.
+    pub updated_at_secs: i64,
+}
+
 /// Persisted omnibox search query frequency record stored offline in `SQLite`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchQueryRecord {
@@ -107,6 +120,17 @@ pub enum StorageWriteOp {
         /// Metadata value.
         value: String,
     },
+    /// Persist or update a `16x16` `RGBA8` site favicon (`1024` bytes) for a normal-profile URL.
+    UpsertFavicon {
+        /// Canonical page URL.
+        url: String,
+        /// Lowercase hostname.
+        host: String,
+        /// Strictly `16x16` `RGBA8` pixel buffer (`1024` bytes).
+        rgba_16x16: Box<[u8; 1024]>,
+        /// Unix timestamp in seconds.
+        updated_at_secs: i64,
+    },
 }
 
 /// Statistics returned when pending WAL writes are committed.
@@ -128,6 +152,7 @@ enum StorageReadOp {
     SuggestSearches { query: String, limit: usize },
     ListDownloads { limit: usize },
     ListPasswords,
+    ListFavicons { limit: usize },
     SearchOmnibox { query: String, limit: usize },
     LoadSession { slot_key: String },
     GetMetadata { key: String },
@@ -143,6 +168,7 @@ enum StorageReadResult {
     SearchQueries(Vec<SearchQueryRecord>),
     Downloads(Vec<DownloadRecord>),
     Passwords(Vec<PasswordRecord>),
+    Favicons(Vec<FaviconRecord>),
     Omnibox(Vec<OmniboxMatch>),
     OptionalString(Option<String>),
     Count(usize),
@@ -397,6 +423,14 @@ impl StorageHandle {
         match self.read(StorageReadOp::ListPasswords)? {
             StorageReadResult::Passwords(list) => Ok(list),
             _ => Err(StorageError::Io("unexpected passwords reply".to_owned())),
+        }
+    }
+
+    /// Returns persisted `16x16` `RGBA8` favicons ordered most recently updated first.
+    pub fn list_favicons(&self, limit: usize) -> Result<Vec<FaviconRecord>, StorageError> {
+        match self.read(StorageReadOp::ListFavicons { limit })? {
+            StorageReadResult::Favicons(list) => Ok(list),
+            _ => Err(StorageError::Io("unexpected favicons reply".to_owned())),
         }
     }
 
@@ -849,31 +883,72 @@ fn apply_write_op(tx: &rusqlite::Transaction<'_>, op: StorageWriteOp) -> Result<
             slot_key,
             payload_json,
             updated_at_secs,
-        } => {
-            tx.execute(
-                "INSERT INTO sessions (slot_key, payload_json, updated_at_secs)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(slot_key) DO UPDATE SET
-                    payload_json = excluded.payload_json,
-                    updated_at_secs = excluded.updated_at_secs;",
-                params![slot_key, payload_json, updated_at_secs],
-            )
-            .map_err(|err| StorageError::Io(format!("save session failed: {err}")))?;
-        }
-        StorageWriteOp::SetMetadata { key, value } => {
-            tx.execute(
-                "INSERT INTO metadata (key, value)
-                 VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
-                params![key, value],
-            )
-            .map_err(|err| StorageError::Io(format!("set metadata failed: {err}")))?;
-        }
+        } => save_session(tx, &slot_key, &payload_json, updated_at_secs)?,
+        StorageWriteOp::SetMetadata { key, value } => set_metadata(tx, &key, &value)?,
         StorageWriteOp::UpsertDownload(record) => upsert_download(tx, &record)?,
         StorageWriteOp::UpsertPassword(record) => upsert_password(tx, &record)?,
         StorageWriteOp::DeletePassword { id } => delete_password_by_id(tx, id)?,
         StorageWriteOp::ClearPasswords => clear_all_passwords(tx)?,
+        StorageWriteOp::UpsertFavicon {
+            url,
+            host,
+            rgba_16x16,
+            updated_at_secs,
+        } => upsert_favicon(tx, &url, &host, &rgba_16x16, updated_at_secs)?,
     }
+    Ok(())
+}
+
+fn save_session(
+    tx: &rusqlite::Transaction<'_>,
+    slot_key: &str,
+    payload_json: &str,
+    updated_at_secs: i64,
+) -> Result<(), StorageError> {
+    tx.execute(
+        "INSERT INTO sessions (slot_key, payload_json, updated_at_secs)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(slot_key) DO UPDATE SET
+            payload_json = excluded.payload_json,
+            updated_at_secs = excluded.updated_at_secs;",
+        params![slot_key, payload_json, updated_at_secs],
+    )
+    .map_err(|err| StorageError::Io(format!("save session failed: {err}")))?;
+    Ok(())
+}
+
+fn set_metadata(
+    tx: &rusqlite::Transaction<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), StorageError> {
+    tx.execute(
+        "INSERT INTO metadata (key, value)
+         VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+        params![key, value],
+    )
+    .map_err(|err| StorageError::Io(format!("set metadata failed: {err}")))?;
+    Ok(())
+}
+
+fn upsert_favicon(
+    tx: &rusqlite::Transaction<'_>,
+    url: &str,
+    host: &str,
+    rgba_16x16: &[u8; 1024],
+    updated_at_secs: i64,
+) -> Result<(), StorageError> {
+    tx.execute(
+        "INSERT INTO favicons (url, host, rgba_16x16, updated_at_secs)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(url) DO UPDATE SET
+            host = excluded.host,
+            rgba_16x16 = excluded.rgba_16x16,
+            updated_at_secs = excluded.updated_at_secs;",
+        params![url, host, rgba_16x16.as_slice(), updated_at_secs],
+    )
+    .map_err(|err| StorageError::Io(format!("upsert favicon failed: {err}")))?;
     Ok(())
 }
 
@@ -1034,6 +1109,10 @@ fn handle_read(conn: &Connection, op: StorageReadOp) -> Result<StorageReadResult
         StorageReadOp::ListPasswords => {
             let out = query_all_passwords(conn)?;
             Ok(StorageReadResult::Passwords(out))
+        }
+        StorageReadOp::ListFavicons { limit } => {
+            let out = query_recent_favicons(conn, limit)?;
+            Ok(StorageReadResult::Favicons(out))
         }
         StorageReadOp::SearchOmnibox { query, limit } => {
             let matches = query_omnibox_prefix(conn, &query, limit)?;
@@ -1344,6 +1423,44 @@ fn query_all_bookmarks(conn: &Connection) -> Result<Vec<BookmarkRecord>, Storage
     Ok(out)
 }
 
+fn query_recent_favicons(
+    conn: &Connection,
+    limit: usize,
+) -> Result<Vec<FaviconRecord>, StorageError> {
+    let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(512);
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT url, host, rgba_16x16, updated_at_secs
+             FROM favicons
+             ORDER BY updated_at_secs DESC
+             LIMIT ?1;",
+        )
+        .map_err(|err| StorageError::Io(format!("list favicons prepare failed: {err}")))?;
+    let rows = stmt
+        .query_map(params![limit_i64], |row| {
+            let url: String = row.get(0)?;
+            let host: String = row.get(1)?;
+            let blob: Vec<u8> = row.get(2)?;
+            let updated_at_secs: i64 = row.get(3)?;
+            Ok((url, host, blob, updated_at_secs))
+        })
+        .map_err(|err| StorageError::Io(format!("list favicons query failed: {err}")))?;
+    let mut out = Vec::new();
+    for item in rows {
+        let (url, host, blob, updated_at_secs) =
+            item.map_err(|err| StorageError::Io(format!("favicon row decode: {err}")))?;
+        if let Ok(arr) = <[u8; 1024]>::try_from(blob.as_slice()) {
+            out.push(FaviconRecord {
+                url,
+                host,
+                rgba_16x16: Box::new(arr),
+                updated_at_secs,
+            });
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1405,6 +1522,41 @@ mod tests {
                 MAX_WRITE_BATCH_OPS,
                 spike_cap,
             );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn favicons_roundtrip_persists_across_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "petal_storage_favicons_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("favicons.db");
+        let icon = Box::new([0xAB_u8; 1024]);
+
+        {
+            let store = StorageHandle::open_file(&db_path).expect("open store");
+            store
+                .enqueue_write(StorageWriteOp::UpsertFavicon {
+                    url: "https://gemini.google.com/".to_owned(),
+                    host: "gemini.google.com".to_owned(),
+                    rgba_16x16: icon.clone(),
+                    updated_at_secs: 1_700_000_000,
+                })
+                .expect("enqueue favicon");
+            store.flush(false).expect("flush favicon");
+        }
+
+        {
+            let reopened = StorageHandle::open_file(&db_path).expect("reopen store");
+            let list = reopened.list_favicons(64).expect("list favicons");
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].url, "https://gemini.google.com/");
+            assert_eq!(list[0].host, "gemini.google.com");
+            assert_eq!(list[0].rgba_16x16, icon);
         }
 
         let _ = std::fs::remove_dir_all(&dir);

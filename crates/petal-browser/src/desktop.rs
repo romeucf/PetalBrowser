@@ -1,5 +1,6 @@
 mod autofill_match;
 mod browser_import;
+mod favicon_fetch;
 mod import_page;
 mod reclaim;
 use petal_adblock::{AdblockEngine, parse_verifying_key_bytes};
@@ -249,6 +250,8 @@ enum WindowStep {
     ExitApp,
 }
 
+type FaviconMap = BTreeMap<String, Box<[u8; 1024]>>;
+
 #[allow(clippy::struct_excessive_bools)]
 struct Browser {
     // Release controllers and apartment before destroying any parent window.
@@ -260,8 +263,10 @@ struct Browser {
     started: Instant,
     trimmed: bool,
     pressured: bool,
-    site_favicons: BTreeMap<String, Box<[u8; 1024]>>,
-    host_favicons: BTreeMap<String, Box<[u8; 1024]>>,
+    site_favicons: FaviconMap,
+    host_favicons: FaviconMap,
+    favicon_fetcher: Option<favicon_fetch::FaviconFetcher>,
+    favicon_fetch_attempted: BTreeSet<String>,
     omnibox: OmniboxEngine,
     bookmarks: Vec<BookmarkRecord>,
     downloads: Vec<DownloadViewItem>,
@@ -274,6 +279,20 @@ struct Browser {
     saved_passwords: Vec<SavedPasswordViewItem>,
     unlocked_password_tabs: BTreeSet<TabId>,
     revealed_password_tabs: BTreeSet<TabId>,
+}
+
+fn load_cached_favicons(storage: &StorageHandle) -> (FaviconMap, FaviconMap) {
+    let mut site_favicons = BTreeMap::new();
+    let mut host_favicons = BTreeMap::new();
+    for rec in storage.list_favicons(512).unwrap_or_default() {
+        site_favicons
+            .entry(rec.url)
+            .or_insert_with(|| rec.rgba_16x16.clone());
+        if !rec.host.is_empty() {
+            host_favicons.entry(rec.host).or_insert(rec.rgba_16x16);
+        }
+    }
+    (site_favicons, host_favicons)
 }
 
 pub(super) fn run(initial_urls: &[String]) -> Result<()> {
@@ -300,15 +319,22 @@ pub(super) fn run(initial_urls: &[String]) -> Result<()> {
         engine.set_default_resource_policy(Some(Rc::clone(policy) as Rc<dyn ResourcePolicy>))?;
     }
     let bookmarks = storage.list_bookmarks().unwrap_or_default();
+    let (site_favicons, host_favicons) = load_cached_favicons(&storage);
     let history = storage
         .recent_history(200)
         .unwrap_or_default()
         .into_iter()
-        .map(|h| HistoryViewItem {
-            title: h.title,
-            url: h.url,
-            visited_at_secs: h.visited_at_secs,
-            favicon_rgba_16x16: None,
+        .map(|h| {
+            let favicon_rgba_16x16 = site_favicons
+                .get(&h.url)
+                .cloned()
+                .or_else(|| host_favicons.get(&extract_host_from_url(&h.url)).cloned());
+            HistoryViewItem {
+                title: h.title,
+                url: h.url,
+                visited_at_secs: h.visited_at_secs,
+                favicon_rgba_16x16,
+            }
         })
         .collect();
     let downloads = storage
@@ -340,8 +366,10 @@ pub(super) fn run(initial_urls: &[String]) -> Result<()> {
         started: Instant::now(),
         trimmed: false,
         pressured: false,
-        site_favicons: BTreeMap::new(),
-        host_favicons: BTreeMap::new(),
+        site_favicons,
+        host_favicons,
+        favicon_fetcher: None,
+        favicon_fetch_attempted: BTreeSet::new(),
         omnibox: OmniboxEngine::new(InMemoryOmniboxFtsIndex::new()),
         bookmarks,
         downloads,
@@ -357,6 +385,7 @@ pub(super) fn run(initial_urls: &[String]) -> Result<()> {
     };
     let _ = browser.refresh_saved_passwords();
     browser.seed_initial_tabs(0, initial_urls)?;
+    browser.schedule_missing_favicons();
     browser.windows[0].chrome.resize()?;
     browser.render_all()?;
     let session_result = browser.run_messages();
@@ -524,6 +553,9 @@ impl Browser {
                     for event in events {
                         self.page_event(event)?;
                     }
+                }
+                if self.drain_fetched_favicons() {
+                    did_work = true;
                 }
                 let mut w_idx = 0;
                 while w_idx < self.windows.len() {
@@ -727,11 +759,7 @@ impl Browser {
             .search_history(&self.history_query, 200)?
             .into_iter()
             .map(|h| {
-                let favicon_rgba_16x16 = self.site_favicons.get(&h.url).cloned().or_else(|| {
-                    self.host_favicons
-                        .get(&extract_host_from_url(&h.url))
-                        .cloned()
-                });
+                let favicon_rgba_16x16 = self.lookup_cached_favicon(&h.url);
                 HistoryViewItem {
                     title: h.title,
                     url: h.url,
@@ -1166,6 +1194,9 @@ impl Browser {
                     .get_tab(id)
                     .is_some_and(|t| t.pinned);
                 self.windows[w_idx].tabs.set_pinned(id, !pinned)?;
+                if !pinned {
+                    self.schedule_missing_favicons();
+                }
             }
             UiCommand::ToggleMute(id) => self
                 .engine
@@ -1713,6 +1744,7 @@ impl Browser {
             }
             let _ = self.storage.flush(false);
             self.bookmarks = self.storage.list_bookmarks().unwrap_or_default();
+            self.schedule_missing_favicons();
         }
         Ok(())
     }
@@ -1728,8 +1760,9 @@ impl Browser {
         };
         let target = target.unwrap_or_else(|| tab.target.clone());
         let title = title.unwrap_or_else(|| tab.title.clone());
+        let target_changed = target != tab.target;
         let mut history = tab.history.clone();
-        if target != tab.target {
+        if target_changed {
             history.entries.truncate(history.current_index + 1);
             history.entries.push(HistoryEntry {
                 target: target.clone(),
@@ -1739,6 +1772,9 @@ impl Browser {
             history.current_index = history.entries.len() - 1;
         } else if let Some(entry) = history.entries.get_mut(history.current_index) {
             entry.title.clone_from(&title);
+        }
+        if target_changed {
+            self.windows[w_idx].icons.remove(&id);
         }
         self.windows[w_idx]
             .tabs
@@ -1949,19 +1985,27 @@ impl Browser {
                 let Some(w_idx) = self.window_index_for_tab(id) else {
                     return Ok(());
                 };
-                let win = &mut self.windows[w_idx];
-                win.icons.remove(&id);
-                if let Some(pixels) = icon.filter(|_| win.tabs.get_tab(id).is_some()) {
-                    if let Some(tab) = win.tabs.get_tab(id)
-                        && let NavigationTarget::Url(url) = &tab.target
-                    {
-                        self.site_favicons.insert(url.clone(), pixels.clone());
-                        let host = petal_core::extract_host_from_url(url);
-                        if !host.is_empty() {
-                            self.host_favicons.insert(host, pixels.clone());
-                        }
+                self.windows[w_idx].icons.remove(&id);
+                let persist_url = {
+                    let win = &mut self.windows[w_idx];
+                    if let Some(pixels) = icon.filter(|_| win.tabs.get_tab(id).is_some()) {
+                        let url = win.tabs.get_tab(id).and_then(|tab| {
+                            if tab.profile == ProfileMode::Normal
+                                && let NavigationTarget::Url(url) = &tab.target
+                            {
+                                Some(url.clone())
+                            } else {
+                                None
+                            }
+                        });
+                        win.icons.insert(id, pixels.clone());
+                        url.map(|u| (u, pixels))
+                    } else {
+                        None
                     }
-                    win.icons.insert(id, pixels);
+                };
+                if let Some((url, pixels)) = persist_url {
+                    self.record_favicon_for_url(&url, &pixels);
                 }
             }
         }
@@ -2001,7 +2045,15 @@ impl Browser {
                 } else {
                     t.title.clone()
                 },
-                favicon_rgba_16x16: win.icons.get(&t.id).cloned(),
+                favicon_rgba_16x16: win.icons.get(&t.id).cloned().or_else(|| {
+                    if t.profile == ProfileMode::Normal
+                        && let NavigationTarget::Url(url) = &t.target
+                    {
+                        self.lookup_cached_favicon(url)
+                    } else {
+                        None
+                    }
+                }),
                 group_id: None,
                 is_pinned: t.pinned,
                 is_active: t.id == active.id,
@@ -2028,11 +2080,7 @@ impl Browser {
             !address.is_empty() && self.bookmarks.iter().any(|b| b.url == address);
         let mut native_home = NativeHomeModel::from_bookmarks(&self.bookmarks);
         for tile in &mut native_home.pinned_tiles {
-            tile.favicon_rgba_16x16 = self.site_favicons.get(&tile.url).cloned().or_else(|| {
-                self.host_favicons
-                    .get(&petal_core::extract_host_from_url(&tile.url))
-                    .cloned()
-            });
+            tile.favicon_rgba_16x16 = self.lookup_cached_favicon(&tile.url);
         }
         native_home.show_bookmarks_view =
             matches!(active.target, NavigationTarget::NativeBookmarks);
@@ -2048,12 +2096,7 @@ impl Browser {
                 .map(|item| {
                     let mut hydrated = item.clone();
                     if hydrated.favicon_rgba_16x16.is_none() {
-                        hydrated.favicon_rgba_16x16 =
-                            self.site_favicons.get(&item.url).cloned().or_else(|| {
-                                self.host_favicons
-                                    .get(&petal_core::extract_host_from_url(&item.url))
-                                    .cloned()
-                            });
+                        hydrated.favicon_rgba_16x16 = self.lookup_cached_favicon(&item.url);
                     }
                     hydrated
                 })
@@ -2102,6 +2145,115 @@ impl Browser {
         }
         self.engine.resize_host(win.content_hwnd)?;
         Ok(())
+    }
+
+    fn lookup_cached_favicon(&self, url: &str) -> Option<Box<[u8; 1024]>> {
+        self.site_favicons.get(url).cloned().or_else(|| {
+            let host = extract_host_from_url(url);
+            if host.is_empty() {
+                None
+            } else {
+                self.host_favicons.get(&host).cloned()
+            }
+        })
+    }
+
+    fn record_favicon_for_url(&mut self, url: &str, pixels: &[u8; 1024]) {
+        if !autofill_match::is_http_or_https(url) {
+            return;
+        }
+        let boxed = Box::new(*pixels);
+        self.site_favicons.insert(url.to_owned(), boxed.clone());
+        let host = extract_host_from_url(url);
+        if !host.is_empty() {
+            self.host_favicons.insert(host.clone(), boxed.clone());
+        }
+        let _ = self.storage.enqueue_write(StorageWriteOp::UpsertFavicon {
+            url: url.to_owned(),
+            host,
+            rgba_16x16: boxed,
+            updated_at_secs: timestamp(),
+        });
+    }
+
+    fn schedule_missing_favicons(&mut self) {
+        let mut pending_urls = Vec::new();
+        for bm in self.bookmarks.iter().take(12) {
+            if autofill_match::is_http_or_https(&bm.url)
+                && self.lookup_cached_favicon(&bm.url).is_none()
+                && self.favicon_fetch_attempted.insert(bm.url.clone())
+            {
+                pending_urls.push(bm.url.clone());
+            }
+        }
+        for win in &self.windows {
+            for tab in win.tabs.tabs() {
+                if tab.pinned
+                    && tab.profile == ProfileMode::Normal
+                    && let NavigationTarget::Url(url) = &tab.target
+                    && autofill_match::is_http_or_https(url)
+                    && self.lookup_cached_favicon(url).is_none()
+                    && self.favicon_fetch_attempted.insert(url.clone())
+                {
+                    pending_urls.push(url.clone());
+                }
+            }
+        }
+        if pending_urls.is_empty() {
+            return;
+        }
+        let fetcher = self
+            .favicon_fetcher
+            .get_or_insert_with(favicon_fetch::FaviconFetcher::spawn);
+        for url in pending_urls {
+            fetcher.enqueue(url);
+        }
+    }
+
+    fn drain_fetched_favicons(&mut self) -> bool {
+        let mut fetched_batch = Vec::new();
+        if let Some(fetcher) = &self.favicon_fetcher {
+            while let Some(item) = fetcher.try_recv() {
+                fetched_batch.push(item);
+            }
+        }
+        let mut updated = false;
+        for item in fetched_batch {
+            let Some(pixels) = petal_engine_webview2::decode_favicon_bytes(&item.image_bytes)
+            else {
+                continue;
+            };
+            self.record_favicon_for_url(&item.page_url, &pixels);
+            if item.final_url != item.page_url && autofill_match::is_http_or_https(&item.final_url)
+            {
+                self.site_favicons.insert(item.final_url, pixels.clone());
+            }
+            let page_host = extract_host_from_url(&item.page_url);
+            for win in &mut self.windows {
+                let matching_ids: Vec<TabId> = win
+                    .tabs
+                    .tabs()
+                    .iter()
+                    .filter(|t| {
+                        t.profile == ProfileMode::Normal
+                            && !win.icons.contains_key(&t.id)
+                            && matches!(
+                                &t.target,
+                                NavigationTarget::Url(u)
+                                    if u == &item.page_url
+                                        || (!page_host.is_empty()
+                                            && extract_host_from_url(u) == page_host)
+                            )
+                    })
+                    .map(|t| t.id)
+                    .collect();
+                for id in matching_ids {
+                    win.icons.insert(id, pixels.clone());
+                }
+            }
+            updated = true;
+        }
+        updated
     }
 }
 

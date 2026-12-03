@@ -82,6 +82,15 @@ CREATE TABLE IF NOT EXISTS passwords (
 
 CREATE INDEX IF NOT EXISTS idx_passwords_origin ON passwords(origin_url);
 
+CREATE TABLE IF NOT EXISTS favicons (
+    url TEXT PRIMARY KEY,
+    host TEXT NOT NULL DEFAULT '',
+    rgba_16x16 BLOB NOT NULL,
+    updated_at_secs INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_favicons_host ON favicons(host);
+
 -- Staging queue enabling incremental omnibox_fts updates during idle ticks so
 -- active browsing writes remain O(1) inside the 500 ms WAL transaction batch.
 CREATE TABLE IF NOT EXISTS omnibox_fts_pending (

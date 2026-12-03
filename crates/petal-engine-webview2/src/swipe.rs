@@ -114,13 +114,17 @@ pub(crate) const SWIPE_NAV_SCRIPT: &str = r"(() => {
   if (window.__petalSwipeInstalled) return;
   window.__petalSwipeInstalled = true;
 
-  const ENGAGE_X = 16;
-  const CANCEL_Y = 14;
-  const THRESHOLD_PX = 92;
-  const INSTANT_COMMIT_PX = 164;
-  const MAX_VISUAL_PX = 136;
+  const ENGAGE_X = 48;
+  const CANCEL_Y = 12;
+  const THRESHOLD_PX = 440;
+  const INSTANT_COMMIT_PX = 700;
+  const MAX_VISUAL_PX = 660;
+  const MAX_PX_PER_MS = 3.2;
+  const INERTIA_DECAY_RATIO = 0.95;
+  const INERTIA_DECAY_STREAK = 3;
+  const INERTIA_DAMPING = 0.2;
   const IDLE_RELEASE_MS = 95;
-  const INERTIA_UNLOCK_MS = 185;
+  const INERTIA_UNLOCK_MS = 240;
   const RING_CIRCUMFERENCE = 119.38;
 
   let canGoBack = false;
@@ -130,6 +134,9 @@ pub(crate) const SWIPE_NAV_SCRIPT: &str = r"(() => {
   let accX = 0;
   let accY = 0;
   let dragPx = 0;
+  let prevStep = 0;
+  let peakStep = 0;
+  let decayStreak = 0;
   let eventCount = 0;
   let lastWheelAt = 0;
   let blockedUntilIdle = false;
@@ -277,7 +284,7 @@ pub(crate) const SWIPE_NAV_SCRIPT: &str = r"(() => {
     const p = Math.min(1, clamped / THRESHOLD_PX);
     const armed = dragPx >= THRESHOLD_PX;
     const over = Math.max(0, clamped - THRESHOLD_PX) / (MAX_VISUAL_PX - THRESHOLD_PX);
-    const eased = 1 - Math.pow(1 - p, 2.2);
+    const eased = 1 - Math.pow(1 - p, 1.5);
     const edgeOffset = -56 + eased * 78 + over * 10;
     const scale = armed ? 1.09 : 0.78 + 0.22 * eased;
     const isBack = dir < 0;
@@ -317,9 +324,15 @@ pub(crate) const SWIPE_NAV_SCRIPT: &str = r"(() => {
       phase = 'idle';
       accX = 0;
       accY = 0;
+      prevStep = 0;
+      peakStep = 0;
+      decayStreak = 0;
       return;
     }
     phase = 'settling';
+    prevStep = 0;
+    peakStep = 0;
+    decayStreak = 0;
     const isBack = dir < 0;
     if (host && pill && scrim) {
       if (isReducedMotion()) {
@@ -355,6 +368,9 @@ pub(crate) const SWIPE_NAV_SCRIPT: &str = r"(() => {
     const isBack = dir < 0;
     phase = 'locked';
     blockedUntilIdle = true;
+    prevStep = 0;
+    peakStep = 0;
+    decayStreak = 0;
     clearTimeout(idleTimer);
     wv.postMessage({
       __petal_swipe__: 1,
@@ -483,6 +499,8 @@ pub(crate) const SWIPE_NAV_SCRIPT: &str = r"(() => {
 
     const dx = e.deltaX || 0;
     const dy = e.deltaY || 0;
+    const dtMs = Math.min(40, Math.max(4, gap > 0 ? gap : 16));
+    const maxStep = dtMs * MAX_PX_PER_MS;
 
     if (phase === 'idle') {
       if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return;
@@ -501,7 +519,7 @@ pub(crate) const SWIPE_NAV_SCRIPT: &str = r"(() => {
       accX += dx;
       accY += dy;
       eventCount += 1;
-      if (Math.abs(accY) > CANCEL_Y && Math.abs(accY) >= Math.abs(accX) * 0.9) {
+      if (Math.abs(accY) > CANCEL_Y && Math.abs(accY) >= Math.abs(accX) * 0.7) {
         blockedUntilIdle = true;
         phase = 'idle';
         accX = 0;
@@ -510,8 +528,8 @@ pub(crate) const SWIPE_NAV_SCRIPT: &str = r"(() => {
       }
       if (
         Math.abs(accX) >= ENGAGE_X &&
-        Math.abs(accX) > Math.abs(accY) * 1.5 &&
-        eventCount >= 2
+        Math.abs(accX) > Math.abs(accY) * 2.0 &&
+        eventCount >= 3
       ) {
         const nextDir = accX < 0 ? -1 : 1;
         if ((nextDir < 0 && !canGoBack) || (nextDir > 0 && !canGoForward)) {
@@ -526,7 +544,10 @@ pub(crate) const SWIPE_NAV_SCRIPT: &str = r"(() => {
         }
         dir = nextDir;
         phase = 'dragging';
-        dragPx = Math.max(0, Math.abs(accX) - ENGAGE_X * 0.5);
+        dragPx = Math.min(maxStep, Math.max(0, Math.abs(accX) - ENGAGE_X));
+        prevStep = 0;
+        peakStep = 0;
+        decayStreak = 0;
         showOverlayForDir(dir);
         scheduleDraw();
       }
@@ -534,15 +555,35 @@ pub(crate) const SWIPE_NAV_SCRIPT: &str = r"(() => {
     }
 
     if (phase === 'dragging') {
-      if (Math.abs(dy) > Math.abs(dx) * 2.6 && dragPx < 24 && Math.abs(dy) > 18) {
+      if (Math.abs(dy) > Math.abs(dx) * 2.6 && dragPx < 120 && Math.abs(dy) > 18) {
         blockedUntilIdle = true;
         cancelSwipe();
         return;
       }
       const signed = dx * dir;
-      if (signed >= 0) {
-        dragPx += signed;
-      } else {
+      if (signed > 0) {
+        if (
+          prevStep > 0 &&
+          (signed <= prevStep * INERTIA_DECAY_RATIO ||
+            (decayStreak >= INERTIA_DECAY_STREAK &&
+              signed <= prevStep &&
+              signed < peakStep * 0.6))
+        ) {
+          decayStreak += 1;
+        } else {
+          decayStreak = 0;
+        }
+        prevStep = signed;
+        if (signed > peakStep) peakStep = signed;
+        let contrib = Math.min(signed, maxStep);
+        if (decayStreak >= INERTIA_DECAY_STREAK) {
+          contrib *= INERTIA_DAMPING;
+        }
+        dragPx += contrib;
+      } else if (signed < 0) {
+        decayStreak = 0;
+        prevStep = 0;
+        peakStep = 0;
         dragPx = Math.max(0, dragPx + signed);
         if (dragPx <= 0 && signed < -4) {
           cancelSwipe();
@@ -565,6 +606,9 @@ pub(crate) const SWIPE_NAV_SCRIPT: &str = r"(() => {
     accX = 0;
     accY = 0;
     dragPx = 0;
+    prevStep = 0;
+    peakStep = 0;
+    decayStreak = 0;
     eventCount = 0;
     blockedUntilIdle = false;
     hideImmediate();
@@ -630,5 +674,14 @@ mod tests {
             serialize_swipe_enter_json(true),
             r#"{"__petal_swipe_enter__":1,"forward":true}"#
         );
+    }
+
+    #[test]
+    fn swipe_script_requires_full_trackpad_travel_and_damps_inertia() {
+        assert!(SWIPE_NAV_SCRIPT.contains("const ENGAGE_X = 48;"));
+        assert!(SWIPE_NAV_SCRIPT.contains("const THRESHOLD_PX = 440;"));
+        assert!(SWIPE_NAV_SCRIPT.contains("const INSTANT_COMMIT_PX = 700;"));
+        assert!(SWIPE_NAV_SCRIPT.contains("const MAX_PX_PER_MS = 3.2;"));
+        assert!(SWIPE_NAV_SCRIPT.contains("const INERTIA_DAMPING = 0.2;"));
     }
 }

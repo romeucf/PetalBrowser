@@ -33,16 +33,18 @@ use webview2_com::{
         ICoreWebView2Controller2, ICoreWebView2Environment, ICoreWebView2Environment8,
         ICoreWebView2Environment10, ICoreWebView2Environment15,
     },
-    NavigationCompletedEventHandler, NavigationStartingEventHandler, SourceChangedEventHandler,
-    WebMessageReceivedEventHandler, take_pwstr, wait_with_pump,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, SourceChangedEventHandler, WebMessageReceivedEventHandler,
+    take_pwstr, wait_with_pump,
 };
 use windows::{
     Win32::{
         Foundation::{HWND, RECT},
         Graphics::Imaging::{
             CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPRGBA, GUID_WICPixelFormat32bppRGBA,
-            IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
-            WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+            IWICBitmapDecoder, IWICImagingFactory, WICBitmapDitherTypeNone,
+            WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+            WICDecodeMetadataCacheOnDemand,
         },
         System::Com::{
             CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -57,18 +59,41 @@ type Result<T> = std::result::Result<T, EngineError>;
 fn error(e: impl std::fmt::Display) -> EngineError {
     EngineError::BackendUnavailable(e.to_string())
 }
-fn decode_icon(stream: &IStream) -> windows::core::Result<Box<[u8; 1024]>> {
+fn decode_icon_from_decoder(
+    factory: &IWICImagingFactory,
+    decoder: &IWICBitmapDecoder,
+) -> windows::core::Result<Box<[u8; 1024]>> {
     unsafe {
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let decoder = factory.CreateDecoderFromStream(
-            stream,
-            std::ptr::null(),
-            WICDecodeMetadataCacheOnDemand,
-        )?;
+        let frame_count = decoder.GetFrameCount().unwrap_or(1).max(1);
+        let mut best_frame = decoder.GetFrame(0)?;
+        let mut best_width = 0_u32;
+        if let Ok((w, h)) = {
+            let (mut w, mut h) = (0_u32, 0_u32);
+            best_frame.GetSize(&raw mut w, &raw mut h).map(|()| (w, h))
+        } {
+            best_width = w.min(h);
+        }
+        if frame_count > 1 {
+            for idx in 1..frame_count.min(16) {
+                let Ok(frame) = decoder.GetFrame(idx) else {
+                    continue;
+                };
+                let (mut w, mut h) = (0_u32, 0_u32);
+                if frame.GetSize(&raw mut w, &raw mut h).is_ok() {
+                    let dim = w.min(h);
+                    if (best_width < 16 && dim > best_width)
+                        || ((16..=64).contains(&dim)
+                            && (!(16..=64).contains(&best_width) || dim > best_width))
+                    {
+                        best_frame = frame;
+                        best_width = dim;
+                    }
+                }
+            }
+        }
         let pre_converter = factory.CreateFormatConverter()?;
         pre_converter.Initialize(
-            &decoder.GetFrame(0)?,
+            &best_frame,
             &GUID_WICPixelFormat32bppPRGBA,
             WICBitmapDitherTypeNone,
             None,
@@ -89,6 +114,38 @@ fn decode_icon(stream: &IStream) -> windows::core::Result<Box<[u8; 1024]>> {
         let mut pixels = Box::new([0; 1024]);
         converter.CopyPixels(std::ptr::null(), 64, pixels.as_mut_slice())?;
         Ok(pixels)
+    }
+}
+
+fn decode_icon(stream: &IStream) -> windows::core::Result<Box<[u8; 1024]>> {
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let decoder = factory.CreateDecoderFromStream(
+            stream,
+            std::ptr::null(),
+            WICDecodeMetadataCacheOnDemand,
+        )?;
+        decode_icon_from_decoder(&factory, &decoder)
+    }
+}
+
+/// Decodes raw encoded image bytes (`PNG`, `ICO`, `JPEG`, `BMP`, `GIF`, `WEBP`) into a
+/// `16x16` `RGBA8` (`1024`-byte) favicon buffer via Windows Imaging Component (`WIC`).
+pub fn decode_favicon_bytes(bytes: &[u8]) -> Option<Box<[u8; 1024]>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let wic_stream = factory.CreateStream().ok()?;
+        wic_stream.InitializeFromMemory(bytes).ok()?;
+        let stream: IStream = wic_stream.cast().ok()?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+        decode_icon_from_decoder(&factory, &decoder).ok()
     }
 }
 struct Apartment;
@@ -433,6 +490,7 @@ impl WebView2EngineAdapter {
         unsafe { view.controller.SetIsVisible(active) }.map_err(error)?;
         self.bind_events(id, &view, env).map_err(error)?;
         self.size_view(id, &view)?;
+        Filters::install_cosmetic_script(&view.web).map_err(error)?;
         view.activity.finish_observing(observing);
         Ok(view)
     }
@@ -446,6 +504,15 @@ impl WebView2EngineAdapter {
         // Controller.Close releases all registered handlers. Closures retain only the inbox.
         self.bind_document_events(id, v, &mut token)?;
         unsafe {
+            // A download click can give an unrelated popup the same user activation.
+            // Without a host handler, WebView2 opens it outside Petal's tab and filter policy.
+            v.web.add_NewWindowRequested(
+                &NewWindowRequestedEventHandler::create(Box::new(|_, args| {
+                    args.ok_or_else(windows::core::Error::empty)?
+                        .SetHandled(true)
+                })),
+                &raw mut token,
+            )?;
             let inbox = self.events.clone();
             let routes = v.filters.clone();
             let internal = v.internal_html.clone();
@@ -1836,8 +1903,8 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     #[ignore = "requires installed Evergreen and an interactive Windows session"]
-    fn evergreen_always_on_adblock_blocks_subresources_iframes_and_hides_cosmetics() {
-        use std::io::{Read as _, Write as _};
+    fn evergreen_shields_block_ads_trackers_and_popups() {
+        use std::io::{BufRead as _, BufReader, Read as _, Write as _};
         use std::sync::{Arc, Mutex};
         use std::time::{Duration, Instant};
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -1849,10 +1916,11 @@ mod tests {
             fn enabled(&self, document: &str) -> bool {
                 !document.is_empty()
             }
-            fn blocks(&self, url: &str, _document: &str, kind: &str, _method: &str) -> bool {
+            fn blocks(&self, url: &str, _document: &str, kind: &str, method: &str) -> bool {
                 (kind == "script" && url.contains("/blocked-ad.js"))
                     || (kind == "subdocument" && url.contains("/blocked-frame.html"))
                     || (kind == "xmlhttprequest" && url.contains("/blocked-track"))
+                    || (kind == "ping" && method == "POST" && url.contains("/blocked-beacon"))
             }
             fn cosmetic_css(&self, _document: &str) -> Option<(String, bool)> {
                 Some((
@@ -1868,6 +1936,8 @@ mod tests {
             ) -> Option<String> {
                 if ids.iter().any(|id| id == "Ad-Container") {
                     Some("#Ad-Container{display:none!important;}\n".to_owned())
+                } else if ids.iter().any(|id| id == "late-ad-slot") {
+                    Some("#late-ad-slot{display:none!important;}\n".to_owned())
                 } else {
                     None
                 }
@@ -1885,36 +1955,56 @@ mod tests {
         let server_handle = std::thread::spawn(move || {
             let html = concat!(
                 "<!doctype html><html><head><title>Adblock Test</title></head><body>",
-                "<div id='domain-ad-slot' style='width:100px;height:50px;'>DOMAIN AD</div>",
-                "<div id='Ad-Container' style='width:100px;height:50px;'>GENERIC AD</div>",
-                "<div id='ok-content'>OK</div>",
+                "<div id='domain-ad-slot'>DOMAIN AD</div>",
+                "<div id='Ad-Container'>GENERIC AD</div>",
+                "<div id='ok-content' style='display:none'>OK</div>",
                 "<script src='/ok-app.js'></script>",
                 "<script src='/blocked-ad.js'></script>",
                 "<iframe src='/blocked-frame.html'></iframe>",
-                "<script>fetch('/blocked-track').catch(()=>{});</script>",
+                "<button onclick=\"window.open('/click-popup');fetch('/download-action')\">Download</button>",
+                "<a href='/target-popup' target='_blank'>Open another window</a>",
+                "<script>fetch('/blocked-track').catch(()=>{});",
+                "navigator.sendBeacon('/blocked-beacon','test');navigator.sendBeacon('/ok-beacon','test');",
+                "setTimeout(()=>window.open('/automatic-popup'), 50);</script>",
                 "</body></html>"
             );
             while !done_for_server.load(std::sync::atomic::Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-                        let mut buf = [0u8; 2048];
-                        if let Ok(n) = stream.read(&mut buf) {
-                            let req = String::from_utf8_lossy(&buf[..n]);
-                            let path = req
-                                .lines()
-                                .next()
-                                .and_then(|l| l.split_whitespace().nth(1))
-                                .unwrap_or("/")
-                                .to_owned();
+                        let mut request = BufReader::new(&mut stream);
+                        let mut line = String::new();
+                        if let Ok(n) = request.read_line(&mut line)
+                            && n != 0
+                        {
+                            let path = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                            let mut body_len = 0;
+                            loop {
+                                line.clear();
+                                if !matches!(request.read_line(&mut line), Ok(n) if n > 2) {
+                                    break;
+                                }
+                                if let Some((name, value)) = line.split_once(':')
+                                    && name.eq_ignore_ascii_case("content-length")
+                                {
+                                    body_len = value.trim().parse::<u64>().unwrap_or(0);
+                                }
+                            }
+                            let _ =
+                                std::io::copy(&mut request.take(body_len), &mut std::io::sink());
                             seen_for_server.lock().unwrap().push(path.clone());
                             let (ctype, body) = match path.as_str() {
                                 "/" => ("text/html; charset=utf-8", html),
                                 "/ok-app.js" => ("text/javascript", "window.__ok_loaded = true;"),
                                 _ => ("text/plain", "should-be-blocked"),
                             };
+                            let csp = if path == "/" {
+                                "Content-Security-Policy: style-src 'self'\r\n"
+                            } else {
+                                ""
+                            };
                             let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\n{csp}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                                 body.len()
                             );
                             let _ = stream.write_all(resp.as_bytes());
@@ -1962,7 +2052,33 @@ mod tests {
         }
         assert!(finished, "page navigation did not finish");
 
-        // Pump briefly so the cosmetic postMessage round-trip completes.
+        // Let the first cosmetic round-trip settle before the page inserts another ad slot.
+        let settle = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < settle {
+            let mut msg = MSG::default();
+            unsafe {
+                while PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&raw const msg);
+                    DispatchMessageW(&raw const msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Supply user activation to exercise popups opened directly in a download click handler.
+        let (tx, rx) = mpsc::channel();
+        unsafe {
+            engine.view(id).unwrap().web.CallDevToolsProtocolMethod(
+                w!("Runtime.evaluate"),
+                w!(r#"{"expression":"document.body.insertAdjacentHTML('beforeend',Array.from({length:600},(_,i)=>'<span id=ordinary-'+i+'></span>').join('')+'<div id=late-ad-slot>Late ad</div>');document.querySelector('button').click();document.querySelector('a').click();","userGesture":true}"#),
+                &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, _| {
+                    let _ = tx.send(status);
+                    Ok(())
+                })),
+            )
+        }
+        .unwrap();
+        wait_with_pump(rx).unwrap().unwrap();
         let settle = Instant::now() + Duration::from_millis(500);
         while Instant::now() < settle {
             let mut msg = MSG::default();
@@ -1982,7 +2098,7 @@ mod tests {
                 .unwrap()
                 .web
                 .ExecuteScript(
-                    w!("JSON.stringify({ok:!!window.__ok_loaded,domain:getComputedStyle(document.getElementById('domain-ad-slot')).display,generic:getComputedStyle(document.getElementById('Ad-Container')).display,content:getComputedStyle(document.getElementById('ok-content')).display})"),
+                    w!("JSON.stringify({ok:!!window.__ok_loaded,domain:getComputedStyle(document.getElementById('domain-ad-slot')).display,generic:getComputedStyle(document.getElementById('Ad-Container')).display,late:getComputedStyle(document.getElementById('late-ad-slot')).display,content:getComputedStyle(document.getElementById('ok-content')).display})"),
                     &webview2_com::ExecuteScriptCompletedHandler::create(Box::new(move |status, val| {
                         let _ = tx.send(status.map(|()| val));
                         Ok(())
@@ -2004,8 +2120,12 @@ mod tests {
             "expected generic cosmetic selector to hide #Ad-Container: {result_json}"
         );
         assert!(
+            result_json.contains(r#"\"late\":\"none\""#),
+            "expected generic cosmetic selector to hide a late ad: {result_json}"
+        );
+        assert!(
             result_json.contains(r#"\"content\":\"block\""#),
-            "expected legitimate content to remain visible: {result_json}"
+            "expected the page's CSP to reject its inline style: {result_json}"
         );
 
         server_done.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2028,6 +2148,24 @@ mod tests {
             !paths.iter().any(|p| p == "/blocked-track"),
             "blocked tracker fetch leaked to network! seen: {paths:?}"
         );
+        assert!(
+            paths.iter().any(|p| p == "/ok-beacon"),
+            "ordinary beacon did not reach the server: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p == "/blocked-beacon"),
+            "blocked tracker beacon reached the server: {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p == "/download-action"),
+            "download click did not run: {paths:?}"
+        );
+        for blocked in ["/automatic-popup", "/click-popup", "/target-popup"] {
+            assert!(
+                !paths.iter().any(|p| p == blocked),
+                "popup reached the server: {paths:?}"
+            );
+        }
 
         engine.shutdown().unwrap();
         unsafe { DestroyWindow(parent) }.unwrap();

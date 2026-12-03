@@ -117,9 +117,15 @@ const TAB_FRAME_TIMER: usize = 0x5046;
 const SWIPE_IDLE_TIMER: usize = 0x5047;
 const TAB_FRAME_INTERVAL_MS: u32 = durations::FRAME_INTERVAL_MS;
 const SWIPE_IDLE_MS: u32 = 95;
-const SWIPE_INERTIA_UNLOCK_MS: u128 = 185;
-const SWIPE_THRESHOLD_PX: f32 = 92.0;
-const SWIPE_INSTANT_COMMIT_PX: f32 = 164.0;
+const SWIPE_INERTIA_UNLOCK_MS: u128 = 240;
+const SWIPE_WHEEL_TO_PX: f32 = 100.0 / 120.0;
+const SWIPE_ENGAGE_PX: f32 = 48.0;
+const SWIPE_THRESHOLD_PX: f32 = 440.0;
+const SWIPE_INSTANT_COMMIT_PX: f32 = 700.0;
+const SWIPE_MAX_PX_PER_MS: f32 = 3.2;
+const SWIPE_INERTIA_DECAY_RATIO: f32 = 0.95;
+const SWIPE_INERTIA_DECAY_STREAK: u8 = 3;
+const SWIPE_INERTIA_DAMPING: f32 = 0.2;
 const PRIVATE_ACCENT_VIOLET: RgbHex = 0x8B_5C_F6;
 const LOADING_BAR_TIP: RgbHex = 0x9C_A6_FF;
 
@@ -127,7 +133,11 @@ const LOADING_BAR_TIP: RgbHex = 0x9C_A6_FF;
 /// and drives the CPU-rendered edge swipe pill animation.
 struct NativeSwipeState {
     dir: i8,
+    pending_px: f32,
     accum_px: f32,
+    prev_step: f32,
+    peak_step: f32,
+    decay_streak: u8,
     last_event: Option<Instant>,
     locked_until_idle: bool,
     visual_dir: i8,
@@ -140,7 +150,11 @@ impl NativeSwipeState {
     const fn new() -> Self {
         Self {
             dir: 0,
+            pending_px: 0.0,
             accum_px: 0.0,
+            prev_step: 0.0,
+            peak_step: 0.0,
+            decay_streak: 0,
             last_event: None,
             locked_until_idle: false,
             visual_dir: 0,
@@ -159,42 +173,85 @@ impl NativeSwipeState {
         enabled: bool,
         now: Instant,
     ) -> (bool, Option<bool>) {
-        if let Some(prev) = self.last_event
-            && now.saturating_duration_since(prev).as_millis() > SWIPE_INERTIA_UNLOCK_MS
-        {
-            self.locked_until_idle = false;
-            if self.dir != 0 && self.accum_px <= 0.0 {
-                self.dir = 0;
+        let gap_ms = self.last_event.map_or(16.0_f32, |prev| {
+            let elapsed = now.saturating_duration_since(prev).as_millis();
+            if elapsed > SWIPE_INERTIA_UNLOCK_MS {
+                self.locked_until_idle = false;
+                if self.dir == 0 {
+                    self.pending_px = 0.0;
+                } else if self.accum_px <= 0.0 {
+                    self.dir = 0;
+                    self.pending_px = 0.0;
+                }
+            } else if elapsed > u128::from(SWIPE_IDLE_MS) && self.dir == 0 {
+                self.pending_px = 0.0;
             }
-        }
+            (elapsed as f32).clamp(4.0, 40.0)
+        });
         self.last_event = Some(now);
 
         if delta == 0 || self.locked_until_idle {
             return (false, None);
         }
 
-        // Convert Win32 horizontal wheel delta (120 per notch) into logical swipe pixels.
-        let step_px = (delta as f32) * 0.45;
+        // Convert Win32 horizontal wheel delta (120 per detent) into Chromium-equivalent CSS px.
+        let step_px = (delta as f32) * SWIPE_WHEEL_TO_PX;
+        let max_step = gap_ms * SWIPE_MAX_PX_PER_MS;
+
         if self.dir == 0 {
-            let next_dir: i8 = if step_px < 0.0 { -1 } else { 1 };
+            self.pending_px += step_px;
+            if self.pending_px.abs() < SWIPE_ENGAGE_PX {
+                return (false, None);
+            }
+            let next_dir: i8 = if self.pending_px < 0.0 { -1 } else { 1 };
             let allowed = if next_dir < 0 {
                 can_go_back
             } else {
                 can_go_forward
             };
             if !allowed {
+                self.pending_px = 0.0;
                 self.locked_until_idle = true;
                 return (false, None);
             }
             self.dir = next_dir;
             self.visual_dir = next_dir;
-            self.accum_px = step_px.abs();
+            self.accum_px = (self.pending_px.abs() - SWIPE_ENGAGE_PX).min(max_step);
+            self.pending_px = 0.0;
+            self.prev_step = 0.0;
+            self.peak_step = 0.0;
+            self.decay_streak = 0;
         } else {
             let signed = step_px * f32::from(self.dir);
-            self.accum_px = (self.accum_px + signed).max(0.0);
-            if self.accum_px <= 0.0 && signed < -4.0 {
-                self.cancel(enabled, now);
-                return (true, None);
+            if signed > 0.0 {
+                if self.prev_step > 0.0
+                    && (signed <= self.prev_step * SWIPE_INERTIA_DECAY_RATIO
+                        || (self.decay_streak >= SWIPE_INERTIA_DECAY_STREAK
+                            && signed <= self.prev_step
+                            && signed < self.peak_step * 0.6))
+                {
+                    self.decay_streak = self.decay_streak.saturating_add(1);
+                } else {
+                    self.decay_streak = 0;
+                }
+                self.prev_step = signed;
+                if signed > self.peak_step {
+                    self.peak_step = signed;
+                }
+                let mut contrib = signed.min(max_step);
+                if self.decay_streak >= SWIPE_INERTIA_DECAY_STREAK {
+                    contrib *= SWIPE_INERTIA_DAMPING;
+                }
+                self.accum_px += contrib;
+            } else {
+                self.decay_streak = 0;
+                self.prev_step = 0.0;
+                self.peak_step = 0.0;
+                self.accum_px = (self.accum_px + signed).max(0.0);
+                if self.accum_px <= 0.0 && signed < -4.0 {
+                    self.cancel(enabled, now);
+                    return (true, None);
+                }
             }
         }
 
@@ -214,6 +271,7 @@ impl NativeSwipeState {
     }
 
     fn finish_idle(&mut self, enabled: bool, now: Instant) -> Option<bool> {
+        self.pending_px = 0.0;
         if self.dir == 0 {
             return None;
         }
@@ -229,7 +287,11 @@ impl NativeSwipeState {
 
     fn commit(&mut self, enabled: bool, now: Instant) {
         self.dir = 0;
+        self.pending_px = 0.0;
         self.accum_px = 0.0;
+        self.prev_step = 0.0;
+        self.peak_step = 0.0;
+        self.decay_streak = 0;
         self.locked_until_idle = true;
         self.visual_armed = true;
         self.visual_progress
@@ -240,7 +302,11 @@ impl NativeSwipeState {
 
     fn cancel(&mut self, enabled: bool, now: Instant) {
         self.dir = 0;
+        self.pending_px = 0.0;
         self.accum_px = 0.0;
+        self.prev_step = 0.0;
+        self.peak_step = 0.0;
+        self.decay_streak = 0;
         self.visual_armed = false;
         self.visual_progress
             .animate_to(0.0, now, durations::FAST, EaseCurve::OutExpo, enabled);
@@ -263,7 +329,11 @@ impl NativeSwipeState {
 
     fn clear_frames(&mut self) {
         self.dir = 0;
+        self.pending_px = 0.0;
         self.accum_px = 0.0;
+        self.prev_step = 0.0;
+        self.peak_step = 0.0;
+        self.decay_streak = 0;
         self.visual_dir = 0;
         self.visual_armed = false;
         self.visual_progress.snap(0.0);
@@ -4377,7 +4447,7 @@ fn paint_native_swipe_pill(hdc: HDC, state: &SharedWindowState, top: i32, w: i32
     let is_back = state.native_swipe.visual_dir < 0;
     let armed = state.native_swipe.visual_armed || progress >= 1.0;
 
-    let eased = 1.0 - (1.0 - progress.min(1.0)).powf(2.2);
+    let eased = 1.0 - (1.0 - progress.min(1.0)).powf(1.5);
     let over = (progress - 1.0).max(0.0);
     let edge_inset = (-44.0 + eased * 66.0 + over * 24.0).round() as i32;
     let dest_x = if is_back {
@@ -5667,6 +5737,7 @@ mod tests {
 
     #[test]
     fn win32_trackpad_hwheel_swipe_navigates_and_animates_on_native_surface() {
+        use std::time::Duration;
         use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
 
         let mut win = Win32ChromeWindow::new("Petal Swipe Test", 960, 640, false)
@@ -5680,39 +5751,85 @@ mod tests {
         let pack_delta =
             |d: i16| -> WPARAM { usize::from(u16::from_ne_bytes(d.to_ne_bytes())) << 16 };
 
-        // 1. Small horizontal deltas engage visual swipe indicator without firing yet.
-        unsafe { SendMessageW(win.hwnd, WM_MOUSEHWHEEL, pack_delta(-80), 0) };
+        // 1. Tiny accidental horizontal jitter stays inside the deadzone without showing the pill.
+        unsafe { SendMessageW(win.hwnd, WM_MOUSEHWHEEL, pack_delta(-30), 0) };
+        assert!(win.drain_commands().is_empty());
+        assert!(!win.state.borrow().native_swipe.is_visible(Instant::now()));
+
+        // 2. Past engagement deadzone, visual swipe pill appears without firing yet.
+        unsafe { SendMessageW(win.hwnd, WM_MOUSEHWHEEL, pack_delta(-60), 0) };
         assert!(win.drain_commands().is_empty());
         assert!(win.state.borrow().native_swipe.is_visible(Instant::now()));
 
-        // 2. Continuing past high-water distance commits GoBack immediately.
-        unsafe { SendMessageW(win.hwnd, WM_MOUSEHWHEEL, pack_delta(-180), 0) };
-        unsafe { SendMessageW(win.hwnd, WM_MOUSEHWHEEL, pack_delta(-180), 0) };
-        assert_eq!(win.drain_commands(), vec![UiCommand::GoBack]);
-
-        // 3. Leftover inertia events right after commit are ignored until gap elapses.
-        unsafe { SendMessageW(win.hwnd, WM_MOUSEHWHEEL, pack_delta(-120), 0) };
-        assert!(win.drain_commands().is_empty());
-
-        // 4. Idle timer release above threshold commits GoForward when swiping left (positive delta).
-        let now = Instant::now();
+        // 3. A simple casual swipe + decaying inertia tail must NOT trigger navigation.
+        let mut t = Instant::now();
         {
             let mut st = win.state.borrow_mut();
             st.native_swipe.clear_frames();
             st.native_swipe.locked_until_idle = false;
             st.native_swipe.last_event = None;
-            let (engaged, _) = st.native_swipe.feed_delta(240, true, true, true, now);
-            assert!(engaged);
-            assert_eq!(st.native_swipe.finish_idle(true, now), Some(true));
+            // Active casual flick (~260 logical px) + decaying inertia tail (~140 logical px).
+            for d in [-25, -45, -70, -85, -75, -60, -45, -34, -24, -16, -10, -6] {
+                t += Duration::from_millis(16);
+                let (_, committed) = st.native_swipe.feed_delta(d, true, true, true, t);
+                assert_eq!(committed, None, "casual swipe must not instant-commit");
+            }
+            assert_eq!(
+                st.native_swipe.finish_idle(true, t),
+                None,
+                "casual swipe with inertia tail must cancel rather than navigate"
+            );
         }
 
-        // 5. Swiping in a disabled direction is ignored.
+        // 4. Sustained full-trackpad drag commits GoBack once past the full over-pull threshold.
+        {
+            let mut st = win.state.borrow_mut();
+            st.native_swipe.clear_frames();
+            st.native_swipe.locked_until_idle = false;
+            st.native_swipe.last_event = None;
+            let mut committed_dir = None;
+            for _ in 0..24 {
+                t += Duration::from_millis(16);
+                let (_, committed) = st.native_swipe.feed_delta(-42, true, true, true, t);
+                if committed.is_some() {
+                    committed_dir = committed;
+                    break;
+                }
+            }
+            assert_eq!(committed_dir, Some(false));
+
+            // 5. Leftover inertia events right after commit are ignored until unlock gap elapses.
+            t += Duration::from_millis(16);
+            let (engaged, committed) = st.native_swipe.feed_delta(-60, true, true, true, t);
+            assert!(!engaged);
+            assert_eq!(committed, None);
+        }
+
+        // 6. Full-trackpad drag reaching threshold commits GoForward on idle release.
+        {
+            let mut st = win.state.borrow_mut();
+            st.native_swipe.clear_frames();
+            st.native_swipe.locked_until_idle = false;
+            st.native_swipe.last_event = None;
+            for _ in 0..16 {
+                t += Duration::from_millis(16);
+                let (_, committed) = st.native_swipe.feed_delta(40, true, true, true, t);
+                assert_eq!(committed, None);
+            }
+            assert_eq!(st.native_swipe.finish_idle(true, t), Some(true));
+        }
+
+        // 7. Swiping in a disabled direction is ignored.
         model.can_go_back = false;
         win.render(&model).expect("render without back history");
         win.drain_commands();
         win.state.borrow_mut().native_swipe.clear_frames();
         win.state.borrow_mut().native_swipe.locked_until_idle = false;
-        unsafe { SendMessageW(win.hwnd, WM_MOUSEHWHEEL, pack_delta(-240), 0) };
+        win.state.borrow_mut().native_swipe.last_event = None;
+        for _ in 0..4 {
+            unsafe { SendMessageW(win.hwnd, WM_MOUSEHWHEEL, pack_delta(-120), 0) };
+        }
         assert!(win.drain_commands().is_empty());
+        assert!(!win.state.borrow().native_swipe.is_visible(Instant::now()));
     }
 }

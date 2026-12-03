@@ -319,13 +319,6 @@ impl Activity {
                     move |_, _| Ok(()),
                 )),
             )?;
-            let cosmetic_script = HSTRING::from(crate::filter::COSMETIC_OBSERVER_SCRIPT);
-            web.AddScriptToExecuteOnDocumentCreated(
-                &cosmetic_script,
-                &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
-                    move |_, _| Ok(()),
-                )),
-            )?;
             let swipe_script = HSTRING::from(crate::swipe::SWIPE_NAV_SCRIPT);
             web.AddScriptToExecuteOnDocumentCreated(
                 &swipe_script,

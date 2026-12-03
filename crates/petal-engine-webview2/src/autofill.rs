@@ -157,6 +157,11 @@ pub(crate) const AUTOFILL_AND_CAPTURE_SCRIPT: &str = r#"(() => {
     return r.width > 0 && r.height > 0;
   }
 
+  function isPasswordInput(el) {
+    if (!(el instanceof HTMLInputElement)) return false;
+    return (el.type || '').toLowerCase() === 'password' && isVisible(el);
+  }
+
   function isUserInputCandidate(el) {
     if (!(el instanceof HTMLInputElement)) return false;
     const t = (el.type || 'text').toLowerCase();
@@ -166,7 +171,7 @@ pub(crate) const AUTOFILL_AND_CAPTURE_SCRIPT: &str = r#"(() => {
   }
 
   function findPasswordInputs() {
-    return Array.from(document.querySelectorAll('input[type="password"]')).filter(isVisible);
+    return Array.from(document.querySelectorAll('input[type="password"]')).filter(isPasswordInput);
   }
 
   function findUsernameForPassword(pwEl) {
@@ -179,15 +184,6 @@ pub(crate) const AUTOFILL_AND_CAPTURE_SCRIPT: &str = r#"(() => {
     }
     if (candidate) return candidate;
     return inputs.find((inp) => inp !== pwEl && isUserInputCandidate(inp)) || null;
-  }
-
-  function findStandaloneUsernameInputs() {
-    return Array.from(document.querySelectorAll('input')).filter((el) => {
-      if (!isUserInputCandidate(el)) return false;
-      const ac = (el.autocomplete || '').toLowerCase();
-      const name = (el.name || el.id || '').toLowerCase();
-      return el.type === 'email' || ac.includes('username') || ac.includes('email') || /user|email|login/.test(name);
-    });
   }
 
   function requestQuery() {
@@ -230,7 +226,7 @@ pub(crate) const AUTOFILL_AND_CAPTURE_SCRIPT: &str = r#"(() => {
   }
 
   function showDropdown(targetEl) {
-    if (!targetEl || !matches.length) {
+    if (!isPasswordInput(targetEl) || !matches.length) {
       hideDropdown();
       return;
     }
@@ -275,21 +271,11 @@ pub(crate) const AUTOFILL_AND_CAPTURE_SCRIPT: &str = r#"(() => {
 
   function applyFill(username, password) {
     const pws = findPasswordInputs();
-    let pw = (activeInput && activeInput.type === 'password' ? activeInput : null) || pws[0] || null;
-    let user = null;
-    if (activeInput && isUserInputCandidate(activeInput)) {
-      user = activeInput;
-      if (!pw) {
-        const scope = activeInput.form || document;
-        pw = scope.querySelector('input[type="password"]');
-      }
-    } else if (pw) {
-      user = findUsernameForPassword(pw);
-    } else {
-      user = findStandaloneUsernameInputs()[0] || null;
-    }
+    const pw = (isPasswordInput(activeInput) ? activeInput : null) || pws[0] || null;
+    if (!pw) return;
+    const user = findUsernameForPassword(pw);
     if (user && username) setNativeValue(user, username);
-    if (pw && password) setNativeValue(pw, password);
+    if (password) setNativeValue(pw, password);
   }
 
   function captureFromPasswordInput(pw) {
@@ -307,8 +293,7 @@ pub(crate) const AUTOFILL_AND_CAPTURE_SCRIPT: &str = r#"(() => {
 
   function scan() {
     const pws = findPasswordInputs();
-    const users = findStandaloneUsernameInputs();
-    if (pws.length > 0 || users.length > 0) {
+    if (pws.length > 0) {
       requestQuery();
     }
     if (matches.length === 1 && !autoFilledOnce && pws.length > 0) {
@@ -328,7 +313,7 @@ pub(crate) const AUTOFILL_AND_CAPTURE_SCRIPT: &str = r#"(() => {
     if (msg.__petal_pw_reply__ === 1 && Array.isArray(msg.matches)) {
       matches = msg.matches;
       scan();
-      if (activeInput && document.activeElement === activeInput && matches.length > 0) {
+      if (isPasswordInput(activeInput) && document.activeElement === activeInput && matches.length > 0) {
         showDropdown(activeInput);
       }
     } else if (msg.__petal_pw_fill__ === 1) {
@@ -338,11 +323,13 @@ pub(crate) const AUTOFILL_AND_CAPTURE_SCRIPT: &str = r#"(() => {
 
   document.addEventListener('focusin', (evt) => {
     const t = evt.target;
-    if (!(t instanceof HTMLInputElement)) return;
-    if (t.type === 'password' || isUserInputCandidate(t)) {
+    if (isPasswordInput(t)) {
       activeInput = t;
       requestQuery();
       if (matches.length > 0) showDropdown(t);
+    } else {
+      activeInput = null;
+      hideDropdown();
     }
   }, true);
 
@@ -410,7 +397,21 @@ pub(crate) const AUTOFILL_AND_CAPTURE_SCRIPT: &str = r#"(() => {
 
 #[cfg(test)]
 mod tests {
-    use super::{AutofillMessage, parse_autofill_message};
+    use super::{AUTOFILL_AND_CAPTURE_SCRIPT, AutofillMessage, parse_autofill_message};
+
+    #[test]
+    fn autofill_dropdown_is_gated_strictly_on_password_inputs() {
+        assert!(AUTOFILL_AND_CAPTURE_SCRIPT.contains("function isPasswordInput(el)"));
+        assert!(
+            AUTOFILL_AND_CAPTURE_SCRIPT
+                .contains("if (!isPasswordInput(targetEl) || !matches.length)")
+        );
+        assert!(AUTOFILL_AND_CAPTURE_SCRIPT.contains("if (isPasswordInput(t))"));
+        assert!(
+            !AUTOFILL_AND_CAPTURE_SCRIPT
+                .contains("t.type === 'password' || isUserInputCandidate(t)")
+        );
+    }
 
     #[test]
     fn parses_tagged_autofill_messages_and_ignores_untagged() {

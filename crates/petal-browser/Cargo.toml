@@ -33,9 +33,12 @@ petal-ui = { path = "../petal-ui" }
 petal-engine-webview2 = { path = "../petal-engine-webview2" }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Networking_WinHttp",
     "Win32_Security_Cryptography",
     "Win32_System_Memory",
     "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
