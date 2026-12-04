@@ -82,7 +82,11 @@ mod tests {
     fn transparent_brand_lockup_has_clean_padding_and_zero_white_box() {
         // Verify all 4 outer perimeter rows/columns of the baked asset are fully transparent.
         for x in 0..LOGO_SRC_WIDTH {
-            assert_eq!(HOME_LOGO_LA[(x as usize) * 2 + 1], 0, "top edge must be transparent");
+            assert_eq!(
+                HOME_LOGO_LA[(x as usize) * 2 + 1],
+                0,
+                "top edge must be transparent"
+            );
             let bot_idx = (((LOGO_SRC_HEIGHT - 1) * LOGO_SRC_WIDTH + x) as usize) * 2 + 1;
             assert_eq!(HOME_LOGO_LA[bot_idx], 0, "bottom edge must be transparent");
         }
@@ -90,7 +94,10 @@ mod tests {
             let left_idx = ((y * LOGO_SRC_WIDTH) as usize) * 2 + 1;
             let right_idx = ((y * LOGO_SRC_WIDTH + (LOGO_SRC_WIDTH - 1)) as usize) * 2 + 1;
             assert_eq!(HOME_LOGO_LA[left_idx], 0, "left edge must be transparent");
-            assert_eq!(HOME_LOGO_LA[right_idx], 0, "right edge must be transparent (no 'l' clipping)");
+            assert_eq!(
+                HOME_LOGO_LA[right_idx], 0,
+                "right edge must be transparent (no 'l' clipping)"
+            );
         }
 
         // Composite onto dark #0C0C0F canvas and verify zero #FFFFFF box corners and visible ink.
@@ -108,7 +115,10 @@ mod tests {
             .chunks_exact(4)
             .filter(|px| px[0] == 255 && px[1] == 255 && px[2] == 255)
             .count();
-        assert_eq!(pure_white_count, 0, "no opaque white box artifacts permitted");
+        assert_eq!(
+            pure_white_count, 0,
+            "no opaque white box artifacts permitted"
+        );
 
         // Logo foreground ink pixels must be visibly rendered on the dark canvas.
         let bright_ink_count = bits

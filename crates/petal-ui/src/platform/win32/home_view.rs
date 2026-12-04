@@ -44,9 +44,7 @@ use crate::motion::{AnimatedFloat, EaseCurve, durations, lerp_f32, lerp_rgb, ler
 use crate::ntp_state::{
     AmbientPreset, MAX_WALLPAPER_SCRIM_PCT, MIN_WALLPAPER_SCRIM_PCT, NewTabBackground,
 };
-use crate::theme::{
-    AVATAR_RADIUS_PX, MODAL_RADIUS_PX, RectPx, TILE_CARD_RADIUS_PX, colors,
-};
+use crate::theme::{AVATAR_RADIUS_PX, MODAL_RADIUS_PX, RectPx, TILE_CARD_RADIUS_PX, colors};
 
 const DT_CENTER_VCENTER_ELLIPSIS_NOPREFIX: u32 = 0x0000_8025 | DT_NOPREFIX_FLAG;
 const DT_CENTER_VCENTER_NOPREFIX: u32 = 0x0000_0025 | DT_NOPREFIX_FLAG;
@@ -165,7 +163,12 @@ impl HomeMotion {
         }
     }
 
-    pub(super) fn tile_hover_t(&self, index: usize, hovered: Option<HomePageHit>, now: Instant) -> f32 {
+    pub(super) fn tile_hover_t(
+        &self,
+        index: usize,
+        hovered: Option<HomePageHit>,
+        now: Instant,
+    ) -> f32 {
         if let Some((_, anim)) = self.tile_hovers.iter().find(|(i, _)| *i == index) {
             return anim.value(now);
         }
@@ -208,8 +211,9 @@ impl HomeMotion {
         for (_, anim) in &mut self.tile_hovers {
             anim.advance(now);
         }
-        self.tile_hovers
-            .retain(|(i, anim)| anim.is_active() || anim.value(now) > 0.01 || self.hovered_tile == Some(*i));
+        self.tile_hovers.retain(|(i, anim)| {
+            anim.is_active() || anim.value(now) > 0.01 || self.hovered_tile == Some(*i)
+        });
     }
 
     pub(super) fn has_frames(&self) -> bool {
@@ -338,7 +342,11 @@ pub(super) fn active_toast(state: &SharedWindowState, now: Instant) -> Option<(&
 }
 
 /// Creates a timed non-blocking toast on `state`.
-pub(super) fn show_toast(state: &mut SharedWindowState, message: impl Into<String>, has_undo: bool) {
+pub(super) fn show_toast(
+    state: &mut SharedWindowState,
+    message: impl Into<String>,
+    has_undo: bool,
+) {
     state.home_toast = Some(HomeToast {
         message: message.into(),
         has_undo,
@@ -480,7 +488,9 @@ pub(super) fn paint_native_home_surface_cpu(
             match state.home_overlay {
                 HomeOverlayKind::None => {}
                 HomeOverlayKind::ShortcutModal => paint_modal_shapes(&mut canvas, state, &layout),
-                HomeOverlayKind::CustomizeDrawer => paint_drawer_shapes(&mut canvas, state, &layout),
+                HomeOverlayKind::CustomizeDrawer => {
+                    paint_drawer_shapes(&mut canvas, state, &layout);
+                }
             }
         }
 
@@ -540,7 +550,9 @@ fn paint_main_shapes(
     // 2. Elevated Hero Search Bar pill.
     if let Some(srect) = layout.search_rect {
         let radius = srect.height() as f32 * 0.5;
-        let focus_t = state.home_motion.search_focus_t(state.home_search_focused, now);
+        let focus_t = state
+            .home_motion
+            .search_focus_t(state.home_search_focused, now);
         let hover_t = state.home_motion.search_hover_t(state.home_hovered, now);
 
         paint_rect_rounded(canvas, srect, radius, colors::SURFACE_CARD, 255);
@@ -617,7 +629,8 @@ fn paint_main_shapes(
             .tile_hover_t(slot.tile_index, state.home_hovered, now);
         let is_focused = state.home_focus == Some(HomeFocusTarget::PinnedTile(slot.tile_index));
         let is_drag_src = drag_target.is_some_and(|(src, _)| src == slot.tile_index);
-        let is_drop_dst = drag_target.is_some_and(|(src, dst)| dst == slot.tile_index && src != dst);
+        let is_drop_dst =
+            drag_target.is_some_and(|(src, dst)| dst == slot.tile_index && src != dst);
 
         let fill = lerp_rgb(colors::SURFACE_CARD, colors::SURFACE_CARD_HOVER, hover_t);
         let (border_w, border_col) = if is_drop_dst || is_focused {
@@ -629,7 +642,13 @@ fn paint_main_shapes(
             )
         };
         let card_alpha = if is_drag_src { 165 } else { 246 };
-        paint_rect_rounded(canvas, slot.card_rect, TILE_CARD_RADIUS_PX, fill, card_alpha);
+        paint_rect_rounded(
+            canvas,
+            slot.card_rect,
+            TILE_CARD_RADIUS_PX,
+            fill,
+            card_alpha,
+        );
         stroke_rect_rounded(
             canvas,
             slot.card_rect,
@@ -664,7 +683,11 @@ fn paint_main_shapes(
             let dot_col = if menu_hovered {
                 colors::TEXT_PRIMARY
             } else {
-                lerp_rgb(colors::SURFACE_CARD_HOVER, colors::TEXT_MUTED, hover_t.max(0.75))
+                lerp_rgb(
+                    colors::SURFACE_CARD_HOVER,
+                    colors::TEXT_MUTED,
+                    hover_t.max(0.75),
+                )
             };
             icons::draw_more_dots(
                 canvas,
@@ -1268,9 +1291,7 @@ fn paint_fixed_chrome_texts(
             color_from_u32(colors::TEXT_PRIMARY),
             DT_LEFT_ELLIPSIS,
         );
-        if has_undo
-            && let Some(undo_rect) = layout.toast_undo_btn
-        {
+        if has_undo && let Some(undo_rect) = layout.toast_undo_btn {
             draw_text_rect(
                 dc,
                 "Undo",
@@ -1290,6 +1311,7 @@ fn paint_fixed_chrome_texts(
 }
 
 #[allow(clippy::cast_precision_loss)]
+#[allow(clippy::too_many_lines)]
 fn paint_modal_shapes(
     canvas: &mut PixelCanvas<'_>,
     state: &SharedWindowState,
@@ -1304,8 +1326,21 @@ fn paint_modal_shapes(
         165,
     );
     let m = layout.modal;
-    paint_rect_rounded(canvas, m.card_rect, MODAL_RADIUS_PX, colors::SURFACE_CARD, 255);
-    stroke_rect_rounded(canvas, m.card_rect, MODAL_RADIUS_PX, 1.0, colors::BORDER_DEFAULT, 255);
+    paint_rect_rounded(
+        canvas,
+        m.card_rect,
+        MODAL_RADIUS_PX,
+        colors::SURFACE_CARD,
+        255,
+    );
+    stroke_rect_rounded(
+        canvas,
+        m.card_rect,
+        MODAL_RADIUS_PX,
+        1.0,
+        colors::BORDER_DEFAULT,
+        255,
+    );
 
     let close_hov = state.home_hovered == Some(HomePageHit::ModalClose);
     if close_hov {
@@ -1374,7 +1409,14 @@ fn paint_modal_shapes(
         },
         255,
     );
-    stroke_rect_rounded(canvas, m.cancel_btn, cancel_rad, 1.0, colors::BORDER_DEFAULT, 255);
+    stroke_rect_rounded(
+        canvas,
+        m.cancel_btn,
+        cancel_rad,
+        1.0,
+        colors::BORDER_DEFAULT,
+        255,
+    );
 
     let save_hov = state.home_hovered == Some(HomePageHit::ModalSave);
     let save_rad = m.save_btn.height() as f32 * 0.5;
@@ -1391,12 +1433,7 @@ fn paint_modal_shapes(
     );
 }
 
-fn paint_modal_texts(
-    dc: HDC,
-    state: &SharedWindowState,
-    layout: &HomePageLayout,
-    dpi: u32,
-) {
+fn paint_modal_texts(dc: HDC, state: &SharedWindowState, layout: &HomePageLayout, dpi: u32) {
     let sc = |v: u32| to_i32(scale_px_for_dpi(v, dpi)).unwrap_or(0);
     let m = layout.modal;
     let semibold = if state.semibold_font.is_null() {
@@ -1511,8 +1548,21 @@ fn paint_drawer_shapes(
         110,
     );
     let d = layout.drawer;
-    paint_rect_rounded(canvas, d.panel_rect, MODAL_RADIUS_PX, colors::SURFACE_CARD, 255);
-    stroke_rect_rounded(canvas, d.panel_rect, MODAL_RADIUS_PX, 1.0, colors::BORDER_DEFAULT, 255);
+    paint_rect_rounded(
+        canvas,
+        d.panel_rect,
+        MODAL_RADIUS_PX,
+        colors::SURFACE_CARD,
+        255,
+    );
+    stroke_rect_rounded(
+        canvas,
+        d.panel_rect,
+        MODAL_RADIUS_PX,
+        1.0,
+        colors::BORDER_DEFAULT,
+        255,
+    );
 
     let close_hov = state.home_hovered == Some(HomePageHit::DrawerClose);
     if close_hov {
@@ -1592,7 +1642,10 @@ fn paint_drawer_shapes(
     }
 
     // Custom local image picker + optional Clear button.
-    let is_custom = matches!(state.ntp_prefs.background, NewTabBackground::CustomImage { .. });
+    let is_custom = matches!(
+        state.ntp_prefs.background,
+        NewTabBackground::CustomImage { .. }
+    );
     let pick_hov = state.home_hovered == Some(HomePageHit::BgCustomImagePick);
     paint_rect_rounded(
         canvas,
@@ -1664,6 +1717,7 @@ fn paint_drawer_shapes(
         let pct = state.ntp_prefs.clamped_scrim_pct();
         let frac = f32::from(pct - MIN_WALLPAPER_SCRIM_PCT)
             / f32::from(MAX_WALLPAPER_SCRIM_PCT - MIN_WALLPAPER_SCRIM_PCT);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let fill_x2 = track.x1 + ((track.width() as f32) * frac).round() as u32;
         if fill_x2 > track.x1 {
             paint_rect_rounded(
@@ -1674,7 +1728,13 @@ fn paint_drawer_shapes(
                 255,
             );
         }
-        canvas.fill_circle(fill_x2 as f32, track.center_y() as f32, 7.0, colors::WHITE, 255);
+        canvas.fill_circle(
+            fill_x2 as f32,
+            track.center_y() as f32,
+            7.0,
+            colors::WHITE,
+            255,
+        );
         canvas.stroke_circle(
             fill_x2 as f32,
             track.center_y() as f32,
@@ -1726,12 +1786,7 @@ fn paint_swatch_card(
 }
 
 #[allow(clippy::too_many_lines)]
-fn paint_drawer_texts(
-    dc: HDC,
-    state: &SharedWindowState,
-    layout: &HomePageLayout,
-    dpi: u32,
-) {
+fn paint_drawer_texts(dc: HDC, state: &SharedWindowState, layout: &HomePageLayout, dpi: u32) {
     let sc = |v: u32| to_i32(scale_px_for_dpi(v, dpi)).unwrap_or(0);
     let d = layout.drawer;
     let semibold = if state.semibold_font.is_null() {

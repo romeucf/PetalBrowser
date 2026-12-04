@@ -305,10 +305,7 @@ struct Browser {
 }
 
 fn load_ntp_state(storage: &StorageHandle, bookmarks: &[BookmarkRecord]) -> NewTabState {
-    let shortcuts_json = storage
-        .get_metadata(META_KEY_NTP_SHORTCUTS)
-        .ok()
-        .flatten();
+    let shortcuts_json = storage.get_metadata(META_KEY_NTP_SHORTCUTS).ok().flatten();
     let prefs_json = storage.get_metadata(META_KEY_NTP_PREFS).ok().flatten();
     let dismissed_json = storage
         .get_metadata(META_KEY_NTP_DISMISSED_SITES)
@@ -1332,6 +1329,7 @@ impl Browser {
         }
         self.sync_fullscreen(w_idx)
     }
+    #[allow(clippy::too_many_lines)]
     fn command_in(&mut self, w_idx: usize, cmd: UiCommand) -> Result<WindowStep> {
         let active = self.windows[w_idx]
             .tabs
@@ -1640,7 +1638,7 @@ impl Browser {
                         restored.iter().map(|r| r.url.as_str()).collect();
                     list.retain(|item| !incoming.contains(item.url.as_str()));
                     list.extend(restored);
-                    list.sort_by(|a, b| b.visited_at_secs.cmp(&a.visited_at_secs));
+                    list.sort_by_key(|b| std::cmp::Reverse(b.visited_at_secs));
                 });
                 self.storage
                     .enqueue_write(StorageWriteOp::RestoreHistory(rows))?;
@@ -2426,8 +2424,7 @@ impl Browser {
         let current_url_bookmarked =
             !address.is_empty() && self.bookmarks.iter().any(|b| b.url == address);
         let mut native_home = if matches!(active.target, NavigationTarget::NativeHome) {
-            let mut home = NativeHomeModel::default();
-            home.pinned_tiles = self
+            let pinned_tiles = self
                 .ntp
                 .shortcuts
                 .iter()
@@ -2435,10 +2432,9 @@ impl Browser {
                     const ACCENTS: [u32; 6] = [
                         0x6E_7B_F2, 0x38_BD_F8, 0x34_D3_99, 0xF5_9E_0B, 0xA7_8B_FA, 0xF4_72_B6,
                     ];
-                    let hash = s
-                        .url
-                        .bytes()
-                        .fold(0_usize, |acc, b| acc.wrapping_mul(31).wrapping_add(usize::from(b)));
+                    let hash = s.url.bytes().fold(0_usize, |acc, b| {
+                        acc.wrapping_mul(31).wrapping_add(usize::from(b))
+                    });
                     BookmarkTile {
                         id: i64::try_from(s.id).unwrap_or(i64::MAX),
                         title: s.title.clone(),
@@ -2448,26 +2444,31 @@ impl Browser {
                     }
                 })
                 .collect();
-            home.ntp_prefs = self.ntp.prefs.clone();
-            if self.ntp.prefs.show_most_visited {
-                home.most_visited = self
-                    .most_visited_cache
+            let most_visited = if self.ntp.prefs.show_most_visited {
+                self.most_visited_cache
                     .iter()
                     .cloned()
                     .map(|mut site| {
                         site.favicon_rgba_16x16 = self.lookup_cached_favicon(&site.url);
                         site
                     })
-                    .collect();
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            NativeHomeModel {
+                pinned_tiles,
+                ntp_prefs: self.ntp.prefs.clone(),
+                most_visited,
+                wallpaper: self.cached_wallpaper.clone(),
+                wallpaper_missing: self.wallpaper_missing,
+                undo_removed_shortcut_title: self
+                    .ntp
+                    .last_removed
+                    .as_ref()
+                    .map(|u| u.shortcut.title.clone()),
+                ..Default::default()
             }
-            home.wallpaper = self.cached_wallpaper.clone();
-            home.wallpaper_missing = self.wallpaper_missing;
-            home.undo_removed_shortcut_title = self
-                .ntp
-                .last_removed
-                .as_ref()
-                .map(|u| u.shortcut.title.clone());
-            home
         } else {
             let mut home = NativeHomeModel::from_bookmarks(&self.bookmarks);
             for tile in &mut home.pinned_tiles {
@@ -2841,6 +2842,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn ntp_shortcuts_prefs_dismissed_and_empty_state_persist_across_sqlite_reopen() {
         let dir = std::env::temp_dir().join(format!(
             "petal_browser_ntp_persist_test_{}",

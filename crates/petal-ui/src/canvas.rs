@@ -497,7 +497,7 @@ impl<'a> PixelCanvas<'a> {
     /// Alpha-blends a 2-channel `(luma, alpha)` image into logical rectangle
     /// `[dst_x, dst_x + dst_w) x [dst_y, dst_y + dst_h)` using premultiplied-alpha
     /// bilinear filtering, mapping each sampled luminance value through `tint`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::similar_names)]
     pub fn blit_luma_alpha<F>(
         &mut self,
         dst_x: i32,
@@ -514,7 +514,9 @@ impl<'a> PixelCanvas<'a> {
         if dst_w == 0 || dst_h == 0 || src_w == 0 || src_h == 0 {
             return;
         }
-        let expected = (src_w as usize).saturating_mul(src_h as usize).saturating_mul(2);
+        let expected = (src_w as usize)
+            .saturating_mul(src_h as usize)
+            .saturating_mul(2);
         if src_la.len() < expected {
             return;
         }
@@ -579,7 +581,7 @@ impl<'a> PixelCanvas<'a> {
     }
 
     /// Paints a dark base color with two soft radial ambient glows (pure CPU, zero GPU).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::similar_names)]
     pub fn fill_ambient_gradient(
         &mut self,
         base_rgb: RgbHex,
@@ -658,6 +660,7 @@ impl<'a> PixelCanvas<'a> {
 
     /// Paints a cover-fit `BGRA8` wallpaper buffer across the entire canvas with a dark
     /// overlay scrim (`scrim_opacity_pct` clamped to `20..=85`) so foreground UI remains readable.
+    #[allow(clippy::similar_names)]
     pub fn blit_bgra_cover_scrim(
         &mut self,
         src_w: u32,
@@ -669,7 +672,9 @@ impl<'a> PixelCanvas<'a> {
         if self.width <= 0 || self.height <= 0 || src_w == 0 || src_h == 0 {
             return;
         }
-        let expected = (src_w as usize).saturating_mul(src_h as usize).saturating_mul(4);
+        let expected = (src_w as usize)
+            .saturating_mul(src_h as usize)
+            .saturating_mul(4);
         if src_bgra.len() < expected {
             return;
         }
@@ -703,9 +708,10 @@ impl<'a> PixelCanvas<'a> {
                 let sx = ((off_x + (x as f32 + 0.5) / scale).floor().max(0.0) as usize).min(max_x);
                 let sidx = (src_row + sx) * 4;
                 let didx = (dst_row + (x as usize)) * 4;
-                if let (Some(src_px), Some(dst_px)) =
-                    (src_bgra.get(sidx..sidx + 4), self.bits.get_mut(didx..didx + 4))
-                {
+                if let (Some(src_px), Some(dst_px)) = (
+                    src_bgra.get(sidx..sidx + 4),
+                    self.bits.get_mut(didx..didx + 4),
+                ) {
                     dst_px[0] = ((u16::from(src_px[0]) * inv_scrim + sb_term + 127) / 255) as u8;
                     dst_px[1] = ((u16::from(src_px[1]) * inv_scrim + sg_term + 127) / 255) as u8;
                     dst_px[2] = ((u16::from(src_px[2]) * inv_scrim + sr_term + 127) / 255) as u8;
@@ -786,7 +792,10 @@ mod tests {
             canvas.blit_bgra_cover_scrim(4, 4, &src, 0x05_05_08, 0);
         }
         let px = &bits[0..3];
-        assert!(px[2] <= 210 && px[2] >= 195, "expected ~80% brightness after 20% scrim, got {px:?}");
+        assert!(
+            px[2] <= 210 && px[2] >= 195,
+            "expected ~80% brightness after 20% scrim, got {px:?}"
+        );
 
         // Passing 100% must clamp to maximum 85% scrim.
         {
@@ -794,7 +803,10 @@ mod tests {
             canvas.blit_bgra_cover_scrim(4, 4, &src, 0x05_05_08, 100);
         }
         let px_dark = &bits[0..3];
-        assert!(px_dark[2] <= 50 && px_dark[2] >= 35, "expected ~15% brightness after 85% scrim, got {px_dark:?}");
+        assert!(
+            px_dark[2] <= 50 && px_dark[2] >= 35,
+            "expected ~15% brightness after 85% scrim, got {px_dark:?}"
+        );
     }
 
     #[test]
@@ -804,8 +816,11 @@ mod tests {
         canvas.fill_ambient_gradient(0x0C_0C_0F, 0x6E_7B_F2, 0.22, 0x10_B9_81, 0.08);
         // Near upper-left glow center should have more blue than far bottom-left corner.
         let glow_px = (2 * 64 + 14) * 4;
-        let corner_px = (31 * 64 + 0) * 4;
+        let corner_px = (31 * 64) * 4;
         assert!(bits[glow_px] > bits[corner_px]);
-        assert!(bits[glow_px] < 0x60, "ambient glow must remain subtle and dark");
+        assert!(
+            bits[glow_px] < 0x60,
+            "ambient glow must remain subtle and dark"
+        );
     }
 }

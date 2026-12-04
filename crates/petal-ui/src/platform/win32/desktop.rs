@@ -162,6 +162,7 @@ pub struct DesktopChrome {
 }
 impl DesktopChrome {
     /// Creates the frameless window and its borderless dark omnibox editor on the current thread.
+    #[allow(clippy::too_many_lines)]
     pub fn open() -> Result<Self, UiError> {
         let window = Win32ChromeWindow::new_with_chrome_scale(
             "Petal Browser",
@@ -859,6 +860,7 @@ unsafe extern "system" fn history_edit_proc(
     unsafe { DefSubclassProc(edit, message, key, flags) }
 }
 
+#[allow(clippy::too_many_lines)]
 unsafe extern "system" fn home_search_edit_proc(
     edit: HWND,
     message: u32,

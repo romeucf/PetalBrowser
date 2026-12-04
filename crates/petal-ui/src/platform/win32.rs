@@ -1677,10 +1677,11 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
             state
                 .most_visited
                 .clone_from(&model.native_home.most_visited);
-            state.wallpaper = model.native_home.wallpaper.clone();
+            state.wallpaper.clone_from(&model.native_home.wallpaper);
             state.wallpaper_missing = model.native_home.wallpaper_missing;
-            state.undo_removed_shortcut_title =
-                model.native_home.undo_removed_shortcut_title.clone();
+            state
+                .undo_removed_shortcut_title
+                .clone_from(&model.native_home.undo_removed_shortcut_title);
             state.native_home_show_bookmarks = model.native_home.show_bookmarks_view;
             let was_downloads = state.native_home_show_downloads;
             state.native_home_show_downloads = model.native_home.show_downloads_view;
@@ -2776,6 +2777,7 @@ fn handle_row3_click(state: &mut SharedWindowState, _geom: &ChromeGeometry, x: u
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn queue_click(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, x: u32, y: u32) {
     if handle_downloads_click(hwnd, state_cell, x, y, false) {
         return;
@@ -3646,6 +3648,7 @@ fn handle_downloads_edit(state: &mut SharedWindowState, ctrl_hwnd: HWND, notify_
     }
 }
 
+#[allow(clippy::too_many_lines)]
 unsafe fn handle_wm_command(
     hwnd: HWND,
     state_cell: &RefCell<SharedWindowState>,
@@ -3746,10 +3749,10 @@ unsafe fn handle_wm_command(
                 }
                 EN_CHANGE_CODE if !state.home_search_programmatic => {
                     let query = read_edit_text(ctrl_hwnd);
-                    let had_text = !state.native_home_search.is_empty();
-                    let has_text = !query.is_empty();
+                    let was_non_empty = !state.native_home_search.is_empty();
+                    let is_non_empty = !query.is_empty();
                     state.native_home_search.clone_from(&query);
-                    if had_text != has_text {
+                    if was_non_empty != is_non_empty {
                         home_input::sync_home_edits(&state, state.show_bookmarks_bar);
                     }
                     state
@@ -3771,13 +3774,7 @@ unsafe fn handle_wm_command(
                     };
                     true
                 }
-                EN_CHANGE_CODE => {
-                    if state.shortcut_modal.error.take().is_some() {
-                        true
-                    } else {
-                        false
-                    }
-                }
+                EN_CHANGE_CODE => state.shortcut_modal.error.take().is_some(),
                 _ => false,
             }
         } else {
@@ -3858,6 +3855,7 @@ unsafe fn handle_wm_mousehwheel(
     engaged || committed.is_some()
 }
 
+#[allow(clippy::too_many_lines)]
 fn handle_tab_input(
     hwnd: HWND,
     state: &RefCell<SharedWindowState>,
@@ -4032,6 +4030,7 @@ fn handle_downloads_scrollbar(
     !matches!(msg, WM_CAPTURECHANGED | WM_CANCELMODE)
 }
 
+#[allow(clippy::too_many_lines)]
 fn handle_downloads_message(
     hwnd: HWND,
     state: &RefCell<SharedWindowState>,
@@ -4161,6 +4160,7 @@ fn handle_downloads_message(
     None
 }
 
+#[allow(clippy::too_many_lines)]
 unsafe fn handle_state_submessage(
     hwnd: HWND,
     state: &RefCell<SharedWindowState>,
@@ -6790,6 +6790,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn native_home_page_renders_transparent_brand_and_dispatches_speed_dial_quick_access_and_customize()
      {
         use crate::home_layout::{HomeOverlayKind, QuickAccessKind};
@@ -6870,12 +6871,13 @@ mod tests {
                 let st = win.state.borrow();
                 home_view::paint_native_home_surface_cpu(mem_dc, &st, top, w, h);
             }
-            let pixels =
-                std::slice::from_raw_parts(bits_ptr.cast::<u8>(), (w as usize) * (h as usize) * 4);
+            let w_usize = usize::try_from(w).unwrap_or(0);
+            let h_usize = usize::try_from(h).unwrap_or(0);
+            let pixels = std::slice::from_raw_parts(bits_ptr.cast::<u8>(), w_usize * h_usize * 4);
             // The logo region must contain zero solid white (#FFFFFF) background box pixels.
             let layout = home_view::compute_home_layout(&win.state.borrow(), 72);
             let logo = layout.logo_rect;
-            let corner_off = ((logo.y1 + 1) as usize * w as usize + (logo.x1 + 1) as usize) * 4;
+            let corner_off = ((logo.y1 + 1) as usize * w_usize + (logo.x1 + 1) as usize) * 4;
             assert_eq!(
                 &pixels[corner_off..corner_off + 3],
                 &[0x0F, 0x0C, 0x0C],
@@ -6884,7 +6886,7 @@ mod tests {
             let mut pure_white_in_logo = 0_usize;
             for y in logo.y1..logo.y2 {
                 for x in logo.x1..logo.x2 {
-                    let off = (y as usize * w as usize + x as usize) * 4;
+                    let off = (y as usize * w_usize + x as usize) * 4;
                     if pixels[off] == 255 && pixels[off + 1] == 255 && pixels[off + 2] == 255 {
                         pure_white_in_logo += 1;
                     }

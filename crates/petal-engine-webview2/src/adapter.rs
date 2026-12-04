@@ -51,8 +51,8 @@ use windows::{
             WICDecodeMetadataCacheOnDemand,
         },
         System::Com::{
-            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
-            CoCreateInstance, CoInitializeEx, CoUninitialize, IStream,
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance,
+            CoInitializeEx, CoUninitialize, IStream,
         },
         UI::WindowsAndMessaging::GetClientRect,
     },
@@ -215,9 +215,11 @@ pub fn decode_image_file_bgra(
         if src_w == 0 || src_h == 0 {
             return None;
         }
-        let scale = ((max_w as f64 / src_w as f64).min(max_h as f64 / src_h as f64)).min(1.0);
-        let dst_w = ((src_w as f64 * scale).round() as u32).clamp(1, max_w);
-        let dst_h = ((src_h as f64 * scale).round() as u32).clamp(1, max_h);
+        let scale = ((f64::from(max_w) / f64::from(src_w))
+            .min(f64::from(max_h) / f64::from(src_h)))
+        .min(1.0);
+        let dst_w = ((f64::from(src_w) * scale).round() as u32).clamp(1, max_w);
+        let dst_h = ((f64::from(src_h) * scale).round() as u32).clamp(1, max_h);
 
         let converter = factory.CreateFormatConverter().ok()?;
         if dst_w != src_w || dst_h != src_h {

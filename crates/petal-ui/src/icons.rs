@@ -338,7 +338,16 @@ pub fn draw_bookmark_ribbon(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, colo
 
 /// Draws a compact image frame icon for custom wallpaper selection.
 pub fn draw_image_frame(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, color: RgbHex) {
-    canvas.stroke_rounded_rect(cx - 6.5, cy - 5.0, cx + 6.5, cy + 5.0, 1.8, 1.25, color, 255);
+    canvas.stroke_rounded_rect(
+        cx - 6.5,
+        cy - 5.0,
+        cx + 6.5,
+        cy + 5.0,
+        1.8,
+        1.25,
+        color,
+        255,
+    );
     canvas.fill_circle(cx - 2.6, cy - 1.8, 1.3, color, 255);
     canvas.draw_line_aa(cx - 4.8, cy + 3.6, cx - 0.8, cy + 0.2, 1.2, color, 255);
     canvas.draw_line_aa(cx - 0.8, cy + 0.2, cx + 1.6, cy + 2.4, 1.2, color, 255);

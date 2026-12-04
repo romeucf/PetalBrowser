@@ -74,9 +74,8 @@ impl QuickAccessKind {
     const fn pill_width_px(self) -> u32 {
         match self {
             Self::History => 94,
-            Self::Downloads => 112,
+            Self::Downloads | Self::Bookmarks => 112,
             Self::Passwords => 110,
-            Self::Bookmarks => 112,
         }
     }
 }
@@ -339,7 +338,11 @@ impl HomePageLayout {
     ///
     /// Coordinates are relative to `chrome_top` (`0` when painting into the body DIB,
     /// or `chrome_height_logical` when hit-testing client coordinates).
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::similar_names
+    )]
     pub fn compute(
         chrome_width: u32,
         chrome_top: u32,
@@ -418,7 +421,8 @@ impl HomePageLayout {
             0
         };
 
-        let comp_h = clock_h + clock_gap + logo_h + search_block_h + sd_block_h + mv_block_h + qa_block_h;
+        let comp_h =
+            clock_h + clock_gap + logo_h + search_block_h + sd_block_h + mv_block_h + qa_block_h;
         let reserved_bottom = 64_u32;
         let usable_h = view_h.saturating_sub(reserved_bottom);
         let top_pad = if usable_h > comp_h + 48 {
@@ -641,7 +645,12 @@ impl HomePageLayout {
                     let pw = kind.pill_width_px();
                     quick_access.push(QuickAccessSlot {
                         kind,
-                        rect: RectPx::new(px, y, px.saturating_add(pw), y.saturating_add(QUICK_PILL_H_PX)),
+                        rect: RectPx::new(
+                            px,
+                            y,
+                            px.saturating_add(pw),
+                            y.saturating_add(QUICK_PILL_H_PX),
+                        ),
                     });
                     px = px.saturating_add(pw + QUICK_PILL_GAP_PX);
                 }
@@ -649,8 +658,8 @@ impl HomePageLayout {
             } else {
                 // Two centered rows of 2 pills on narrow viewports.
                 for chunk in QuickAccessKind::ALL.chunks(2) {
-                    let row_w: u32 = chunk.iter().map(|k| k.pill_width_px()).sum::<u32>()
-                        + QUICK_PILL_GAP_PX;
+                    let row_w: u32 =
+                        chunk.iter().map(|k| k.pill_width_px()).sum::<u32>() + QUICK_PILL_GAP_PX;
                     let mut px = left.saturating_add(content_w.saturating_sub(row_w) / 2);
                     for &kind in chunk {
                         let pw = kind.pill_width_px();
@@ -681,7 +690,8 @@ impl HomePageLayout {
 
         // Optional viewport-fixed bottom-center non-blocking toast banner.
         let (toast_rect, toast_undo_btn, toast_dismiss_btn) = if has_toast {
-            let tw = if has_toast_undo { 286_u32 } else { 190_u32 }.min(viewport_w.saturating_sub(32));
+            let tw =
+                if has_toast_undo { 286_u32 } else { 190_u32 }.min(viewport_w.saturating_sub(32));
             let th = 40_u32;
             let tx1 = viewport_w.saturating_sub(tw) / 2;
             let ty2 = chrome_top.saturating_add(view_h.saturating_sub(20));
@@ -1003,15 +1013,13 @@ impl HomePageLayout {
     pub fn focus_rect(&self, target: HomeFocusTarget) -> Option<(RectPx, bool)> {
         match target {
             HomeFocusTarget::SearchBox => self.search_rect.map(|r| (r, false)),
-            HomeFocusTarget::PinnedTile(idx) => self
-                .pinned_tiles
-                .get(idx)
-                .map(|s| (s.card_rect, false)),
+            HomeFocusTarget::PinnedTile(idx) => {
+                self.pinned_tiles.get(idx).map(|s| (s.card_rect, false))
+            }
             HomeFocusTarget::AddShortcutTile => self.add_tile_rect.map(|r| (r, false)),
-            HomeFocusTarget::MostVisitedTile(idx) => self
-                .most_visited
-                .get(idx)
-                .map(|s| (s.card_rect, false)),
+            HomeFocusTarget::MostVisitedTile(idx) => {
+                self.most_visited.get(idx).map(|s| (s.card_rect, false))
+            }
             HomeFocusTarget::QuickAccess(kind) => self
                 .quick_access
                 .iter()
@@ -1150,6 +1158,7 @@ fn compute_modal_layout(viewport_w: u32, chrome_top: u32, view_h: u32) -> Shortc
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn compute_drawer_layout(
     viewport_w: u32,
     chrome_top: u32,
@@ -1182,7 +1191,11 @@ fn compute_drawer_layout(
         HomePageHit::ToggleMostVisited,
         HomePageHit::ToggleQuickAccess,
     ];
-    let mut toggles = [(HomePageHit::ToggleSearchBar, RectPx::default(), RectPx::default()); 5];
+    let mut toggles = [(
+        HomePageHit::ToggleSearchBar,
+        RectPx::default(),
+        RectPx::default(),
+    ); 5];
     for (idx, hit) in toggle_hits.into_iter().enumerate() {
         let row = RectPx::new(inner_x1, cy, inner_x2, cy.saturating_add(36));
         let sw = RectPx::new(
@@ -1238,10 +1251,18 @@ fn compute_drawer_layout(
             inner_x2.saturating_sub(clear_w + 8),
             cy.saturating_add(36),
         );
-        let clear = RectPx::new(inner_x2.saturating_sub(clear_w), cy, inner_x2, cy.saturating_add(36));
+        let clear = RectPx::new(
+            inner_x2.saturating_sub(clear_w),
+            cy,
+            inner_x2,
+            cy.saturating_add(36),
+        );
         (pick, Some(clear))
     } else {
-        (RectPx::new(inner_x1, cy, inner_x2, cy.saturating_add(36)), None)
+        (
+            RectPx::new(inner_x1, cy, inner_x2, cy.saturating_add(36)),
+            None,
+        )
     };
     cy = bg_image_pick_rect.y2.saturating_add(14);
 
@@ -1350,17 +1371,25 @@ mod tests {
 
     #[test]
     fn hit_tests_tiles_overlays_and_supports_keyboard_focus_navigation() {
-        let mut prefs = NewTabPrefs::default();
-        prefs.show_most_visited = true;
-        prefs.background = NewTabBackground::CustomImage {
-            path: "C:\\wall.png".to_owned(),
+        let prefs = NewTabPrefs {
+            show_most_visited: true,
+            background: NewTabBackground::CustomImage {
+                path: "C:\\wall.png".to_owned(),
+            },
+            ..Default::default()
         };
         let layout = HomePageLayout::compute(1200, 72, 760, 6, 3, true, true, true, &prefs);
 
         // Tile body vs overflow menu button hit-testing.
         let t0 = layout.pinned_tiles[0];
         assert_eq!(
-            layout.hit_test(t0.card_rect.center_x(), t0.card_rect.center_y(), 72, 0, HomeOverlayKind::None),
+            layout.hit_test(
+                t0.card_rect.center_x(),
+                t0.card_rect.center_y(),
+                72,
+                0,
+                HomeOverlayKind::None
+            ),
             Some(HomePageHit::PinnedTile(0))
         );
         assert_eq!(
@@ -1377,16 +1406,31 @@ mod tests {
         // Most visited Pin & Dismiss hit-testing.
         let mv0 = layout.most_visited[0];
         assert_eq!(
-            layout.hit_test(mv0.pin_btn_rect.center_x(), mv0.pin_btn_rect.center_y(), 72, 0, HomeOverlayKind::None),
+            layout.hit_test(
+                mv0.pin_btn_rect.center_x(),
+                mv0.pin_btn_rect.center_y(),
+                72,
+                0,
+                HomeOverlayKind::None
+            ),
             Some(HomePageHit::PinMostVisited(0))
         );
         assert_eq!(
-            layout.hit_test(mv0.dismiss_btn_rect.center_x(), mv0.dismiss_btn_rect.center_y(), 72, 0, HomeOverlayKind::None),
+            layout.hit_test(
+                mv0.dismiss_btn_rect.center_x(),
+                mv0.dismiss_btn_rect.center_y(),
+                72,
+                0,
+                HomeOverlayKind::None
+            ),
             Some(HomePageHit::DismissMostVisited(0))
         );
 
         // Customize drawer captures backdrop and scrim slider hits.
-        let track = layout.drawer.scrim_track_rect.expect("scrim slider active for custom image");
+        let track = layout
+            .drawer
+            .scrim_track_rect
+            .expect("scrim slider active for custom image");
         assert!(matches!(
             layout.hit_test(track.center_x(), track.center_y(), 72, 0, HomeOverlayKind::CustomizeDrawer),
             Some(HomePageHit::ScrimSlider(p)) if (50..=56).contains(&p)

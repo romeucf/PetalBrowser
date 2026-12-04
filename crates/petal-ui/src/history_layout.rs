@@ -1221,6 +1221,7 @@ impl HistoryPageLayout {
 
     /// Hit-tests `(x, y)` in logical window coordinates against overlays, sticky header controls
     /// and the scrolled timeline below `header_bottom_y`.
+    #[allow(clippy::too_many_lines)]
     pub fn hit_test(
         &self,
         x: u32,
@@ -1380,6 +1381,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compute_for(
         width: u32,
         chrome_top: u32,
@@ -1457,8 +1459,10 @@ mod tests {
         assert_eq!(wide.sections[2].rows.len(), 1);
 
         // Narrow viewport clamps cleanly without overflowing or overlapping.
-        let mut narrow_state = HistoryState::default();
-        narrow_state.query = "rust".to_owned();
+        let narrow_state = HistoryState {
+            query: "rust".to_owned(),
+            ..Default::default()
+        };
         let narrow = compute_for(360, 72, 800, 0, &items, &[], &narrow_state, now_utc, offset);
         assert_eq!(narrow.content_w, 296);
         assert!(narrow.search_clear_btn.is_some());
@@ -1466,6 +1470,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn hit_tests_sticky_header_scrolled_rows_checkbox_menu_delete_and_empty_states() {
         let now_utc = 1_796_234_400_i64;
         let items = vec![
@@ -1474,8 +1479,10 @@ mod tests {
             entry("Yesterday", "https://yesterday.example/c", now_utc - 86_400),
         ];
 
-        let mut state = HistoryState::default();
-        state.query = "example".to_owned();
+        let state = HistoryState {
+            query: "example".to_owned(),
+            ..Default::default()
+        };
         let layout = compute_for(1080, 72, 900, 0, &items, &[], &state, now_utc, 0);
         let clear_btn = layout.clear_btn.expect("clear history visible");
         let search_clear = layout.search_clear_btn.expect("search clear visible");
@@ -1552,8 +1559,10 @@ mod tests {
         );
 
         // Empty search matches exposes Clear filters CTA; empty history without query does not.
-        let mut no_match_state = HistoryState::default();
-        no_match_state.query = "zzz".to_owned();
+        let no_match_state = HistoryState {
+            query: "zzz".to_owned(),
+            ..Default::default()
+        };
         let no_matches = compute_for(1080, 72, 900, 0, &items, &[], &no_match_state, now_utc, 0);
         let reset_btn = no_matches
             .empty_clear_search_btn

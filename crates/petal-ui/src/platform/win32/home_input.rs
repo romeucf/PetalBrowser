@@ -19,8 +19,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::home_view::{
-    ShortcutModalField, TileDragState, active_toast, compute_home_layout,
-    copy_text_to_clipboard, is_plain_new_tab, show_toast,
+    ShortcutModalField, TileDragState, active_toast, compute_home_layout, copy_text_to_clipboard,
+    is_plain_new_tab, show_toast,
 };
 use super::main_menu::{self, SpeedDialMenuAction};
 use super::{
@@ -56,9 +56,8 @@ pub(super) fn sync_home_edits(state: &SharedWindowState, show_bookmarks_bar: boo
 
     // 1. Hero Search Bar child EDIT control.
     if !state.home_search_hwnd.is_null() {
-        let show_search = plain
-            && state.home_overlay == HomeOverlayKind::None
-            && state.ntp_prefs.show_search_bar;
+        let show_search =
+            plain && state.home_overlay == HomeOverlayKind::None && state.ntp_prefs.show_search_bar;
         if show_search
             && let Some(edit_rect) = layout.search_edit_rect
             && edit_rect.y1 >= top_logical.saturating_add(state.home_scroll_y)
@@ -79,7 +78,12 @@ pub(super) fn sync_home_edits(state: &SharedWindowState, show_bookmarks_bar: boo
     let show_modal = plain && state.home_overlay == HomeOverlayKind::ShortcutModal;
     if !state.modal_name_hwnd.is_null() {
         if show_modal {
-            position_and_show_edit(state.modal_name_hwnd, layout.modal.name_edit_rect, dpi, true);
+            position_and_show_edit(
+                state.modal_name_hwnd,
+                layout.modal.name_edit_rect,
+                dpi,
+                true,
+            );
         } else {
             hide_edit(state.modal_name_hwnd);
         }
@@ -312,10 +316,7 @@ pub(super) fn handle_home_page_click(
         HomePageHit::PinnedTileMenu(idx) => {
             if let Some(slot) = layout.pinned_tiles.get(idx) {
                 let anchor_x = slot.menu_btn_rect.x2;
-                let anchor_y = slot
-                    .menu_btn_rect
-                    .y2
-                    .saturating_sub(state.home_scroll_y);
+                let anchor_y = slot.menu_btn_rect.y2.saturating_sub(state.home_scroll_y);
                 ClickAction::SpeedDialMenu(idx, anchor_x, anchor_y)
             } else {
                 ClickAction::None
@@ -425,7 +426,7 @@ pub(super) fn handle_home_page_click(
             push_prefs(hwnd, state);
             ClickAction::None
         }
-        HomePageHit::BgDefaultDark => {
+        HomePageHit::BgDefaultDark | HomePageHit::BgCustomImageClear => {
             state.ntp_prefs.background = NewTabBackground::DefaultDark;
             state.wallpaper_missing = false;
             push_prefs(hwnd, state);
@@ -441,12 +442,6 @@ pub(super) fn handle_home_page_click(
             state.commands.push_back(UiCommand::PickNewTabWallpaper);
             ClickAction::None
         }
-        HomePageHit::BgCustomImageClear => {
-            state.ntp_prefs.background = NewTabBackground::DefaultDark;
-            state.wallpaper_missing = false;
-            push_prefs(hwnd, state);
-            ClickAction::None
-        }
         HomePageHit::ScrimSlider(pct) => {
             state.ntp_prefs.scrim_opacity_pct = pct;
             push_prefs(hwnd, state);
@@ -457,7 +452,9 @@ pub(super) fn handle_home_page_click(
 
 fn push_prefs(hwnd: HWND, state: &mut SharedWindowState) {
     let prefs = state.ntp_prefs.clone();
-    state.commands.push_back(UiCommand::UpdateNewTabPrefs(prefs));
+    state
+        .commands
+        .push_back(UiCommand::UpdateNewTabPrefs(prefs));
     sync_home_edits(state, state.show_bookmarks_bar);
     // SAFETY: `hwnd` is valid on this UI thread.
     unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
@@ -465,6 +462,7 @@ fn push_prefs(hwnd: HWND, state: &mut SharedWindowState) {
 
 /// Handles drag-and-drop Speed Dial tile reordering and Customize scrim slider dragging.
 /// Returns `true` when the message was consumed.
+#[allow(clippy::too_many_lines)]
 pub(super) fn handle_home_drag_message(
     hwnd: HWND,
     state_cell: &RefCell<SharedWindowState>,
@@ -499,7 +497,9 @@ pub(super) fn handle_home_drag_message(
                 state.home_scrim_dragging = true;
                 state.ntp_prefs.scrim_opacity_pct = pct;
                 let prefs = state.ntp_prefs.clone();
-                state.commands.push_back(UiCommand::UpdateNewTabPrefs(prefs));
+                state
+                    .commands
+                    .push_back(UiCommand::UpdateNewTabPrefs(prefs));
                 drop(state);
                 unsafe {
                     SetCapture(hwnd);
@@ -534,7 +534,9 @@ pub(super) fn handle_home_drag_message(
                     if pct != state.ntp_prefs.scrim_opacity_pct {
                         state.ntp_prefs.scrim_opacity_pct = pct;
                         let prefs = state.ntp_prefs.clone();
-                        state.commands.push_back(UiCommand::UpdateNewTabPrefs(prefs));
+                        state
+                            .commands
+                            .push_back(UiCommand::UpdateNewTabPrefs(prefs));
                         drop(state);
                         unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
                     }
@@ -699,8 +701,7 @@ pub(super) fn show_speed_dial_menu(
     };
     // SAFETY: `hwnd` is live on this UI thread.
     unsafe { ClientToScreen(hwnd, &raw mut pt) };
-    let Some(action) =
-        main_menu::track_speed_dial_menu(hwnd, pt, index, &url, can_left, can_right)
+    let Some(action) = main_menu::track_speed_dial_menu(hwnd, pt, index, &url, can_left, can_right)
     else {
         return;
     };

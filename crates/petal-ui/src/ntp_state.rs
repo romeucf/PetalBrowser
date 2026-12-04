@@ -26,13 +26,13 @@ pub const DEFAULT_WALLPAPER_SCRIM_PCT: u8 = 55;
 /// Maximum allowed dark overlay scrim opacity percentage for custom local wallpapers.
 pub const MAX_WALLPAPER_SCRIM_PCT: u8 = 85;
 
-/// SQLite `metadata` key for persisted Speed Dial shortcuts.
+/// `SQLite` `metadata` key for persisted Speed Dial shortcuts.
 pub const META_KEY_NTP_SHORTCUTS: &str = "ntp.shortcuts.v1";
 
-/// SQLite `metadata` key for persisted New Tab customization preferences.
+/// `SQLite` `metadata` key for persisted New Tab customization preferences.
 pub const META_KEY_NTP_PREFS: &str = "ntp.prefs.v1";
 
-/// SQLite `metadata` key for persisted dismissed Most Visited hosts.
+/// `SQLite` `metadata` key for persisted dismissed Most Visited hosts.
 pub const META_KEY_NTP_DISMISSED_SITES: &str = "ntp.dismissed_sites.v1";
 
 /// Persisted user Speed Dial shortcut on the native New Tab page.
@@ -235,7 +235,7 @@ pub struct NewTabState {
 }
 
 impl NewTabState {
-    /// Builds a [`NewTabState`] from persisted SQLite metadata strings (or seeds from
+    /// Builds a [`NewTabState`] from persisted `SQLite` metadata strings (or seeds from
     /// `bookmarks` on first launch when `shortcuts_json` is `None`).
     pub fn load_or_seed(
         shortcuts_json: Option<&str>,
@@ -376,17 +376,17 @@ impl NewTabState {
         self.prefs = next;
     }
 
-    /// Serializes [`Self::shortcuts`] to compact offline JSON for SQLite `metadata`.
+    /// Serializes [`Self::shortcuts`] to compact offline JSON for `SQLite` `metadata`.
     pub fn shortcuts_json(&self) -> String {
         serialize_shortcuts_json(&self.shortcuts)
     }
 
-    /// Serializes [`Self::prefs`] to compact offline JSON for SQLite `metadata`.
+    /// Serializes [`Self::prefs`] to compact offline JSON for `SQLite` `metadata`.
     pub fn prefs_json(&self) -> String {
         serialize_prefs_json(&self.prefs)
     }
 
-    /// Serializes [`Self::dismissed_hosts`] to compact offline JSON for SQLite `metadata`.
+    /// Serializes [`Self::dismissed_hosts`] to compact offline JSON for `SQLite` `metadata`.
     pub fn dismissed_hosts_json(&self) -> String {
         let list: Vec<&str> = self.dismissed_hosts.iter().map(String::as_str).collect();
         serialize_string_array_json(&list)
@@ -422,8 +422,7 @@ pub fn normalize_shortcut_url(raw: &str) -> Result<String, &'static str> {
         }
         return Ok(trimmed.to_owned());
     }
-    if lower.starts_with("petal://") {
-        let rest = &lower["petal://".len()..];
+    if let Some(rest) = lower.strip_prefix("petal://") {
         if matches!(
             rest,
             "home" | "history" | "downloads" | "bookmarks" | "import" | "passwords"
@@ -548,9 +547,9 @@ pub fn compute_most_visited(
                 agg.0 = agg.0.saturating_add(row.visit_count.max(1));
                 if row.visited_at_secs > agg.1 {
                     agg.1 = row.visited_at_secs;
-                    agg.2 = trimmed.to_owned();
+                    trimmed.clone_into(&mut agg.2);
                     if !row.title.trim().is_empty() {
-                        agg.3 = row.title.trim().to_owned();
+                        row.title.trim().clone_into(&mut agg.3);
                     }
                 }
             })
@@ -731,7 +730,8 @@ impl<'a> JsonCursor<'a> {
                     b'r' => out.push('\r'),
                     b't' => out.push('\t'),
                     b'u' => {
-                        let hex = std::str::from_utf8(self.bytes.get(self.pos..self.pos + 4)?).ok()?;
+                        let hex =
+                            std::str::from_utf8(self.bytes.get(self.pos..self.pos + 4)?).ok()?;
                         self.pos += 4;
                         let code = u32::from_str_radix(hex, 16).ok()?;
                         if let Some(c) = char::from_u32(code) {
@@ -926,7 +926,8 @@ pub fn parse_prefs_json(raw: &str) -> Option<NewTabPrefs> {
                 "show_quick_access" => prefs.show_quick_access = cur.parse_bool()?,
                 "scrim_opacity_pct" => {
                     let val = cur.parse_u64()?;
-                    prefs.scrim_opacity_pct = u8::try_from(val.min(100)).unwrap_or(DEFAULT_WALLPAPER_SCRIM_PCT);
+                    prefs.scrim_opacity_pct =
+                        u8::try_from(val.min(100)).unwrap_or(DEFAULT_WALLPAPER_SCRIM_PCT);
                 }
                 "bg_mode" => bg_mode = cur.parse_string()?,
                 "bg_preset" => bg_preset = cur.parse_string()?,
@@ -1038,7 +1039,11 @@ mod tests {
 
         // Enforce 12-tile cap.
         for i in 2..MAX_SPEED_DIAL_TILES {
-            assert!(state.add_shortcut(&format!("Site {i}"), &format!("site{i}.example")).is_ok());
+            assert!(
+                state
+                    .add_shortcut(&format!("Site {i}"), &format!("site{i}.example"))
+                    .is_ok()
+            );
         }
         assert_eq!(state.shortcuts.len(), MAX_SPEED_DIAL_TILES);
         assert!(state.add_shortcut("Overflow", "overflow.example").is_err());

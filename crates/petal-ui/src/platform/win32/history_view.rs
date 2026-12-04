@@ -227,7 +227,7 @@ fn dispatch_effects(state: &mut SharedWindowState, effects: Vec<HistoryEffect>) 
                     state.commands.push_back(UiCommand::OpenUrlInNewTab {
                         url,
                         background: true,
-                    })
+                    });
                 }
                 Disposition::Incognito => {
                     state.commands.push_back(UiCommand::OpenUrlInIncognito(url));
@@ -348,6 +348,7 @@ fn apply_action(
 }
 
 /// Handles a primary pointer click inside the native History page and queues [`UiCommand`]s.
+#[allow(clippy::too_many_lines)]
 pub(super) fn handle_history_page_click(
     hwnd: HWND,
     state: &mut SharedWindowState,
@@ -364,10 +365,10 @@ pub(super) fn handle_history_page_click(
     match hit {
         HistoryPageHit::Inert => ClickAction::None,
         HistoryPageHit::ClearHistory => {
-            if !state.history.is_empty() {
-                apply_action(hwnd, state, chrome_top, HistoryAction::OpenClearDialog)
-            } else {
+            if state.history.is_empty() {
                 ClickAction::None
+            } else {
+                apply_action(hwnd, state, chrome_top, HistoryAction::OpenClearDialog)
             }
         }
         HistoryPageHit::ClearSearch => {
@@ -558,32 +559,30 @@ pub(super) fn handle_history_right_click(
 ) -> bool {
     let layout = compute_history_layout(state, chrome_top);
     let hit = layout.hit_test(x, y, chrome_top, state.history_scroll_y);
-    match hit {
-        Some(
-            HistoryPageHit::Entry(idx)
-            | HistoryPageHit::Checkbox(idx)
-            | HistoryPageHit::MenuBtn(idx)
-            | HistoryPageHit::DeleteEntry(idx)
-            | HistoryPageHit::RunToggle(idx),
-        ) => {
-            if let Some(url) = state.history.get(idx).map(|it| it.url.clone()) {
-                let _ = apply_action(
-                    hwnd,
-                    state,
-                    chrome_top,
-                    HistoryAction::OpenMenu { url, x, y },
-                );
-                return true;
-            }
-            false
+    if let Some(
+        HistoryPageHit::Entry(idx)
+        | HistoryPageHit::Checkbox(idx)
+        | HistoryPageHit::MenuBtn(idx)
+        | HistoryPageHit::DeleteEntry(idx)
+        | HistoryPageHit::RunToggle(idx),
+    ) = hit
+    {
+        if let Some(url) = state.history.get(idx).map(|it| it.url.clone()) {
+            let _ = apply_action(
+                hwnd,
+                state,
+                chrome_top,
+                HistoryAction::OpenMenu { url, x, y },
+            );
+            return true;
         }
-        _ => {
-            if state.history_state.menu.is_some() {
-                let _ = apply_action(hwnd, state, chrome_top, HistoryAction::CloseMenu);
-                return true;
-            }
-            false
+        false
+    } else {
+        if state.history_state.menu.is_some() {
+            let _ = apply_action(hwnd, state, chrome_top, HistoryAction::CloseMenu);
+            return true;
         }
+        false
     }
 }
 
@@ -1855,6 +1854,7 @@ fn paint_sticky_header_shapes(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn paint_sticky_header_texts(
     dc: HDC,
     state: &SharedWindowState,
@@ -2054,6 +2054,7 @@ fn paint_menu_shapes(canvas: &mut PixelCanvas<'_>, state: &SharedWindowState, me
 }
 
 #[allow(clippy::cast_precision_loss)]
+#[allow(clippy::too_many_lines)]
 fn paint_dialog_shapes(
     canvas: &mut PixelCanvas<'_>,
     state: &SharedWindowState,

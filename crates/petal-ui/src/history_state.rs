@@ -89,6 +89,7 @@ pub enum DateFilter {
 
 impl DateFilter {
     /// Next value when cycling the filter chip.
+    #[must_use]
     pub const fn next(self) -> Self {
         match self {
             Self::All => Self::Today,
@@ -133,6 +134,7 @@ pub enum SortOrder {
 
 impl SortOrder {
     /// Next value when cycling the sort chip.
+    #[must_use]
     pub const fn next(self) -> Self {
         match self {
             Self::MostRecent => Self::MostVisited,
@@ -240,7 +242,7 @@ impl DeleteSpec {
     /// Whether `item` is removed by this spec.
     pub fn matches(&self, item: &HistoryViewItem) -> bool {
         match self {
-            Self::Urls(urls) => urls.iter().any(|u| *u == item.url),
+            Self::Urls(urls) => urls.contains(&item.url),
             Self::Since { start_secs } => item.visited_at_secs >= *start_secs,
             Self::Host(host) => site_of(&item.url) == *host,
             Self::All => true,
