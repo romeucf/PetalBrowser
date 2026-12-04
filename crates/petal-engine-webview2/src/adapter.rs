@@ -35,7 +35,7 @@ use webview2_com::{
         ICoreWebView2_8, ICoreWebView2_11, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_28,
         ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2Environment,
         ICoreWebView2Environment8, ICoreWebView2Environment9, ICoreWebView2Environment10,
-        ICoreWebView2Environment15,
+        ICoreWebView2Environment15, ICoreWebView2NavigationStartingEventArgs,
     },
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, SourceChangedEventHandler, WebMessageReceivedEventHandler,
@@ -367,6 +367,7 @@ struct View {
     scroll: Rc<Cell<u32>>,
     low: Cell<bool>,
     internal_html: Rc<Cell<bool>>,
+    pending_internal_navigation: Rc<Cell<bool>>,
     pending_swipe_entrance: Rc<Cell<Option<bool>>>,
     controller: ICoreWebView2Controller,
     web: ICoreWebView2,
@@ -636,6 +637,7 @@ impl WebView2EngineAdapter {
             scroll: Rc::default(),
             low: Cell::new(false),
             internal_html: Rc::new(Cell::new(false)),
+            pending_internal_navigation: Rc::new(Cell::new(false)),
             pending_swipe_entrance: Rc::new(Cell::new(None)),
         };
         let active = self.tab(id)?.state.lifecycle == TabLifecycleState::Active;
@@ -687,17 +689,13 @@ impl WebView2EngineAdapter {
             let inbox = self.events.clone();
             let routes = v.filters.clone();
             let internal = v.internal_html.clone();
+            let pending_internal_navigation = v.pending_internal_navigation.clone();
             v.web.add_NavigationStarting(
                 &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
                     if internal.get()
                         && let Some(args) = args.as_ref()
                     {
-                        let mut uri = PWSTR::null();
-                        args.Uri(&raw mut uri)?;
-                        if take_pwstr(uri) != "about:blank" {
-                            args.SetCancel(true)?;
-                        }
-                        return Ok(());
+                        return Self::guard_internal_navigation(args, &pending_internal_navigation);
                     }
                     if let (Some(web), Some(args)) =
                         (sender.filter(|_| routes.borrow().has_policy()), args)
@@ -757,6 +755,21 @@ impl WebView2EngineAdapter {
             self.bind_audio(id, v)?;
             self.bind_favicon(id, v)?;
             self.bind_shortcuts(id, v, &mut token)?;
+        }
+        Ok(())
+    }
+    fn guard_internal_navigation(
+        args: &ICoreWebView2NavigationStartingEventArgs,
+        pending: &Cell<bool>,
+    ) -> windows::core::Result<()> {
+        let mut uri = PWSTR::null();
+        // SAFETY: The callback owns args and the out pointer is valid for this call.
+        unsafe { args.Uri(&raw mut uri) }?;
+        let uri = take_pwstr(uri);
+        // NavigateToString starts with a data URI even though script sees about:blank.
+        let app_load = pending.replace(false);
+        if uri != "about:blank" && !(app_load && uri.starts_with("data:text/html")) {
+            unsafe { args.SetCancel(true) }?;
         }
         Ok(())
     }
@@ -1306,7 +1319,12 @@ impl WebView2EngineAdapter {
         }
         let view = self.view(id)?;
         view.internal_html.set(true);
-        unsafe { view.web.NavigateToString(&HSTRING::from(html)) }.map_err(error)?;
+        view.pending_internal_navigation.set(true);
+        if let Err(err) = unsafe { view.web.NavigateToString(&HSTRING::from(html)) } {
+            view.pending_internal_navigation.set(false);
+            view.internal_html.set(false);
+            return Err(error(err));
+        }
         self.size_view(id, view)?;
         Ok(())
     }
@@ -1538,6 +1556,7 @@ impl EngineAdapter for WebView2EngineAdapter {
             }
             let view = self.view(id)?;
             view.internal_html.set(false);
+            view.pending_internal_navigation.set(false);
             unsafe { view.web.Navigate(&HSTRING::from(url)) }.map_err(error)?;
         } else {
             let tab = self.tabs.get_mut(&id).ok_or(EngineError::TabNotFound(id))?;
@@ -1888,6 +1907,50 @@ impl EngineAdapter for WebView2EngineAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires installed Evergreen and an interactive Windows session"]
+    fn evergreen_internal_html_loads_and_sends_ready() {
+        use std::time::{Duration, Instant};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let parent = test_window();
+        let mut engine =
+            WebView2EngineAdapter::new(parent.0 as isize, folder.path().into(), |_| false).unwrap();
+        let id = engine
+            .create_tab(CreateTabRequest::normal(
+                NavigationTarget::NativeImportPasswords,
+            ))
+            .unwrap();
+        engine
+            .load_internal_html(id, "<h1>Saved Passwords</h1><script>window.chrome.webview.postMessage({type:'ready'});</script>")
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut events = Vec::new();
+        while Instant::now() < deadline {
+            let mut msg = MSG::default();
+            unsafe {
+                while PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&raw const msg);
+                    DispatchMessageW(&raw const msg);
+                }
+            }
+            events.extend(engine.drain_events());
+            if events.iter().any(|event| matches!(event, PageEvent::WebMessage(tab, json) if *tab == id && json == r#"{"type":"ready"}"#))
+                || events.iter().any(|event| matches!(event, PageEvent::Finished(tab, false) if *tab == id))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        engine.shutdown().unwrap();
+        unsafe { DestroyWindow(parent) }.unwrap();
+        assert!(events.iter().any(|event| matches!(event, PageEvent::WebMessage(tab, json) if *tab == id && json == r#"{"type":"ready"}"#)), "{events:?}");
+    }
+
     fn test_window() -> HWND {
         use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WINDOW_EX_STYLE, WS_POPUP};
         unsafe {

@@ -40,64 +40,57 @@ const VK_OEM_2: u16 = 0x00BF; // `/` key
 const EM_SETSEL: u32 = 0x00B1;
 const DRAG_THRESHOLD_PX: u32 = 6;
 
-/// Synchronizes visibility and DPI-scaled position of all New Tab child `EDIT` controls
-/// (`home_search_hwnd`, `modal_name_hwnd`, `modal_url_hwnd`).
-pub(super) fn sync_home_edits(state: &SharedWindowState, show_bookmarks_bar: bool) {
-    let top_logical = if state.is_fullscreen {
-        0
-    } else if show_bookmarks_bar {
-        CHROME_WITH_BOOKMARKS_HEIGHT_PX
-    } else {
-        CHROME_STRIP_HEIGHT_PX
+/// Synchronizes the New Tab editors without holding window state across Win32 callbacks.
+pub(super) fn sync_home_edits(state_cell: &RefCell<SharedWindowState>) {
+    let (edits, dpi) = {
+        let state = state_cell.borrow();
+        let mut edits = [
+            (state.home_search_hwnd, None),
+            (state.modal_name_hwnd, None),
+            (state.modal_url_hwnd, None),
+        ];
+        if is_plain_new_tab(&state) && !state.is_fullscreen {
+            let top_logical = if state.show_bookmarks_bar {
+                CHROME_WITH_BOOKMARKS_HEIGHT_PX
+            } else {
+                CHROME_STRIP_HEIGHT_PX
+            };
+            let layout = compute_home_layout(&state, top_logical);
+            match state.home_overlay {
+                HomeOverlayKind::None if state.ntp_prefs.show_search_bar => {
+                    if let Some(rect) = layout.search_edit_rect
+                        && rect.y1 >= top_logical.saturating_add(state.home_scroll_y)
+                    {
+                        edits[0].1 = Some(RectPx::new(
+                            rect.x1,
+                            rect.y1.saturating_sub(state.home_scroll_y),
+                            rect.x2,
+                            rect.y2.saturating_sub(state.home_scroll_y),
+                        ));
+                    }
+                }
+                HomeOverlayKind::ShortcutModal => {
+                    edits[1].1 = Some(layout.modal.name_edit_rect);
+                    edits[2].1 = Some(layout.modal.url_edit_rect);
+                }
+                _ => {}
+            }
+        }
+        (edits, state.chrome_scale_dpi)
     };
-    let dpi = state.chrome_scale_dpi;
-    let plain = is_plain_new_tab(state) && !state.is_fullscreen;
-    let layout = compute_home_layout(state, top_logical);
 
-    // 1. Hero Search Bar child EDIT control.
-    if !state.home_search_hwnd.is_null() {
-        let show_search =
-            plain && state.home_overlay == HomeOverlayKind::None && state.ntp_prefs.show_search_bar;
-        if show_search
-            && let Some(edit_rect) = layout.search_edit_rect
-            && edit_rect.y1 >= top_logical.saturating_add(state.home_scroll_y)
-        {
-            let shifted = RectPx::new(
-                edit_rect.x1,
-                edit_rect.y1.saturating_sub(state.home_scroll_y),
-                edit_rect.x2,
-                edit_rect.y2.saturating_sub(state.home_scroll_y),
-            );
-            position_and_show_edit(state.home_search_hwnd, shifted, dpi, true);
+    // Moving or hiding a focused EDIT can send parent messages synchronously.
+    for (edit, rect) in edits.into_iter().filter(|(edit, _)| !edit.is_null()) {
+        if let Some(rect) = rect {
+            position_and_show_edit(edit, rect, dpi);
         } else {
-            hide_edit(state.home_search_hwnd);
-        }
-    }
-
-    // 2. Add/Edit Shortcut Modal child EDIT controls.
-    let show_modal = plain && state.home_overlay == HomeOverlayKind::ShortcutModal;
-    if !state.modal_name_hwnd.is_null() {
-        if show_modal {
-            position_and_show_edit(
-                state.modal_name_hwnd,
-                layout.modal.name_edit_rect,
-                dpi,
-                true,
-            );
-        } else {
-            hide_edit(state.modal_name_hwnd);
-        }
-    }
-    if !state.modal_url_hwnd.is_null() {
-        if show_modal {
-            position_and_show_edit(state.modal_url_hwnd, layout.modal.url_edit_rect, dpi, true);
-        } else {
-            hide_edit(state.modal_url_hwnd);
+            // SAFETY: The editor belongs to the parent window on this UI thread.
+            unsafe { ShowWindow(edit, SW_HIDE) };
         }
     }
 }
 
-fn position_and_show_edit(edit: HWND, rect: RectPx, dpi: u32, visible: bool) {
+fn position_and_show_edit(edit: HWND, rect: RectPx, dpi: u32) {
     let x1 = scale_px_for_dpi(rect.x1, dpi);
     let y1 = scale_px_for_dpi(rect.y1, dpi);
     let x2 = scale_px_for_dpi(rect.x2, dpi);
@@ -108,20 +101,20 @@ fn position_and_show_edit(edit: HWND, rect: RectPx, dpi: u32, visible: bool) {
         to_i32(x2.saturating_sub(x1)),
         to_i32(y2.saturating_sub(y1)),
     ) {
-        // SAFETY: `edit` is an owned child EDIT control on this UI thread.
+        // SAFETY: The editor belongs to the parent window on this UI thread.
         unsafe {
             MoveWindow(edit, x, y, w.max(40), h.max(18), 1);
-            ShowWindow(edit, if visible { SW_SHOW } else { SW_HIDE });
+            ShowWindow(edit, SW_SHOW);
         }
     }
 }
 
-fn hide_edit(edit: HWND) {
+pub(super) fn clear_home_search(state_cell: &RefCell<SharedWindowState>, edit: HWND) {
     if !edit.is_null() {
-        // SAFETY: `edit` is an owned child EDIT control on this UI thread.
-        unsafe {
-            ShowWindow(edit, SW_HIDE);
-        }
+        state_cell.borrow_mut().home_search_programmatic = true;
+        // SAFETY: The child EDIT belongs to this thread, and EN_CHANGE can borrow window state.
+        unsafe { SetWindowTextW(edit, [0_u16].as_ptr()) };
+        state_cell.borrow_mut().home_search_programmatic = false;
     }
 }
 
@@ -173,9 +166,9 @@ pub(super) fn open_shortcut_modal(
             .and_then(|i| st.pinned_tiles.get(i))
             .map(|t| (t.title.clone(), t.url.clone()))
             .unwrap_or_default();
-        sync_home_edits(&st, st.show_bookmarks_bar);
         (st.modal_name_hwnd, st.modal_url_hwnd, title, url)
     };
+    sync_home_edits(state_cell);
     // SAFETY: Modal child EDIT controls belong to this UI thread; borrow is released.
     unsafe {
         if !name_edit.is_null() {
@@ -202,8 +195,8 @@ pub(super) fn close_overlay(hwnd: HWND, state_cell: &RefCell<SharedWindowState>)
         st.home_overlay = HomeOverlayKind::None;
         st.shortcut_modal.error = None;
         st.home_scrim_dragging = false;
-        sync_home_edits(&st, st.show_bookmarks_bar);
     }
+    sync_home_edits(state_cell);
     // SAFETY: Returning focus to parent window after borrow drop.
     unsafe {
         SetFocus(hwnd);
@@ -241,8 +234,8 @@ pub(super) fn submit_shortcut_modal(hwnd: HWND, state_cell: &RefCell<SharedWindo
                 st.commands.push_back(cmd);
                 st.home_overlay = HomeOverlayKind::None;
                 st.shortcut_modal.error = None;
-                sync_home_edits(&st, st.show_bookmarks_bar);
             }
+            sync_home_edits(state_cell);
             // SAFETY: Borrow released before SetFocus / InvalidateRect.
             unsafe {
                 SetFocus(hwnd);
@@ -370,9 +363,7 @@ pub(super) fn handle_home_page_click(
             } else {
                 HomeOverlayKind::CustomizeDrawer
             };
-            sync_home_edits(state, state.show_bookmarks_bar);
-            unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
-            ClickAction::None
+            ClickAction::SyncHomeEdits
         }
         HomePageHit::ToastUndo => {
             state.home_toast = None;
@@ -403,40 +394,33 @@ pub(super) fn handle_home_page_click(
         HomePageHit::DrawerBackdrop | HomePageHit::DrawerClose => ClickAction::CloseHomeOverlay,
         HomePageHit::ToggleClockGreeting => {
             state.ntp_prefs.show_clock_greeting = !state.ntp_prefs.show_clock_greeting;
-            push_prefs(hwnd, state);
-            ClickAction::None
+            push_prefs(state)
         }
         HomePageHit::ToggleSearchBar => {
             state.ntp_prefs.show_search_bar = !state.ntp_prefs.show_search_bar;
-            push_prefs(hwnd, state);
-            ClickAction::None
+            push_prefs(state)
         }
         HomePageHit::TogglePinnedShortcuts => {
             state.ntp_prefs.show_pinned_shortcuts = !state.ntp_prefs.show_pinned_shortcuts;
-            push_prefs(hwnd, state);
-            ClickAction::None
+            push_prefs(state)
         }
         HomePageHit::ToggleMostVisited => {
             state.ntp_prefs.show_most_visited = !state.ntp_prefs.show_most_visited;
-            push_prefs(hwnd, state);
-            ClickAction::None
+            push_prefs(state)
         }
         HomePageHit::ToggleQuickAccess => {
             state.ntp_prefs.show_quick_access = !state.ntp_prefs.show_quick_access;
-            push_prefs(hwnd, state);
-            ClickAction::None
+            push_prefs(state)
         }
         HomePageHit::BgDefaultDark | HomePageHit::BgCustomImageClear => {
             state.ntp_prefs.background = NewTabBackground::DefaultDark;
             state.wallpaper_missing = false;
-            push_prefs(hwnd, state);
-            ClickAction::None
+            push_prefs(state)
         }
         HomePageHit::BgAmbient(preset) => {
             state.ntp_prefs.background = NewTabBackground::Ambient(preset);
             state.wallpaper_missing = false;
-            push_prefs(hwnd, state);
-            ClickAction::None
+            push_prefs(state)
         }
         HomePageHit::BgCustomImagePick => {
             state.commands.push_back(UiCommand::PickNewTabWallpaper);
@@ -444,20 +428,17 @@ pub(super) fn handle_home_page_click(
         }
         HomePageHit::ScrimSlider(pct) => {
             state.ntp_prefs.scrim_opacity_pct = pct;
-            push_prefs(hwnd, state);
-            ClickAction::None
+            push_prefs(state)
         }
     }
 }
 
-fn push_prefs(hwnd: HWND, state: &mut SharedWindowState) {
+fn push_prefs(state: &mut SharedWindowState) -> ClickAction {
     let prefs = state.ntp_prefs.clone();
     state
         .commands
         .push_back(UiCommand::UpdateNewTabPrefs(prefs));
-    sync_home_edits(state, state.show_bookmarks_bar);
-    // SAFETY: `hwnd` is valid on this UI thread.
-    unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+    ClickAction::SyncHomeEdits
 }
 
 /// Handles drag-and-drop Speed Dial tile reordering and Customize scrim slider dragging.
@@ -723,6 +704,12 @@ fn execute_speed_dial_menu_action(
                     background: false,
                 });
         }
+        SpeedDialMenuAction::OpenInNewWindow(urls) => {
+            state_cell
+                .borrow_mut()
+                .commands
+                .push_back(UiCommand::NewWindowWithUrls(urls));
+        }
         SpeedDialMenuAction::OpenInPrivateTab(url) => {
             state_cell
                 .borrow_mut()
@@ -944,10 +931,8 @@ pub(super) fn handle_home_keydown(
                 state_cell.borrow_mut().commands.push_back(cmd);
             }
             HomeFocusTarget::CustomizeButton => {
-                let mut st = state_cell.borrow_mut();
-                st.home_overlay = HomeOverlayKind::CustomizeDrawer;
-                sync_home_edits(&st, st.show_bookmarks_bar);
-                drop(st);
+                state_cell.borrow_mut().home_overlay = HomeOverlayKind::CustomizeDrawer;
+                sync_home_edits(state_cell);
                 unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
             }
         }

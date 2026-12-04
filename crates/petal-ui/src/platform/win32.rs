@@ -1503,10 +1503,7 @@ impl Win32ChromeWindow {
                 }
             }
         }
-        {
-            let state = self.state.borrow();
-            home_input::sync_home_edits(&state, show_bookmarks_bar);
-        }
+        home_input::sync_home_edits(&self.state);
     }
 
     fn sync_client_dimensions_from_hwnd(&mut self) -> Result<(), UiError> {
@@ -1630,8 +1627,9 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
             .iter()
             .find(|t| t.is_active)
             .is_some_and(|t| t.title.starts_with("Private · "));
-        let events = {
+        let (events, search_to_clear) = {
             let mut state = self.state.borrow_mut();
+            let mut search_to_clear = ptr::null_mut();
             let now = Instant::now();
             let SharedWindowState {
                 last_layout,
@@ -1696,11 +1694,7 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
                         .clone_from(&model.native_home.search_query);
                 } else if !was_plain_home || prev_tab != active_tab {
                     state.native_home_search.clear();
-                    state.home_search_programmatic = true;
-                    unsafe {
-                        SetWindowTextW(state.home_search_hwnd, to_wide_null("").as_ptr());
-                    }
-                    state.home_search_programmatic = false;
+                    search_to_clear = state.home_search_hwnd;
                 }
                 let chrome_top = if state.is_fullscreen {
                     0
@@ -1823,8 +1817,9 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
                 active_tab.is_some() && !model.showing_native_home,
             );
             state.paint_strip_to_dib(model, &layout);
-            state.sync_accessibility()
+            (state.sync_accessibility(), search_to_clear)
         };
+        home_input::clear_home_search(&self.state, search_to_clear);
         raise(events);
 
         self.last_show_bookmarks_bar = model.show_bookmarks_bar;
@@ -2696,6 +2691,7 @@ enum ClickAction {
     FocusEdit(HWND),
     ClearHistorySearch(HWND),
     ClearHomeSearch(HWND),
+    SyncHomeEdits,
     SpeedDialMenu(usize, u32, u32),
     OpenShortcutModal(Option<usize>),
     SubmitShortcutModal,
@@ -2822,6 +2818,7 @@ fn queue_click(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, x: u32, y: u
                 && state.native_home_show_history
                 && !state.is_fullscreen
                 && state.history_state.dialog.is_none();
+            drop(state);
             if !edit.is_null() {
                 // SAFETY: `edit` is the owned history search child HWND on this UI thread.
                 unsafe {
@@ -2876,18 +2873,16 @@ fn queue_click(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, x: u32, y: u
             }
         }
         ClickAction::ClearHomeSearch(edit) => {
-            {
-                let mut st = state_cell.borrow_mut();
-                st.home_search_programmatic = true;
-                home_input::sync_home_edits(&st, st.show_bookmarks_bar);
-            }
+            home_input::clear_home_search(state_cell, edit);
+            home_input::sync_home_edits(state_cell);
             if !edit.is_null() {
-                unsafe {
-                    SetWindowTextW(edit, to_wide_null("").as_ptr());
-                    SetFocus(edit);
-                }
+                // SAFETY: `edit` is the owned Home search control on this thread.
+                unsafe { SetFocus(edit) };
             }
-            state_cell.borrow_mut().home_search_programmatic = false;
+            unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+        }
+        ClickAction::SyncHomeEdits => {
+            home_input::sync_home_edits(state_cell);
             unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
         }
         ClickAction::SpeedDialMenu(idx, lx, ly) => {
@@ -3137,6 +3132,40 @@ fn update_native_surface_hover(state: &mut SharedWindowState, x: u32, y: u32) ->
     }
 
     import_changed || history_changed || list_changed || home_changed
+}
+
+fn set_home_shortcut_cursor(hwnd: HWND, state: &SharedWindowState) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, IDC_HAND, SetCursor};
+
+    if !home_view::is_plain_new_tab(state) || state.is_fullscreen {
+        return false;
+    }
+    let mut point = POINT { x: 0, y: 0 };
+    // SAFETY: The point is writable and hwnd owns the client coordinates.
+    if unsafe { GetCursorPos(&raw mut point) == 0 || ScreenToClient(hwnd, &raw mut point) == 0 } {
+        return false;
+    }
+    let (Ok(x), Ok(y)) = (u32::try_from(point.x), u32::try_from(point.y)) else {
+        return false;
+    };
+    let hit = home_view::hit_test_home_page(
+        state,
+        chrome_logical_px(x, state.chrome_scale_dpi),
+        chrome_logical_px(y, state.chrome_scale_dpi),
+        state.strip_height_px,
+    );
+    if !matches!(
+        hit,
+        Some(
+            crate::home_layout::HomePageHit::PinnedTile(_)
+                | crate::home_layout::HomePageHit::PinnedTileMenu(_)
+        )
+    ) {
+        return false;
+    }
+    // SAFETY: IDC_HAND is a shared Windows cursor resource.
+    unsafe { SetCursor(LoadCursorW(ptr::null_mut(), IDC_HAND)) };
+    true
 }
 
 unsafe fn handle_wm_mousemove(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, lparam: LPARAM) {
@@ -3658,6 +3687,7 @@ unsafe fn handle_wm_command(
 ) {
     let notify_code = u32::try_from((wparam >> 16) & 0xFFFF).unwrap_or(0);
     let ctrl_hwnd = lparam as HWND;
+    let mut resize_home_search = false;
     let changed = {
         let mut state = state_cell.borrow_mut();
         if !ctrl_hwnd.is_null() && ctrl_hwnd == state.omnibox_hwnd {
@@ -3753,9 +3783,7 @@ unsafe fn handle_wm_command(
                     let was_non_empty = !state.native_home_search.is_empty();
                     let is_non_empty = !query.is_empty();
                     state.native_home_search.clone_from(&query);
-                    if was_non_empty != is_non_empty {
-                        home_input::sync_home_edits(&state, state.show_bookmarks_bar);
-                    }
+                    resize_home_search = was_non_empty != is_non_empty;
                     state
                         .commands
                         .push_back(UiCommand::HomeSearchInputChanged { query });
@@ -3782,6 +3810,9 @@ unsafe fn handle_wm_command(
             false
         }
     };
+    if resize_home_search {
+        home_input::sync_home_edits(state_cell);
+    }
     if changed {
         // SAFETY: `hwnd` is live on this thread.
         unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
@@ -4235,6 +4266,20 @@ unsafe extern "system" fn wnd_proc(
             let state = unsafe { (*state_ptr).borrow() };
             hit_test_nc(hwnd, &state, sx, sy)
         }
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_SETCURSOR
+            if !state_ptr.is_null()
+                && wparam as HWND == hwnd
+                && (lparam & 0xFFFF) == ht_lresult(HTCLIENT) =>
+        {
+            // SAFETY: state_ptr is valid on the UI thread.
+            let handled = unsafe { (*state_ptr).try_borrow() }
+                .is_ok_and(|state| set_home_shortcut_cursor(hwnd, &state));
+            if handled {
+                1
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
         WM_CTLCOLOREDIT if !state_ptr.is_null() => {
             let edit_hwnd = lparam as HWND;
             let hdc = wparam as HDC;
@@ -4286,6 +4331,7 @@ unsafe extern "system" fn wnd_proc(
             // WM_MOUSEWHEEL: scroll the active native page.
             #[allow(clippy::cast_possible_wrap)]
             let delta = i32::from(u16::try_from((wparam >> 16) & 0xFFFF).unwrap_or(0) as i16);
+            let mut home_scrolled = false;
             let scrolled = {
                 let mut state = unsafe { (*state_ptr).borrow_mut() };
                 let step = (delta.abs() / 3).max(36).unsigned_abs();
@@ -4360,13 +4406,17 @@ unsafe extern "system" fn wnd_proc(
                         false
                     } else {
                         state.home_scroll_y = next;
-                        home_input::sync_home_edits(&state, state.show_bookmarks_bar);
+                        home_scrolled = true;
                         true
                     }
                 } else {
                     false
                 }
             };
+            if home_scrolled {
+                // SAFETY: `state_ptr` is live on this UI thread; the mutable borrow above is released.
+                home_input::sync_home_edits(unsafe { &*state_ptr });
+            }
             if scrolled {
                 unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
             }

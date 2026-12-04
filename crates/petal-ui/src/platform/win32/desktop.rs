@@ -113,27 +113,31 @@ unsafe fn create_child_edit(parent: HWND, spec: &ChildEditSpec<'_>) -> Result<HW
         )
     };
     if edit.is_null() {
-        return Err(UiError::WindowCreationFailed(
-            std::io::Error::last_os_error().to_string(),
-        ));
+        return Err(UiError::WindowCreationFailed(format!(
+            "CreateWindowExW failed for the {:?} editor ({})",
+            spec.cue,
+            std::io::Error::last_os_error()
+        )));
     }
     if !spec.font.is_null() {
         unsafe { SendMessageW(edit, WM_SETFONT, spec.font as usize, 1) };
     }
     let cue_wide = wide(spec.cue);
     unsafe { SendMessageW(edit, EM_SETCUEBANNER, 1, cue_wide.as_ptr() as isize) };
-    if unsafe {
-        SetWindowSubclass(
-            edit,
-            spec.subclass_proc,
-            spec.subclass_id,
-            spec.subclass_data,
-        )
-    } == 0
+    if spec.subclass_proc.is_some()
+        && unsafe {
+            SetWindowSubclass(
+                edit,
+                spec.subclass_proc,
+                spec.subclass_id,
+                spec.subclass_data,
+            )
+        } == 0
     {
-        return Err(UiError::WindowCreationFailed(
-            std::io::Error::last_os_error().to_string(),
-        ));
+        return Err(UiError::WindowCreationFailed(format!(
+            "SetWindowSubclass failed for the {:?} editor",
+            spec.cue
+        )));
     }
     Ok(edit)
 }
@@ -162,13 +166,17 @@ pub struct DesktopChrome {
 }
 impl DesktopChrome {
     /// Creates the frameless window and its borderless dark omnibox editor on the current thread.
-    #[allow(clippy::too_many_lines)]
     pub fn open() -> Result<Self, UiError> {
+        Self::open_window(true)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn open_window(visible: bool) -> Result<Self, UiError> {
         let window = Win32ChromeWindow::new_with_chrome_scale(
             "Petal Browser",
             1100,
             760,
-            true,
+            visible,
             DESKTOP_CHROME_SCALE_DPI,
         )?;
         let font = {
@@ -1072,7 +1080,281 @@ fn queue_shortcut(state: &Weak<RefCell<SharedWindowState>>, hwnd: HWND, key: u16
 
 #[cfg(test)]
 mod tests {
-    use super::inline_suffix;
+    use super::{
+        DesktopChrome, NativeWindowChrome, SetWindowTextW, inline_suffix, read_edit_text, wide,
+    };
+    use crate::ChromeViewModel;
+
+    #[test]
+    fn shortcut_dialog_editors_align_with_painted_fields() {
+        let mut desktop = DesktopChrome::open_window(false).expect("create desktop chrome");
+        let mut model = ChromeViewModel {
+            showing_native_home: true,
+            ..Default::default()
+        };
+        for (width, height, bookmarks_bar) in [(1100, 760, false), (920, 600, true)] {
+            desktop
+                .window
+                .set_viewport_size(width, height)
+                .expect("resize desktop");
+            model.show_bookmarks_bar = bookmarks_bar;
+            desktop.window.render(&model).expect("render Home");
+
+            let scale = |value| {
+                super::to_i32(super::scale_px_for_dpi(
+                    value,
+                    super::DESKTOP_CHROME_SCALE_DPI,
+                ))
+                .expect("physical coordinates")
+            };
+            let chrome_top = model.chrome_height_px();
+            if !bookmarks_bar {
+                let add_tile =
+                    super::compute_home_layout(&desktop.window.state.borrow(), chrome_top)
+                        .add_tile_rect
+                        .expect("add shortcut tile");
+                super::super::queue_click(
+                    desktop.window.hwnd,
+                    &desktop.window.state,
+                    scale(add_tile.center_x()).unsigned_abs(),
+                    scale(add_tile.center_y()).unsigned_abs(),
+                );
+            }
+            let dialog =
+                super::compute_home_layout(&desktop.window.state.borrow(), chrome_top).modal;
+            for (hwnd, edit) in [
+                (desktop.modal_name_edit, dialog.name_edit_rect),
+                (desktop.modal_url_edit, dialog.url_edit_rect),
+            ] {
+                assert_eq!(
+                    editor_client_bounds(desktop.window.hwnd, hwnd),
+                    [
+                        scale(edit.x1),
+                        scale(edit.y1),
+                        scale(edit.x2),
+                        scale(edit.y2)
+                    ],
+                );
+            }
+            assert_painted_modal_fields(&desktop, dialog, scale, width, height, chrome_top);
+        }
+    }
+
+    #[test]
+    fn shortcut_dialog_adds_and_edits_from_the_native_fields() {
+        use super::{SendMessageW, WM_KEYDOWN};
+        use crate::{BookmarkTile, UiCommand};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
+
+        let mut desktop = DesktopChrome::open_window(false).expect("create desktop chrome");
+        let mut model = ChromeViewModel {
+            showing_native_home: true,
+            ..Default::default()
+        };
+        desktop.window.render(&model).expect("render Home");
+        super::super::home_input::open_shortcut_modal(
+            desktop.window.hwnd,
+            &desktop.window.state,
+            None,
+        );
+        desktop.window.drain_commands();
+        // SAFETY: These child HWNDs and the strings belong to this test thread.
+        unsafe {
+            assert_ne!(
+                SetWindowTextW(desktop.modal_name_edit, wide("Local docs").as_ptr()),
+                0
+            );
+            assert_ne!(
+                SetWindowTextW(
+                    desktop.modal_url_edit,
+                    wide("https://example.invalid").as_ptr()
+                ),
+                0
+            );
+            SendMessageW(
+                desktop.modal_url_edit,
+                WM_KEYDOWN,
+                usize::from(VK_RETURN),
+                0,
+            );
+        }
+        assert_eq!(
+            desktop.window.drain_commands(),
+            [UiCommand::AddSpeedDialTile {
+                title: "Local docs".into(),
+                url: "https://example.invalid".into(),
+            }]
+        );
+
+        model.native_home.pinned_tiles.push(BookmarkTile {
+            id: 1,
+            title: "Local docs".into(),
+            url: "https://example.invalid".into(),
+            accent_rgb: crate::theme::colors::ACCENT_INDIGO,
+            favicon_rgba_16x16: None,
+        });
+        desktop.window.render(&model).expect("render new shortcut");
+        super::super::home_input::open_shortcut_modal(
+            desktop.window.hwnd,
+            &desktop.window.state,
+            Some(0),
+        );
+        assert_eq!(read_edit_text(desktop.modal_name_edit), "Local docs");
+        assert_eq!(
+            read_edit_text(desktop.modal_url_edit),
+            "https://example.invalid"
+        );
+        desktop.window.drain_commands();
+        // SAFETY: The native dialog and its EDIT controls are still alive on this thread.
+        unsafe {
+            assert_ne!(
+                SetWindowTextW(desktop.modal_name_edit, wide("Updated docs").as_ptr()),
+                0
+            );
+            SendMessageW(
+                desktop.modal_name_edit,
+                WM_KEYDOWN,
+                usize::from(VK_RETURN),
+                0,
+            );
+        }
+        assert_eq!(
+            desktop.window.drain_commands(),
+            [UiCommand::EditSpeedDialTile {
+                index: 0,
+                title: "Updated docs".into(),
+                url: "https://example.invalid".into(),
+            }]
+        );
+    }
+
+    fn editor_client_bounds(parent: super::HWND, editor: super::HWND) -> [i32; 4] {
+        use windows_sys::Win32::Foundation::{POINT, RECT};
+        use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: Both HWNDs belong to the hidden desktop on this thread.
+        unsafe {
+            assert_ne!(GetWindowRect(editor, &raw mut rect), 0);
+            let mut origin = POINT {
+                x: rect.left,
+                y: rect.top,
+            };
+            assert_ne!(ScreenToClient(parent, &raw mut origin), 0);
+            [
+                origin.x,
+                origin.y,
+                origin.x + rect.right - rect.left,
+                origin.y + rect.bottom - rect.top,
+            ]
+        }
+    }
+
+    fn assert_painted_modal_fields(
+        desktop: &DesktopChrome,
+        modal: crate::home_layout::ShortcutModalLayout,
+        scale: impl Fn(u32) -> i32,
+        width: u32,
+        height: u32,
+        chrome_top: u32,
+    ) {
+        use std::{mem::size_of, ptr};
+        use windows_sys::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+            DIB_RGB_COLORS, DeleteDC, DeleteObject, GetPixel, SelectObject,
+        };
+        let width = i32::try_from(width).unwrap();
+        let height = i32::try_from(height).unwrap();
+        // SAFETY: Zero is a valid initial value for the unused DIB header fields.
+        let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
+        bmi.bmiHeader.biSize = u32::try_from(size_of::<BITMAPINFOHEADER>()).unwrap();
+        bmi.bmiHeader.biWidth = width;
+        bmi.bmiHeader.biHeight = -height;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        // SAFETY: The test owns the memory DC and bitmap, with no borrowed Windows storage.
+        let painted = unsafe {
+            let dc = CreateCompatibleDC(ptr::null_mut());
+            assert!(!dc.is_null());
+            let mut bits = ptr::null_mut();
+            let bitmap = CreateDIBSection(
+                dc,
+                &raw const bmi,
+                DIB_RGB_COLORS,
+                &raw mut bits,
+                ptr::null_mut(),
+                0,
+            );
+            assert!(!bitmap.is_null());
+            let old = SelectObject(dc, bitmap.cast());
+            super::super::home_view::paint_native_home_surface_cpu(
+                dc,
+                &desktop.window.state.borrow(),
+                scale(chrome_top),
+                width,
+                height,
+            );
+            let painted = [modal.name_edit_rect, modal.url_edit_rect]
+                .map(|edit| GetPixel(dc, scale(edit.center_x()), scale(edit.center_y())));
+            SelectObject(dc, old);
+            DeleteObject(bitmap.cast());
+            DeleteDC(dc);
+            painted
+        };
+        assert_eq!(
+            painted,
+            [super::super::color_from_u32(crate::theme::colors::OMNIBOX_FILL); 2]
+        );
+    }
+
+    #[test]
+    fn desktop_startup_renders_home_and_resets_its_search_editor() {
+        let mut desktop = DesktopChrome::open_window(false).expect("create desktop chrome");
+        let mut model = ChromeViewModel {
+            showing_native_home: true,
+            ..Default::default()
+        };
+        desktop.window.render(&model).expect("render default Home");
+
+        // SAFETY: This EDIT belongs to the hidden desktop and can synchronously send EN_CHANGE.
+        assert_ne!(
+            unsafe { SetWindowTextW(desktop.home_search_edit, wide("flower").as_ptr()) },
+            0
+        );
+        assert_eq!(desktop.window.state.borrow().native_home_search, "flower");
+
+        model.native_home.show_downloads_view = true;
+        desktop.window.render(&model).expect("switch to Downloads");
+        model.native_home.show_downloads_view = false;
+        desktop.window.render(&model).expect("return to Home");
+        assert!(read_edit_text(desktop.home_search_edit).is_empty());
+        assert!(desktop.window.state.borrow().native_home_search.is_empty());
+    }
+
+    #[test]
+    fn desktop_startup_creates_a_working_downloads_search_editor() {
+        let mut desktop = DesktopChrome::open_window(false).expect("create desktop chrome");
+        let mut model = ChromeViewModel {
+            showing_native_home: true,
+            ..Default::default()
+        };
+        model.native_home.show_downloads_view = true;
+        desktop.window.render(&model).expect("render Downloads");
+
+        // SAFETY: The hidden window owns this search EDIT on the calling UI thread.
+        assert_ne!(
+            unsafe { SetWindowTextW(desktop.downloads_edit, wide("photo.webp").as_ptr()) },
+            0
+        );
+        assert_eq!(read_edit_text(desktop.downloads_edit), "photo.webp");
+    }
 
     #[test]
     fn inline_suffix_matches_case_insensitively_across_utf8_boundaries() {

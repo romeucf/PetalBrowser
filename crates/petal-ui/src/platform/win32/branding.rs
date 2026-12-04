@@ -7,7 +7,6 @@ use windows_sys::Win32::{
 };
 
 use crate::canvas::PixelCanvas;
-use crate::motion::lerp_rgb;
 use crate::theme::{RectPx, RgbHex, colors};
 
 const ICON_RESOURCE_ID: u16 = 101;
@@ -15,11 +14,6 @@ pub(super) const LOGO_SRC_WIDTH: u32 = 336;
 pub(super) const LOGO_SRC_HEIGHT: u32 = 156;
 const HOME_LOGO_LA: &[u8; (LOGO_SRC_WIDTH as usize) * (LOGO_SRC_HEIGHT as usize) * 2] =
     include_bytes!("../../../../../assets/windows/home-logo.la");
-
-/// Refined Obsidian monochrome ink for flower outer petals (`#D2D2DC`).
-const LOGO_PETAL_INK: RgbHex = 0xD2_D2_DC;
-/// Subtle cool slate ink for the inner organic pistil center (`#9696A6`).
-const LOGO_CENTER_INK: RgbHex = 0x96_96_A6;
 
 pub(super) fn window_icon(instance: HINSTANCE, small: bool) -> HICON {
     let (horizontal, vertical) = if small {
@@ -41,15 +35,12 @@ pub(super) fn window_icon(instance: HINSTANCE, small: bool) -> HICON {
     }
 }
 
-/// Maps source luminance from `Petal_logo.png` (`0` wordmark, `84` petals, `116` center)
-/// onto a crisp light-monochrome ramp tailored for Petal's dark Obsidian canvas.
+/// Preserves the root logo's gray flower and renders the marked wordmark in white.
 fn tint_logo_luma(luma: u8) -> RgbHex {
-    if luma <= 84 {
-        let t = f32::from(luma) / 84.0;
-        lerp_rgb(colors::TEXT_PRIMARY, LOGO_PETAL_INK, t)
+    if luma == u8::MAX {
+        colors::TEXT_PRIMARY
     } else {
-        let t = (f32::from(luma - 84) / 32.0).clamp(0.0, 1.0);
-        lerp_rgb(LOGO_PETAL_INK, LOGO_CENTER_INK, t)
+        u32::from(luma) * 0x01_01_01
     }
 }
 
@@ -120,14 +111,12 @@ mod tests {
             "no opaque white box artifacts permitted"
         );
 
-        // Logo foreground ink pixels must be visibly rendered on the dark canvas.
-        let bright_ink_count = bits
-            .chunks_exact(4)
-            .filter(|px| px[2] >= 0xC0 && px[1] >= 0xC0 && px[0] >= 0xC8)
-            .count();
+        let pixels = || bits.chunks_exact(4);
+        assert!(pixels().any(|px| px[..3] == [0x54; 3]), "original petals");
+        assert!(pixels().any(|px| px[..3] == [0x74; 3]), "original center");
         assert!(
-            bright_ink_count > 1000,
-            "expected crisp light-monochrome Petal brand ink pixels, found {bright_ink_count}"
+            pixels().any(|px| px[..3] == [0xF5, 0xF0, 0xF0]),
+            "white wordmark"
         );
     }
 }

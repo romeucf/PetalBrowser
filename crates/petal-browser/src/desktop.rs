@@ -909,6 +909,7 @@ impl Browser {
         if !target.is_native_surface() {
             self.windows[w_idx].loading.insert(id);
         }
+        let open_import_page = !background && target == NavigationTarget::NativeImportPasswords;
         self.windows[w_idx]
             .tabs
             .open_tab(id, profile, target, title, false)?;
@@ -916,6 +917,10 @@ impl Browser {
             let _ = self.windows[w_idx].tabs.activate_tab(active);
         }
         self.sync_visibility(w_idx)?;
+        if open_import_page {
+            self.ensure_import_state_loaded();
+            self.mount_import_page_if_needed(id)?;
+        }
         Ok(())
     }
     fn reopen_closed_tab_at_in(&mut self, w_idx: usize, stack_index: usize) -> Result<()> {
@@ -983,7 +988,12 @@ impl Browser {
             self.windows[w_idx].tabs.activate_tab(existing_id)?;
             self.sync_visibility(w_idx)?;
         } else {
-            self.open_new_surface_tab_in(w_idx, active, NavigationTarget::NativeHistory, "History")?;
+            self.open_new_surface_tab_in(
+                w_idx,
+                active,
+                NavigationTarget::NativeHistory,
+                "History",
+            )?;
         }
         self.windows[w_idx].focus_history_search_next = true;
         Ok(())

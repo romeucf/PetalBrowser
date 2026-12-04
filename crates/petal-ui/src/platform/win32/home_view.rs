@@ -374,7 +374,7 @@ pub(super) fn compute_home_layout(state: &SharedWindowState, chrome_top: u32) ->
 
 /// Computes maximum vertical scroll distance for the New Tab surface on compact windows.
 pub(super) fn home_max_scroll(state: &SharedWindowState, chrome_top: u32) -> u32 {
-    let layout = compute_home_layout(state, 0);
+    let layout = compute_home_layout(state, chrome_top);
     let view_h = chrome_logical_px(state.client_height_px, state.chrome_scale_dpi)
         .saturating_sub(chrome_top);
     layout.total_content_height.saturating_sub(view_h)
@@ -460,31 +460,48 @@ pub(super) fn paint_native_home_surface_cpu(
 
         let dpi = state.chrome_scale_dpi.max(DEFAULT_DPI);
         let scale = dpi as f32 / DEFAULT_DPI as f32;
-        let layout = compute_home_layout(state, 0);
+        // Share client coordinates with hit testing and the native EDIT controls.
+        let chrome_top = if state.is_fullscreen {
+            0
+        } else {
+            state.strip_height_px
+        };
+        let layout = compute_home_layout(state, chrome_top);
         let scroll_y = state.home_scroll_y;
         let scroll_phys = to_i32(scale_px_for_dpi(scroll_y, dpi)).unwrap_or(0);
+        let scrolled_origin = top.saturating_add(scroll_phys);
         let now = Instant::now();
 
         // Pass 1: Background + scrolled main surface shapes (brand lockup, search pill, tiles, quick access).
         {
             let mut canvas = PixelCanvas::new(bits, w_u32, h_u32);
             paint_background(&mut canvas, state);
-            canvas.set_transform(scale, scroll_phys);
+            canvas.set_transform(scale, scrolled_origin);
             paint_main_shapes(&mut canvas, state, &layout, now);
         }
 
         // Pass 2: Scrolled ClearType text (clock, tile labels, most visited labels, quick access labels).
         GdiFlush();
-        SetViewportOrgEx(mem_dc, 0, -scroll_phys, ptr::null_mut());
+        SetViewportOrgEx(mem_dc, 0, -scrolled_origin, ptr::null_mut());
         paint_main_texts(mem_dc, state, &layout, dpi, now);
-        SetViewportOrgEx(mem_dc, 0, 0, ptr::null_mut());
+        SetViewportOrgEx(mem_dc, 0, -top, ptr::null_mut());
 
         // Pass 3: Viewport-fixed controls (Customize pill, bottom toast, and active Modal or Drawer overlay).
         GdiFlush();
         {
             let mut canvas = PixelCanvas::new(bits, w_u32, h_u32);
-            canvas.set_transform(scale, 0);
+            canvas.set_transform(scale, top);
             paint_fixed_chrome_shapes(&mut canvas, state, &layout, now);
+            let overlay_alpha = match state.home_overlay {
+                HomeOverlayKind::None => 0,
+                HomeOverlayKind::ShortcutModal => 165,
+                HomeOverlayKind::CustomizeDrawer => 110,
+            };
+            if overlay_alpha != 0 {
+                canvas.set_transform(1.0, 0);
+                canvas.fill_rect_alpha(0, 0, body_w, body_h, colors::SURFACE_SCRIM, overlay_alpha);
+                canvas.set_transform(scale, top);
+            }
             match state.home_overlay {
                 HomeOverlayKind::None => {}
                 HomeOverlayKind::ShortcutModal => paint_modal_shapes(&mut canvas, state, &layout),
@@ -503,6 +520,7 @@ pub(super) fn paint_native_home_surface_cpu(
             HomeOverlayKind::CustomizeDrawer => paint_drawer_texts(mem_dc, state, &layout, dpi),
         }
 
+        SetViewportOrgEx(mem_dc, 0, 0, ptr::null_mut());
         BitBlt(hdc, 0, top, body_w, body_h, mem_dc, 0, 0, SRCCOPY);
 
         SelectObject(mem_dc, old_bmp);
@@ -1317,14 +1335,6 @@ fn paint_modal_shapes(
     state: &SharedWindowState,
     layout: &HomePageLayout,
 ) {
-    canvas.fill_rect_alpha(
-        0,
-        0,
-        to_i32(layout.viewport_w).unwrap_or(2000),
-        to_i32(layout.viewport_h).unwrap_or(2000),
-        colors::SURFACE_SCRIM,
-        165,
-    );
     let m = layout.modal;
     paint_rect_rounded(
         canvas,
@@ -1539,14 +1549,6 @@ fn paint_drawer_shapes(
     state: &SharedWindowState,
     layout: &HomePageLayout,
 ) {
-    canvas.fill_rect_alpha(
-        0,
-        0,
-        to_i32(layout.viewport_w).unwrap_or(2000),
-        to_i32(layout.viewport_h).unwrap_or(2000),
-        colors::SURFACE_SCRIM,
-        110,
-    );
     let d = layout.drawer;
     paint_rect_rounded(
         canvas,

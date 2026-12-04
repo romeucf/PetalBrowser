@@ -336,8 +336,8 @@ pub struct HomePageLayout {
 impl HomePageLayout {
     /// Computes deterministic logical coordinates for the New Tab surface.
     ///
-    /// Coordinates are relative to `chrome_top` (`0` when painting into the body DIB,
-    /// or `chrome_height_logical` when hit-testing client coordinates).
+    /// The Win32 renderer, hit testing, and child editors share client coordinates.
+    /// The body DIB subtracts the chrome strip height from these positions.
     #[allow(
         clippy::too_many_arguments,
         clippy::too_many_lines,

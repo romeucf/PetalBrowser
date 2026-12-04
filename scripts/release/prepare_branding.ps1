@@ -61,15 +61,23 @@ try {
 
 $logo = [Drawing.Image]::FromFile((Join-Path $root 'Petal_logo.png'))
 try {
-    $bitmap = Resize-BrandImage $logo 240 120 ([Drawing.Color]::FromArgb(243, 244, 246))
-    $writer = [IO.BinaryWriter]::new([IO.File]::Create((Join-Path $assets 'home-logo.bgr')))
+    # Keep the root logo's 2:1 aspect ratio inside the Home renderer's 336x156 canvas.
+    $bitmap = Resize-BrandImage $logo 304 152 ([Drawing.Color]::Transparent)
+    $writer = [IO.BinaryWriter]::new([IO.File]::Create((Join-Path $assets 'home-logo.la')))
     try {
-        for ($row = 0; $row -lt $bitmap.Height; $row++) {
-            for ($column = 0; $column -lt $bitmap.Width; $column++) {
-                $pixel = $bitmap.GetPixel($column, $row)
-                $writer.Write($pixel.B)
-                $writer.Write($pixel.G)
-                $writer.Write($pixel.R)
+        for ($row = 0; $row -lt 156; $row++) {
+            for ($column = 0; $column -lt 336; $column++) {
+                $x = $column - 16
+                $y = $row - 2
+                if ($x -lt 0 -or $x -ge $bitmap.Width -or $y -lt 0 -or $y -ge $bitmap.Height) {
+                    $writer.Write([uint16]0)
+                    continue
+                }
+                $pixel = $bitmap.GetPixel($x, $y)
+                # The flower is in the left half of the root logo. Mark the right-half
+                # wordmark as white ink while retaining the original alpha on both.
+                $writer.Write([byte]$(if ($x -lt ($bitmap.Width / 2)) { $pixel.R } else { 255 }))
+                $writer.Write($pixel.A)
             }
         }
     } finally {

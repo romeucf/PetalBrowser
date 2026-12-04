@@ -208,6 +208,8 @@ fn tab_list_rows(tabs: &[(TabId, String, bool)]) -> Vec<ActiveRow> {
 pub(super) enum SpeedDialMenuAction {
     /// Open shortcut URL in a new normal tab.
     OpenInNewTab(String),
+    /// Open shortcut URL in a separate browser window.
+    OpenInNewWindow(Vec<String>),
     /// Open shortcut URL in a new private (incognito) tab.
     OpenInPrivateTab(String),
     /// Open the native Edit Shortcut modal prefilled for `index`.
@@ -240,6 +242,13 @@ pub(super) fn track_speed_dial_menu(
                 url: url_owned.clone(),
                 background: false,
             },
+            checked: false,
+            enabled: true,
+        },
+        ActiveRow::Item {
+            title: "Open in new window".to_owned(),
+            shortcut: "",
+            command: UiCommand::NewWindowWithUrls(vec![url_owned.clone()]),
             checked: false,
             enabled: true,
         },
@@ -302,6 +311,7 @@ pub(super) fn track_speed_dial_menu(
     let cmd = track_rows(hwnd, anchor, rows)?;
     match cmd {
         UiCommand::OpenUrlInNewTab { url, .. } => Some(SpeedDialMenuAction::OpenInNewTab(url)),
+        UiCommand::NewWindowWithUrls(urls) => Some(SpeedDialMenuAction::OpenInNewWindow(urls)),
         UiCommand::OpenUrlInPrivateTab(url) => Some(SpeedDialMenuAction::OpenInPrivateTab(url)),
         UiCommand::EditSpeedDialTile { index, .. } => {
             Some(SpeedDialMenuAction::EditShortcut(index))
