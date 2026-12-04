@@ -5,6 +5,7 @@ mod downloads;
 mod favicon_fetch;
 mod import_page;
 mod reclaim;
+mod wallpaper;
 use petal_adblock::{AdblockEngine, parse_verifying_key_bytes};
 use petal_engine_webview2::ResourcePolicy;
 use std::cell::OnceCell;
@@ -115,13 +116,18 @@ use petal_core::{
 use petal_engine_webview2::{PageEvent, WebView2EngineAdapter};
 use petal_storage::{HistoryRow, StorageHandle, StorageWriteOp};
 use petal_ui::{
-    AudioState, ChromeViewModel, ClosedTabViewItem, HistoryViewItem, ImportFeedback,
-    ImportStatusTone, NativeHomeModel, NativeSurfaceHandle, NativeWindowChrome, OmniboxPopupItem,
-    OmniboxPopupKind, PasswordPromptModel, SavedPasswordViewItem, TabStripItem, UiCommand,
+    AudioState, BookmarkTile, ChromeViewModel, ClosedTabViewItem, HistoryViewItem, ImportFeedback,
+    ImportStatusTone, MostVisitedSite, NativeHomeModel, NativeSurfaceHandle, NativeWindowChrome,
+    NewTabBackground, NewTabPrefs, NewTabState, OmniboxPopupItem, OmniboxPopupKind,
+    PasswordPromptModel, SavedPasswordViewItem, TabStripItem, UiCommand, WallpaperTexture,
     history_state::MAX_HISTORY_SNAPSHOT,
+    ntp_state::{
+        HistoryVisitInput, META_KEY_NTP_DISMISSED_SITES, META_KEY_NTP_PREFS,
+        META_KEY_NTP_SHORTCUTS, compute_most_visited,
+    },
     platform::win32::{
         DesktopChrome, copy_text_to_clipboard, dispatch_windows, pick_password_csv_file,
-        pick_password_csv_save_file, verify_windows_password,
+        pick_password_csv_save_file, pick_wallpaper_image_file, verify_windows_password,
     },
 };
 use std::time::Instant;
@@ -289,6 +295,52 @@ struct Browser {
     saved_passwords: Vec<SavedPasswordViewItem>,
     unlocked_password_tabs: BTreeSet<TabId>,
     revealed_password_tabs: BTreeSet<TabId>,
+    ntp: NewTabState,
+    most_visited_cache: Vec<MostVisitedSite>,
+    most_visited_dirty: bool,
+    wallpaper_loader: Option<wallpaper::WallpaperLoader>,
+    cached_wallpaper: Option<std::sync::Arc<WallpaperTexture>>,
+    wallpaper_missing: bool,
+    wallpaper_requested_path: Option<String>,
+}
+
+fn load_ntp_state(storage: &StorageHandle, bookmarks: &[BookmarkRecord]) -> NewTabState {
+    let shortcuts_json = storage
+        .get_metadata(META_KEY_NTP_SHORTCUTS)
+        .ok()
+        .flatten();
+    let prefs_json = storage.get_metadata(META_KEY_NTP_PREFS).ok().flatten();
+    let dismissed_json = storage
+        .get_metadata(META_KEY_NTP_DISMISSED_SITES)
+        .ok()
+        .flatten();
+    NewTabState::load_or_seed(
+        shortcuts_json.as_deref(),
+        prefs_json.as_deref(),
+        dismissed_json.as_deref(),
+        bookmarks,
+    )
+}
+
+fn persist_ntp_shortcuts(storage: &StorageHandle, ntp: &NewTabState) {
+    let _ = storage.enqueue_write(StorageWriteOp::SetMetadata {
+        key: META_KEY_NTP_SHORTCUTS.to_owned(),
+        value: ntp.shortcuts_json(),
+    });
+}
+
+fn persist_ntp_prefs(storage: &StorageHandle, ntp: &NewTabState) {
+    let _ = storage.enqueue_write(StorageWriteOp::SetMetadata {
+        key: META_KEY_NTP_PREFS.to_owned(),
+        value: ntp.prefs_json(),
+    });
+}
+
+fn persist_ntp_dismissed(storage: &StorageHandle, ntp: &NewTabState) {
+    let _ = storage.enqueue_write(StorageWriteOp::SetMetadata {
+        key: META_KEY_NTP_DISMISSED_SITES.to_owned(),
+        value: ntp.dismissed_hosts_json(),
+    });
 }
 
 fn load_cached_favicons(storage: &StorageHandle) -> (FaviconMap, FaviconMap) {
@@ -329,6 +381,7 @@ pub(super) fn run(initial_urls: &[String]) -> Result<()> {
         engine.set_default_resource_policy(Some(Rc::clone(policy) as Rc<dyn ResourcePolicy>))?;
     }
     let bookmarks = storage.list_bookmarks().unwrap_or_default();
+    let ntp = load_ntp_state(&storage, &bookmarks);
     let (site_favicons, host_favicons) = load_cached_favicons(&storage);
     let history = std::sync::Arc::new(
         storage
@@ -351,6 +404,10 @@ pub(super) fn run(initial_urls: &[String]) -> Result<()> {
             .collect(),
     );
     let downloads = downloads::Downloads::new(&storage);
+    let initial_wallpaper_path = match &ntp.prefs.background {
+        NewTabBackground::CustomImage { path } if !path.trim().is_empty() => Some(path.clone()),
+        _ => None,
+    };
     let mut browser = Browser {
         engine,
         windows: vec![BrowserWindow::new(chrome, hwnd)],
@@ -377,7 +434,17 @@ pub(super) fn run(initial_urls: &[String]) -> Result<()> {
         saved_passwords: Vec::new(),
         unlocked_password_tabs: BTreeSet::new(),
         revealed_password_tabs: BTreeSet::new(),
+        ntp,
+        most_visited_cache: Vec::new(),
+        most_visited_dirty: true,
+        wallpaper_loader: None,
+        cached_wallpaper: None,
+        wallpaper_missing: false,
+        wallpaper_requested_path: None,
     };
+    if let Some(path) = initial_wallpaper_path {
+        browser.request_wallpaper_load(path);
+    }
     let _ = browser.refresh_saved_passwords();
     browser.seed_initial_tabs(0, initial_urls)?;
     browser.schedule_missing_favicons();
@@ -550,6 +617,9 @@ impl Browser {
                     }
                 }
                 if self.drain_fetched_favicons() {
+                    did_work = true;
+                }
+                if self.drain_loaded_wallpaper() {
                     did_work = true;
                 }
                 let showing_downloads = self
@@ -807,6 +877,7 @@ impl Browser {
                 .collect(),
         );
         self.history_revision = self.history_revision.wrapping_add(1);
+        self.most_visited_dirty = true;
         Ok(())
     }
     fn mutate_history(&mut self, f: impl FnOnce(&mut Vec<HistoryViewItem>)) {
@@ -814,6 +885,7 @@ impl Browser {
         f(&mut next);
         self.history = std::sync::Arc::new(next);
         self.history_revision = self.history_revision.wrapping_add(1);
+        self.most_visited_dirty = true;
     }
     fn open_url_tab_in(
         &mut self,
@@ -1580,8 +1652,74 @@ impl Browser {
             UiCommand::OpenUrlInNewTab { url, background } => {
                 self.open_url_tab_in(w_idx, active, &url, ProfileMode::Normal, background)?;
             }
-            UiCommand::OpenUrlInIncognito(url) => {
+            UiCommand::OpenUrlInIncognito(url) | UiCommand::OpenUrlInPrivateTab(url) => {
                 self.open_url_tab_in(w_idx, active, &url, ProfileMode::Incognito, false)?;
+            }
+            UiCommand::HomeSearchInputChanged { query } => {
+                self.update_home_search_predictions_in(w_idx, &query);
+            }
+            UiCommand::AddSpeedDialTile { title, url } => {
+                if let Ok(idx) = self.ntp.add_shortcut(&title, &url) {
+                    let added_url = self.ntp.shortcuts[idx].url.clone();
+                    persist_ntp_shortcuts(&self.storage, &self.ntp);
+                    self.most_visited_dirty = true;
+                    self.enqueue_favicon_if_missing(&added_url);
+                }
+            }
+            UiCommand::EditSpeedDialTile { index, title, url } => {
+                if self.ntp.edit_shortcut(index, &title, &url).is_ok() {
+                    let edited_url = self.ntp.shortcuts[index].url.clone();
+                    persist_ntp_shortcuts(&self.storage, &self.ntp);
+                    self.most_visited_dirty = true;
+                    self.enqueue_favicon_if_missing(&edited_url);
+                }
+            }
+            UiCommand::MoveSpeedDialTile { from, to } => {
+                if self.ntp.move_shortcut(from, to) {
+                    persist_ntp_shortcuts(&self.storage, &self.ntp);
+                }
+            }
+            UiCommand::RemoveSpeedDialTile(index) => {
+                if self.ntp.remove_shortcut(index).is_some() {
+                    persist_ntp_shortcuts(&self.storage, &self.ntp);
+                    self.most_visited_dirty = true;
+                }
+            }
+            UiCommand::UndoRemoveSpeedDialTile => {
+                if self.ntp.undo_last_removal().is_some() {
+                    persist_ntp_shortcuts(&self.storage, &self.ntp);
+                    self.most_visited_dirty = true;
+                }
+            }
+            UiCommand::DismissUndoToast => {
+                self.ntp.last_removed = None;
+            }
+            UiCommand::PinMostVisitedSite { title, url } => {
+                if let Ok(idx) = self.ntp.pin_suggested(&title, &url) {
+                    let added_url = self.ntp.shortcuts[idx].url.clone();
+                    persist_ntp_shortcuts(&self.storage, &self.ntp);
+                    self.most_visited_dirty = true;
+                    self.enqueue_favicon_if_missing(&added_url);
+                }
+            }
+            UiCommand::DismissMostVisitedSite(host) => {
+                if self.ntp.dismiss_suggested(&host) {
+                    persist_ntp_dismissed(&self.storage, &self.ntp);
+                    self.most_visited_dirty = true;
+                }
+            }
+            UiCommand::UpdateNewTabPrefs(prefs) => {
+                self.apply_ntp_prefs(prefs);
+            }
+            UiCommand::PickNewTabWallpaper => {
+                let owner_hwnd = self.windows[w_idx].chrome.window.parent_hwnd();
+                if let Some(path_buf) = pick_wallpaper_image_file(owner_hwnd) {
+                    let mut prefs = self.ntp.prefs.clone();
+                    prefs.background = NewTabBackground::CustomImage {
+                        path: path_buf.to_string_lossy().into_owned(),
+                    };
+                    self.apply_ntp_prefs(prefs);
+                }
             }
             UiCommand::CopyToClipboard(text) => {
                 let _ = copy_text_to_clipboard(&text);
@@ -2091,6 +2229,7 @@ impl Browser {
                     title: tab.title.clone(),
                     visited_at_secs: timestamp(),
                 }))?;
+            self.most_visited_dirty = true;
         }
         Ok(())
     }
@@ -2218,6 +2357,15 @@ impl Browser {
             self.downloads.toast(private, error.to_string());
         }
         win.last_downloads_tab = downloads_tab;
+        if self.ntp.prefs.show_most_visited
+            && self.most_visited_dirty
+            && self.windows[w_idx]
+                .tabs
+                .active_tab()
+                .is_some_and(|tab| tab.target == NavigationTarget::NativeHome)
+        {
+            self.recompute_most_visited();
+        }
         let mergeable_windows = self.mergeable_windows_for(w_idx);
         let win = &self.windows[w_idx];
         let active = win.tabs.active_tab().ok_or("No active tab")?;
@@ -2277,10 +2425,56 @@ impl Browser {
         });
         let current_url_bookmarked =
             !address.is_empty() && self.bookmarks.iter().any(|b| b.url == address);
-        let mut native_home = NativeHomeModel::from_bookmarks(&self.bookmarks);
-        for tile in &mut native_home.pinned_tiles {
-            tile.favicon_rgba_16x16 = self.lookup_cached_favicon(&tile.url);
-        }
+        let mut native_home = if matches!(active.target, NavigationTarget::NativeHome) {
+            let mut home = NativeHomeModel::default();
+            home.pinned_tiles = self
+                .ntp
+                .shortcuts
+                .iter()
+                .map(|s| {
+                    const ACCENTS: [u32; 6] = [
+                        0x6E_7B_F2, 0x38_BD_F8, 0x34_D3_99, 0xF5_9E_0B, 0xA7_8B_FA, 0xF4_72_B6,
+                    ];
+                    let hash = s
+                        .url
+                        .bytes()
+                        .fold(0_usize, |acc, b| acc.wrapping_mul(31).wrapping_add(usize::from(b)));
+                    BookmarkTile {
+                        id: i64::try_from(s.id).unwrap_or(i64::MAX),
+                        title: s.title.clone(),
+                        url: s.url.clone(),
+                        accent_rgb: ACCENTS[hash % ACCENTS.len()],
+                        favicon_rgba_16x16: self.lookup_cached_favicon(&s.url),
+                    }
+                })
+                .collect();
+            home.ntp_prefs = self.ntp.prefs.clone();
+            if self.ntp.prefs.show_most_visited {
+                home.most_visited = self
+                    .most_visited_cache
+                    .iter()
+                    .cloned()
+                    .map(|mut site| {
+                        site.favicon_rgba_16x16 = self.lookup_cached_favicon(&site.url);
+                        site
+                    })
+                    .collect();
+            }
+            home.wallpaper = self.cached_wallpaper.clone();
+            home.wallpaper_missing = self.wallpaper_missing;
+            home.undo_removed_shortcut_title = self
+                .ntp
+                .last_removed
+                .as_ref()
+                .map(|u| u.shortcut.title.clone());
+            home
+        } else {
+            let mut home = NativeHomeModel::from_bookmarks(&self.bookmarks);
+            for tile in &mut home.pinned_tiles {
+                tile.favicon_rgba_16x16 = self.lookup_cached_favicon(&tile.url);
+            }
+            home
+        };
         native_home.show_bookmarks_view =
             matches!(active.target, NavigationTarget::NativeBookmarks);
         native_home.show_downloads_view =
@@ -2486,12 +2680,143 @@ impl Browser {
         }
         updated
     }
+
+    fn update_home_search_predictions_in(&mut self, w_idx: usize, raw_query: &str) {
+        let trimmed = raw_query.trim();
+        if trimmed.is_empty() {
+            self.windows[w_idx].chrome.hide_omnibox_popup();
+            return;
+        }
+        let _ = self.storage.flush(false);
+        let (mut items, _, _) = self.build_omnibox_predictions(trimmed);
+        items.truncate(6);
+        self.windows[w_idx]
+            .chrome
+            .set_home_search_predictions(raw_query, items);
+    }
+
+    fn enqueue_favicon_if_missing(&mut self, url: &str) {
+        if !autofill_match::is_http_or_https(url) || self.lookup_cached_favicon(url).is_some() {
+            return;
+        }
+        if self.favicon_fetch_attempted.insert(url.to_owned()) {
+            let fetcher = self
+                .favicon_fetcher
+                .get_or_insert_with(favicon_fetch::FaviconFetcher::spawn);
+            fetcher.enqueue(url.to_owned());
+        }
+    }
+
+    fn apply_ntp_prefs(&mut self, mut prefs: NewTabPrefs) {
+        prefs.scrim_opacity_pct = prefs.scrim_opacity_pct.clamp(
+            petal_ui::ntp_state::MIN_WALLPAPER_SCRIM_PCT,
+            petal_ui::ntp_state::MAX_WALLPAPER_SCRIM_PCT,
+        );
+        let prev_mv = self.ntp.prefs.show_most_visited;
+        self.ntp.prefs = prefs.clone();
+        persist_ntp_prefs(&self.storage, &self.ntp);
+        if prefs.show_most_visited && !prev_mv {
+            self.most_visited_dirty = true;
+        }
+        match prefs.background {
+            NewTabBackground::CustomImage { path } if !path.trim().is_empty() => {
+                let already_loaded = self
+                    .cached_wallpaper
+                    .as_ref()
+                    .is_some_and(|w| w.path == path);
+                let already_requested = self.wallpaper_requested_path.as_deref() == Some(&path);
+                if !already_loaded && !already_requested {
+                    self.request_wallpaper_load(path);
+                }
+            }
+            _ => {
+                self.cached_wallpaper = None;
+                self.wallpaper_missing = false;
+                self.wallpaper_requested_path = None;
+            }
+        }
+    }
+
+    fn request_wallpaper_load(&mut self, path: String) {
+        self.wallpaper_requested_path = Some(path.clone());
+        self.wallpaper_missing = false;
+        let loader = self
+            .wallpaper_loader
+            .get_or_insert_with(wallpaper::WallpaperLoader::spawn);
+        loader.request(path);
+    }
+
+    fn drain_loaded_wallpaper(&mut self) -> bool {
+        let mut results = Vec::new();
+        if let Some(loader) = &self.wallpaper_loader {
+            while let Some(res) = loader.try_recv() {
+                results.push(res);
+            }
+        }
+        if results.is_empty() {
+            return false;
+        }
+        let mut updated = false;
+        let expected_path = match &self.ntp.prefs.background {
+            NewTabBackground::CustomImage { path } => Some(path.as_str()),
+            _ => None,
+        };
+        for res in results {
+            match res {
+                wallpaper::WallpaperResult::Loaded { path, texture } => {
+                    if expected_path == Some(path.as_str()) {
+                        self.cached_wallpaper = Some(texture);
+                        self.wallpaper_missing = false;
+                        updated = true;
+                    }
+                }
+                wallpaper::WallpaperResult::MissingOrInvalid(path) => {
+                    if expected_path == Some(path.as_str()) {
+                        self.cached_wallpaper = None;
+                        self.wallpaper_missing = true;
+                        updated = true;
+                    }
+                }
+            }
+        }
+        updated
+    }
+
+    fn recompute_most_visited(&mut self) {
+        let _ = self.storage.flush(false);
+        let rows = self.storage.history_snapshot(200).unwrap_or_default();
+        let visits: Vec<HistoryVisitInput> = rows
+            .into_iter()
+            .map(|r| HistoryVisitInput {
+                title: r.title,
+                url: r.url,
+                visit_count: r.visit_count,
+                visited_at_secs: r.visited_at_secs,
+            })
+            .collect();
+        self.most_visited_cache = compute_most_visited(
+            &visits,
+            &self.ntp.shortcuts,
+            &self.ntp.dismissed_hosts,
+            petal_ui::ntp_state::MAX_MOST_VISITED_TILES,
+        );
+        self.most_visited_dirty = false;
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Shields, clean_site_host, inline_url_candidate};
+    use super::{
+        Shields, clean_site_host, inline_url_candidate, load_ntp_state, persist_ntp_dismissed,
+        persist_ntp_prefs, persist_ntp_shortcuts,
+    };
+    use petal_core::{BookmarkRecord, HistoryRecord};
     use petal_engine_webview2::ResourcePolicy;
+    use petal_storage::{StorageHandle, StorageWriteOp};
+    use petal_ui::ntp_state::{
+        AmbientPreset, HistoryVisitInput, MAX_MOST_VISITED_TILES, NewTabBackground,
+        compute_most_visited,
+    };
     use std::path::PathBuf;
 
     #[test]
@@ -2513,6 +2838,126 @@ mod tests {
             inline_url_candidate("youtube.com", "https://www.youtube.com/"),
             None
         );
+    }
+
+    #[test]
+    fn ntp_shortcuts_prefs_dismissed_and_empty_state_persist_across_sqlite_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "petal_browser_ntp_persist_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("petal-ntp-test.sqlite3");
+        let seed_bookmarks = vec![BookmarkRecord {
+            id: 1,
+            title: "Rust".to_owned(),
+            url: "https://www.rust-lang.org".to_owned(),
+            folder: String::new(),
+            created_at_secs: 100,
+        }];
+
+        // Session 1: seed from bookmarks, mutate shortcuts/prefs/dismissed, persist via async WAL batcher.
+        {
+            let storage = StorageHandle::open_file(&db_path).expect("open session 1");
+            let mut ntp = load_ntp_state(&storage, &seed_bookmarks);
+            assert_eq!(ntp.shortcuts.len(), 1);
+            ntp.add_shortcut("GitHub", "github.com")
+                .expect("add normalized shortcut");
+            assert!(ntp.move_shortcut(1, 0));
+            ntp.prefs.show_clock_greeting = true;
+            ntp.prefs.show_most_visited = true;
+            ntp.prefs.background = NewTabBackground::Ambient(AmbientPreset::BotanicalEmerald);
+            ntp.prefs.scrim_opacity_pct = 62;
+            ntp.dismiss_suggested("news.ycombinator.com");
+
+            persist_ntp_shortcuts(&storage, &ntp);
+            persist_ntp_prefs(&storage, &ntp);
+            persist_ntp_dismissed(&storage, &ntp);
+            storage.flush(true).expect("flush session 1");
+            storage.shutdown().expect("shutdown session 1");
+        }
+
+        // Session 2: reopen SQLite DB and confirm exact state survives restart.
+        {
+            let storage = StorageHandle::open_file(&db_path).expect("open session 2");
+            let mut ntp = load_ntp_state(&storage, &seed_bookmarks);
+            assert_eq!(ntp.shortcuts.len(), 2);
+            assert_eq!(ntp.shortcuts[0].title, "GitHub");
+            assert_eq!(ntp.shortcuts[0].url, "https://github.com");
+            assert_eq!(ntp.shortcuts[1].title, "Rust");
+            assert!(ntp.prefs.show_clock_greeting);
+            assert!(ntp.prefs.show_most_visited);
+            assert_eq!(
+                ntp.prefs.background,
+                NewTabBackground::Ambient(AmbientPreset::BotanicalEmerald)
+            );
+            assert_eq!(ntp.prefs.scrim_opacity_pct, 62);
+            assert!(ntp.dismissed_hosts.contains("news.ycombinator.com"));
+
+            // Also verify Most Visited computation from SQLite history excludes pinned & dismissed hosts.
+            storage
+                .enqueue_write(StorageWriteOp::RecordVisit(HistoryRecord {
+                    url: "https://github.com/rust-lang/rust".to_owned(),
+                    title: "GitHub Rust".to_owned(),
+                    visited_at_secs: 500,
+                }))
+                .unwrap();
+            storage
+                .enqueue_write(StorageWriteOp::RecordVisit(HistoryRecord {
+                    url: "https://news.ycombinator.com/".to_owned(),
+                    title: "Hacker News".to_owned(),
+                    visited_at_secs: 501,
+                }))
+                .unwrap();
+            storage
+                .enqueue_write(StorageWriteOp::RecordVisit(HistoryRecord {
+                    url: "https://en.wikipedia.org/wiki/Rust".to_owned(),
+                    title: "Wikipedia".to_owned(),
+                    visited_at_secs: 502,
+                }))
+                .unwrap();
+            storage.flush(true).unwrap();
+
+            let rows = storage.history_snapshot(50).unwrap();
+            let visits: Vec<HistoryVisitInput> = rows
+                .into_iter()
+                .map(|r| HistoryVisitInput {
+                    title: r.title,
+                    url: r.url,
+                    visit_count: r.visit_count,
+                    visited_at_secs: r.visited_at_secs,
+                })
+                .collect();
+            let mv = compute_most_visited(
+                &visits,
+                &ntp.shortcuts,
+                &ntp.dismissed_hosts,
+                MAX_MOST_VISITED_TILES,
+            );
+            assert_eq!(mv.len(), 1);
+            assert_eq!(mv[0].host, "en.wikipedia.org");
+
+            // Remove all shortcuts -> persists explicit empty array so Session 3 does not re-seed defaults.
+            ntp.remove_shortcut(0);
+            ntp.remove_shortcut(0);
+            assert!(ntp.shortcuts.is_empty());
+            persist_ntp_shortcuts(&storage, &ntp);
+            storage.flush(true).unwrap();
+            storage.shutdown().unwrap();
+        }
+
+        // Session 3: empty Speed Dial remains empty across restart.
+        {
+            let storage = StorageHandle::open_file(&db_path).expect("open session 3");
+            let ntp = load_ntp_state(&storage, &seed_bookmarks);
+            assert!(
+                ntp.shortcuts.is_empty(),
+                "explicitly emptied Speed Dial must stay empty across restarts"
+            );
+            storage.shutdown().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
