@@ -3487,6 +3487,7 @@ dependencies = [
  "petal-core",
  "petal-metrics",
  "slint",
+ "windows",
  "windows-sys 0.59.0",
 ]
 

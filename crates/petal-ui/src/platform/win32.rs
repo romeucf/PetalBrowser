@@ -6,6 +6,7 @@
 
 mod branding;
 mod chrome_motion;
+mod color_text;
 mod default_browser;
 mod desktop;
 mod download_shell;
@@ -5455,6 +5456,12 @@ fn draw_text_line(
     color: COLORREF,
 ) {
     if right <= left || bottom <= top || text.is_empty() {
+        return;
+    }
+    // Color emoji cannot be drawn by GDI; route them through DirectWrite (CPU software target).
+    if color_text::contains_emoji(text)
+        && color_text::draw_color_text(dc, text, (left, top, right, bottom), color)
+    {
         return;
     }
     let mut wide: Vec<u16> = text.encode_utf16().collect();

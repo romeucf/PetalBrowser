@@ -21,6 +21,7 @@ slint = { version = "1.9", default-features = false, features = ["compat-1-2", "
 
 [target.'cfg(windows)'.dependencies]
 accesskit_windows = "=0.35.0"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
