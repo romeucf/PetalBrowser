@@ -660,10 +660,26 @@ impl WebView2EngineAdapter {
         unsafe {
             // A download click can give an unrelated popup the same user activation.
             // Without a host handler, WebView2 opens it outside Petal's tab and filter policy.
+            // Always handled by the host; navigable http(s) targets (target=_blank,
+            // Ctrl/middle-click) are routed into a new Petal tab.
+            let popup_inbox = self.events.clone();
+            let popup_internal = v.internal_html.clone();
             v.web.add_NewWindowRequested(
-                &NewWindowRequestedEventHandler::create(Box::new(|_, args| {
-                    args.ok_or_else(windows::core::Error::empty)?
-                        .SetHandled(true)
+                &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+                    let args = args.ok_or_else(windows::core::Error::empty)?;
+                    args.SetHandled(true)?;
+                    if popup_internal.get() {
+                        return Ok(());
+                    }
+                    let mut raw_uri = PWSTR::null();
+                    args.Uri(&raw mut raw_uri)?;
+                    let url = take_pwstr(raw_uri);
+                    if is_navigable_http_url(&url) {
+                        popup_inbox
+                            .borrow_mut()
+                            .push(PageEvent::OpenLinkInNewTab { tab: id, url });
+                    }
+                    Ok(())
                 })),
                 &raw mut token,
             )?;

@@ -982,37 +982,47 @@ impl Browser {
         {
             self.windows[w_idx].tabs.activate_tab(existing_id)?;
             self.sync_visibility(w_idx)?;
-        } else if self.windows[w_idx]
-            .tabs
-            .get_tab(active)
-            .is_some_and(|t| t.target == NavigationTarget::NativeHome)
-        {
-            self.open_native_surface_in(w_idx, active, NavigationTarget::NativeHistory, "History")?;
         } else {
-            let profile = self.windows[w_idx]
-                .tabs
-                .get_tab(active)
-                .map_or(ProfileMode::Normal, |t| t.profile);
-            let host_hwnd = self.windows[w_idx].content_hwnd;
-            let id = self.engine.create_tab_in_host(
-                host_hwnd,
-                CreateTabRequest {
-                    profile,
-                    initial_target: NavigationTarget::NativeHistory,
-                    pinned: false,
-                },
-            )?;
-            self.windows[w_idx].tabs.open_tab(
-                id,
-                profile,
-                NavigationTarget::NativeHistory,
-                "History",
-                false,
-            )?;
-            self.sync_visibility(w_idx)?;
+            self.open_new_surface_tab_in(w_idx, active, NavigationTarget::NativeHistory, "History")?;
         }
         self.windows[w_idx].focus_history_search_next = true;
         Ok(())
+    }
+    /// Opens a native surface in a new tab (or focuses an existing one) without replacing the current tab.
+    fn open_new_surface_tab_in(
+        &mut self,
+        w_idx: usize,
+        active: TabId,
+        target: NavigationTarget,
+        title: &str,
+    ) -> Result<()> {
+        if let Some(existing_id) = self.windows[w_idx]
+            .tabs
+            .tabs()
+            .iter()
+            .find(|t| t.target == target)
+            .map(|t| t.id)
+        {
+            self.windows[w_idx].tabs.activate_tab(existing_id)?;
+            return self.sync_visibility(w_idx);
+        }
+        let profile = self.windows[w_idx]
+            .tabs
+            .get_tab(active)
+            .map_or(ProfileMode::Normal, |t| t.profile);
+        let host_hwnd = self.windows[w_idx].content_hwnd;
+        let id = self.engine.create_tab_in_host(
+            host_hwnd,
+            CreateTabRequest {
+                profile,
+                initial_target: target.clone(),
+                pinned: false,
+            },
+        )?;
+        self.windows[w_idx]
+            .tabs
+            .open_tab(id, profile, target, title, false)?;
+        self.sync_visibility(w_idx)
     }
     fn refresh_detected_browsers(&mut self) {
         self.detected_browsers = browser_import::detect_installed_browsers();
@@ -1515,7 +1525,7 @@ impl Browser {
                 )?;
             }
             UiCommand::OpenDownloads => {
-                self.open_native_surface_in(
+                self.open_new_surface_tab_in(
                     w_idx,
                     active,
                     NavigationTarget::NativeDownloads,
