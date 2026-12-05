@@ -542,6 +542,43 @@ impl DownloadsPage {
         self.row_at(y).map(|row| row.index)
     }
 
+    pub(super) fn points_at_action(
+        &self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        downloads: &[Arc<DownloadViewItem>],
+    ) -> bool {
+        let (left, right) = self.bounds(width);
+        let toolbar = Toolbar::new(left, right);
+        let index = self.hit(x, y, width);
+        let (x, y) = (self.logical(x), self.logical(y));
+        if toolbar.folder.contains(x, y)
+            || toolbar.clear.contains(x, y)
+            || toolbar.filters().any(|(_, rect)| rect.contains(x, y))
+        {
+            return true;
+        }
+        let doc_y = y + self.scroll;
+        if self
+            .toast_rect(left, right, self.logical(height))
+            .is_some_and(|rect| rect.contains(x, doc_y))
+        {
+            return self.feedback.as_ref().is_some_and(|feedback| feedback.undo);
+        }
+        let Some((index, row)) = index.zip(self.row_at(doc_y)) else {
+            return false;
+        };
+        let Some(item) = downloads.get(index) else {
+            return false;
+        };
+        let quick = self.hovered == Some(index) || self.focused == Some(item.id);
+        item.can_open()
+            || action_buttons(row, left, right, item, quick)
+                .any(|(rect, _, _)| rect.contains(x, doc_y))
+    }
+
     fn row_at(&self, y: u32) -> Option<&Row> {
         let section = self
             .sections

@@ -20,12 +20,17 @@ use windows_sys::Win32::UI::Controls::{
     DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_CHECKED, ODS_DISABLED, ODS_FOCUS, ODS_GRAYED,
     ODS_SELECTED, ODT_MENU,
 };
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, GetWindowRect, HMENU, InsertMenuItemW, MENUINFO, MENUITEMINFOW,
     MFS_CHECKED, MFS_DISABLED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_DATA, MIIM_FTYPE, MIIM_ID,
     MIIM_STATE, MIIM_STRING, MIM_BACKGROUND, MSGF_MENU, SPI_GETHIGHCONTRAST, SetMenuInfo,
     SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN, TrackPopupMenu,
     WM_DRAWITEM, WM_ENTERIDLE, WM_MEASUREITEM,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetMenuItemCount, GetMenuItemID, GetMenuItemRect, IDC_ARROW, LoadCursorW,
+    SetCursor, WM_MOUSEMOVE, WM_NCDESTROY, WM_SETCURSOR, WindowFromPoint,
 };
 
 enum MenuRow {
@@ -90,7 +95,8 @@ const CONTENT_INSET_LEFT: u32 = 40;
 const CONTENT_INSET_RIGHT: u32 = 20;
 
 thread_local! {
-    static PENDING_FRAME: Cell<Option<HWND>> = const { Cell::new(None) };
+    static PENDING_POPUP: Cell<Option<(HWND, HMENU, bool)>> = const { Cell::new(None) };
+    static POINTER_POPUP: Cell<HWND> = const { Cell::new(ptr::null_mut()) };
     static ACTIVE_ROWS: RefCell<Vec<ActiveRow>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -443,7 +449,7 @@ fn track_rows(hwnd: HWND, anchor: POINT, rows: Vec<ActiveRow>) -> Option<UiComma
         let mut chosen = 0;
         if populate(menu, owner_draw, &rows) {
             ACTIVE_ROWS.with(|slot| *slot.borrow_mut() = rows);
-            PENDING_FRAME.set(owner_draw.then_some(hwnd));
+            PENDING_POPUP.set(Some((hwnd, menu, owner_draw)));
             chosen = TrackPopupMenu(
                 menu,
                 TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN,
@@ -453,7 +459,11 @@ fn track_rows(hwnd: HWND, anchor: POINT, rows: Vec<ActiveRow>) -> Option<UiComma
                 hwnd,
                 ptr::null(),
             );
-            PENDING_FRAME.set(None);
+            PENDING_POPUP.set(None);
+            let popup = POINTER_POPUP.replace(ptr::null_mut());
+            if !popup.is_null() {
+                RemoveWindowSubclass(popup, Some(menu_pointer_proc), MENU_POINTER_SUBCLASS);
+            }
         }
         let selected = usize::try_from(chosen)
             .ok()
@@ -533,11 +543,26 @@ pub(super) unsafe fn handle_message(
     if msg == WM_ENTERIDLE
         && wparam == MSGF_MENU as WPARAM
         && lparam != 0
-        && PENDING_FRAME.get() == Some(hwnd)
+        && let Some((owner, menu, owner_draw)) = PENDING_POPUP.get()
+        && owner == hwnd
     {
-        PENDING_FRAME.set(None);
-        let dpi = state.borrow().chrome_scale_dpi;
-        round_popup_frame(lparam as HWND, dpi);
+        PENDING_POPUP.set(None);
+        let popup = lparam as HWND;
+        if owner_draw {
+            round_popup_frame(popup, state.borrow().chrome_scale_dpi);
+        }
+        // SAFETY: The menu popup belongs to this UI thread and TrackPopupMenu owns its lifetime.
+        if unsafe {
+            SetWindowSubclass(
+                popup,
+                Some(menu_pointer_proc),
+                MENU_POINTER_SUBCLASS,
+                menu as usize,
+            )
+        } != 0
+        {
+            POINTER_POPUP.set(popup);
+        }
         return Some(0);
     }
     if wparam != 0 || lparam == 0 {
@@ -579,6 +604,66 @@ pub(super) unsafe fn handle_message(
         _ => return None,
     }
     Some(1)
+}
+
+const MENU_POINTER_SUBCLASS: usize = 0x5061;
+
+unsafe extern "system" fn menu_pointer_proc(
+    popup: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    subclass: usize,
+    menu: usize,
+) -> LRESULT {
+    if msg == WM_NCDESTROY {
+        POINTER_POPUP.set(ptr::null_mut());
+        // SAFETY: Remove the callback before the popup HWND is destroyed.
+        unsafe { RemoveWindowSubclass(popup, Some(menu_pointer_proc), subclass) };
+    }
+    // Win32 menu tracking may capture input, so update after processing mouse movement as well.
+    let result =
+        (msg == WM_MOUSEMOVE).then(|| unsafe { DefSubclassProc(popup, msg, wparam, lparam) });
+    if matches!(msg, WM_MOUSEMOVE | WM_SETCURSOR) && POINTER_POPUP.get() == popup {
+        let mut point = POINT { x: 0, y: 0 };
+        // SAFETY: The popup is current and TrackPopupMenu keeps the supplied HMENU alive.
+        unsafe {
+            if GetCursorPos(&raw mut point) != 0 && WindowFromPoint(point) == popup {
+                let menu = menu as HMENU;
+                let position = (0..GetMenuItemCount(menu)).find(|&pos| {
+                    let mut rect = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    u32::try_from(pos).is_ok_and(|index| {
+                        GetMenuItemRect(ptr::null_mut(), menu, index, &raw mut rect) != 0
+                            && (rect.left..rect.right).contains(&point.x)
+                            && (rect.top..rect.bottom).contains(&point.y)
+                    })
+                });
+                let enabled = position
+                    .and_then(|pos| usize::try_from(GetMenuItemID(menu, pos)).ok())
+                    .and_then(|id| id.checked_sub(1))
+                    .is_some_and(|index| {
+                        ACTIVE_ROWS.with(|rows| {
+                            matches!(
+                                rows.borrow().get(index),
+                                Some(ActiveRow::Item { enabled: true, .. })
+                            )
+                        })
+                    });
+                if enabled {
+                    super::pointer_cursor::show(popup);
+                    return result.unwrap_or(1);
+                }
+                SetCursor(LoadCursorW(ptr::null_mut(), IDC_ARROW));
+            }
+        }
+    }
+    // SAFETY: The subclass forwards each unhandled message to the next procedure.
+    result.unwrap_or_else(|| unsafe { DefSubclassProc(popup, msg, wparam, lparam) })
 }
 
 fn round_popup_frame(popup: HWND, dpi: u32) {

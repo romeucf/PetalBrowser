@@ -1538,8 +1538,10 @@ impl EngineAdapter for WebView2EngineAdapter {
     fn navigate(&mut self, id: TabId, target: NavigationTarget) -> Result<()> {
         let t = self.tab(id)?;
         if let NavigationTarget::Url(url) = &target {
-            if !url.split_once("://").is_some_and(|(s, _)| {
-                s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("http")
+            if !url.split_once("://").is_some_and(|(scheme, _)| {
+                ["https", "http", "file"]
+                    .iter()
+                    .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
             }) {
                 return Err(EngineError::InvalidTarget(url.clone()));
             }
@@ -1910,6 +1912,73 @@ mod tests {
 
     #[test]
     #[ignore = "requires installed Evergreen and an interactive Windows session"]
+    fn evergreen_opens_a_local_html_file_and_its_relative_stylesheet() {
+        use std::time::{Duration, Instant};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        };
+
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(
+            folder.path().join("local # page.html"),
+            r#"<!doctype html><title>Petal local page</title><link rel="stylesheet" href="page.css"><h1>Local document</h1>"#,
+        )
+        .unwrap();
+        std::fs::write(folder.path().join("page.css"), "h1 { color: #123456 }").unwrap();
+        let directory = folder
+            .path()
+            .to_str()
+            .unwrap()
+            .replace('\\', "/")
+            .replace(' ', "%20");
+        let url = format!("file:///{directory}/local%20%23%20page.html");
+        let parent = test_window();
+        let mut engine =
+            WebView2EngineAdapter::new(parent.0 as isize, folder.path().join("profile"), |_| false)
+                .unwrap();
+        let id = engine
+            .create_tab(CreateTabRequest::normal(NavigationTarget::Url(url)))
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut finished = None;
+        while finished.is_none() && Instant::now() < deadline {
+            let mut msg = MSG::default();
+            unsafe {
+                while PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&raw const msg);
+                    DispatchMessageW(&raw const msg);
+                }
+            }
+            finished = engine.drain_events().iter().find_map(|event| match event {
+                PageEvent::Finished(tab, success) if *tab == id => Some(*success),
+                _ => None,
+            });
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(finished, Some(true));
+
+        let (tx, rx) = mpsc::channel();
+        unsafe {
+            engine.view(id).unwrap().web.ExecuteScript(
+                w!("document.title + ' | ' + getComputedStyle(document.querySelector('h1')).color"),
+                &webview2_com::ExecuteScriptCompletedHandler::create(Box::new(
+                    move |status, value| {
+                        let _ = tx.send(status.map(|()| value));
+                        Ok(())
+                    },
+                )),
+            )
+        }
+        .unwrap();
+        let actual = wait_with_pump(rx).unwrap().unwrap();
+        engine.shutdown().unwrap();
+        unsafe { DestroyWindow(parent) }.unwrap();
+        assert_eq!(actual, r#""Petal local page | rgb(18, 52, 86)""#);
+    }
+
+    #[test]
+    #[ignore = "requires installed Evergreen and an interactive Windows session"]
     fn evergreen_internal_html_loads_and_sends_ready() {
         use std::time::{Duration, Instant};
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -2153,7 +2222,7 @@ mod tests {
         );
         assert!(engine.environments.iter().all(Option::is_none));
         assert!(matches!(
-            engine.navigate(normal, NavigationTarget::Url("file:///test".into())),
+            engine.navigate(normal, NavigationTarget::Url("data:text/html,test".into())),
             Err(EngineError::InvalidTarget(_))
         ));
         engine.destroy_tab(normal).expect("close");

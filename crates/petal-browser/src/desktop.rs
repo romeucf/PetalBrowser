@@ -75,6 +75,27 @@ impl Shields {
     }
 }
 
+fn is_google_shopping_document(url: &str) -> bool {
+    // WebView2 supplies a canonical URL. Match the authority before inspecting Shopping routes.
+    let Some(("http" | "https", rest)) = url.split_once("://") else {
+        return false;
+    };
+    let (host, route) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    match host {
+        "shopping.google.com" => return true,
+        "google.com" | "www.google.com" | "google.com.br" | "www.google.com.br" => {}
+        _ => return false,
+    }
+    let (route, _) = route.split_once('#').unwrap_or((route, ""));
+    let (path, query) = route.split_once('?').unwrap_or((route, ""));
+    path == "/shopping"
+        || path.starts_with("/shopping/")
+        || (path == "/search"
+            && query
+                .split('&')
+                .any(|param| matches!(param, "udm=28" | "tbm=shop")))
+}
+
 impl ResourcePolicy for Shields {
     fn prepare(&self) {
         // Verify and deserialize once before WebView2 starts delivering resource requests.
@@ -82,7 +103,9 @@ impl ResourcePolicy for Shields {
     }
 
     fn enabled(&self, document: &str) -> bool {
-        !document.is_empty() && !self.engine().is_domain_allowlisted(document)
+        !document.is_empty()
+            && !is_google_shopping_document(document)
+            && !self.engine().is_domain_allowlisted(document)
     }
 
     fn blocks(&self, url: &str, document: &str, kind: &str, method: &str) -> bool {
@@ -2980,6 +3003,36 @@ mod tests {
             storage.shutdown().unwrap();
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shields_exempts_only_google_shopping_documents() {
+        let shields = Shields {
+            profile: PathBuf::new(),
+            engine: std::cell::OnceCell::from(petal_adblock::AdblockEngine::empty()),
+        };
+        for url in [
+            "https://shopping.google.com/",
+            "https://www.google.com/shopping",
+            "https://www.google.com/shopping/product/42?hl=pt-BR",
+            "https://www.google.com/search?q=fone&udm=28",
+            "https://www.google.com.br/search?tbm=shop&q=fone#results",
+        ] {
+            assert!(!shields.enabled(url), "shields should allow {url}");
+        }
+        for url in [
+            "https://www.google.com/search?q=fone",
+            "https://www.google.com/search?q=udm=28",
+            "https://www.google.com/search?q=fone&udm=2#udm=28",
+            "https://www.google.com/search?tbm=shopping",
+            "https://www.google.com/shopping-list",
+            "https://www.google.com/maps?udm=28",
+            "https://www.google.com.evil.example/search?udm=28",
+            "https://www.google.com@evil.example/shopping",
+            "https://evil.example/shopping",
+        ] {
+            assert!(shields.enabled(url), "shields should filter {url}");
+        }
     }
 
     #[test]

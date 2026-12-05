@@ -18,6 +18,7 @@ mod import_passwords_view;
 mod main_menu;
 mod omnibox_popup;
 mod password_prompt;
+mod pointer_cursor;
 mod tab_motion;
 mod win_auth;
 pub use default_browser::{
@@ -3134,38 +3135,67 @@ fn update_native_surface_hover(state: &mut SharedWindowState, x: u32, y: u32) ->
     import_changed || history_changed || list_changed || home_changed
 }
 
-fn set_home_shortcut_cursor(hwnd: HWND, state: &SharedWindowState) -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, IDC_HAND, SetCursor};
+fn points_at_action(state: &SharedWindowState, x: u32, y: u32) -> bool {
+    use crate::{history_layout::HistoryPageHit, home_layout::HomePageHit};
 
-    if !home_view::is_plain_new_tab(state) || state.is_fullscreen {
+    if let Some(hit) = hit_test_chrome(state, x, y) {
+        return match hit {
+            ChromeHover::BackButton => state.last_model.as_ref().is_none_or(|m| m.can_go_back),
+            ChromeHover::ForwardButton => {
+                state.last_model.as_ref().is_none_or(|m| m.can_go_forward)
+            }
+            _ => true,
+        };
+    }
+    if !state.showing_native_home || y >= state.client_height_px {
         return false;
     }
-    let mut point = POINT { x: 0, y: 0 };
-    // SAFETY: The point is writable and hwnd owns the client coordinates.
-    if unsafe { GetCursorPos(&raw mut point) == 0 || ScreenToClient(hwnd, &raw mut point) == 0 } {
+    if state.native_home_show_downloads {
+        let top = downloads_view::body_top(state);
+        return y.checked_sub(top).is_some_and(|body_y| {
+            state.downloads_page.points_at_action(
+                x,
+                body_y,
+                state.client_width_px,
+                state.client_height_px - top,
+                &state.downloads,
+            )
+        });
+    }
+    if state.is_fullscreen {
         return false;
     }
-    let (Ok(x), Ok(y)) = (u32::try_from(point.x), u32::try_from(point.y)) else {
-        return false;
-    };
-    let hit = home_view::hit_test_home_page(
-        state,
-        chrome_logical_px(x, state.chrome_scale_dpi),
-        chrome_logical_px(y, state.chrome_scale_dpi),
-        state.strip_height_px,
-    );
-    if !matches!(
-        hit,
-        Some(
-            crate::home_layout::HomePageHit::PinnedTile(_)
-                | crate::home_layout::HomePageHit::PinnedTileMenu(_)
-        )
-    ) {
+    let x = chrome_logical_px(x, state.chrome_scale_dpi);
+    let y = chrome_logical_px(y, state.chrome_scale_dpi);
+    let top = state.strip_height_px;
+    if y < top {
         return false;
     }
-    // SAFETY: IDC_HAND is a shared Windows cursor resource.
-    unsafe { SetCursor(LoadCursorW(ptr::null_mut(), IDC_HAND)) };
-    true
+    if state.native_home_show_history {
+        return history_view::hit_test_history_page(state, x, y, top).is_some_and(|hit| {
+            !matches!(
+                hit,
+                HistoryPageHit::SearchBox
+                    | HistoryPageHit::Inert
+                    | HistoryPageHit::DialogBackdrop
+                    | HistoryPageHit::MenuBackdrop
+            )
+        });
+    }
+    if state.native_home_show_import_passwords {
+        return import_passwords_view::hit_test_import_page(state, x, y, top).is_some();
+    }
+    home_view::is_plain_new_tab(state)
+        && home_view::hit_test_home_page(state, x, y, top).is_some_and(|hit| {
+            !matches!(
+                hit,
+                HomePageHit::SearchBox
+                    | HomePageHit::ModalNameField
+                    | HomePageHit::ModalUrlField
+                    | HomePageHit::ModalBackdrop
+                    | HomePageHit::DrawerBackdrop
+            )
+        })
 }
 
 unsafe fn handle_wm_mousemove(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, lparam: LPARAM) {
@@ -4266,15 +4296,15 @@ unsafe extern "system" fn wnd_proc(
             let state = unsafe { (*state_ptr).borrow() };
             hit_test_nc(hwnd, &state, sx, sy)
         }
-        windows_sys::Win32::UI::WindowsAndMessaging::WM_SETCURSOR
-            if !state_ptr.is_null()
-                && wparam as HWND == hwnd
-                && (lparam & 0xFFFF) == ht_lresult(HTCLIENT) =>
-        {
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_SETCURSOR if !state_ptr.is_null() => {
             // SAFETY: state_ptr is valid on the UI thread.
-            let handled = unsafe { (*state_ptr).try_borrow() }
-                .is_ok_and(|state| set_home_shortcut_cursor(hwnd, &state));
+            let handled =
+                pointer_cursor::client_point(hwnd, wparam, lparam).is_some_and(|(x, y)| {
+                    unsafe { (*state_ptr).try_borrow() }
+                        .is_ok_and(|state| points_at_action(&state, x, y))
+                });
             if handled {
+                pointer_cursor::show(hwnd);
                 1
             } else {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -6053,6 +6083,20 @@ mod tests {
 
         let layout = win.render(&model).expect("render obsidian chrome");
         let geom = ChromeGeometry::compute(1000, true);
+        {
+            let state = win.state.borrow();
+            let at = |rect: crate::theme::RectPx| {
+                points_at_action(
+                    &state,
+                    scale_px_for_dpi(rect.center_x(), state.chrome_scale_dpi),
+                    scale_px_for_dpi(rect.center_y(), state.chrome_scale_dpi),
+                )
+            };
+            assert!(at(geom.forward_btn));
+            assert!(at(geom.menu_btn));
+            assert!(!at(geom.omnibox_rect));
+            assert_eq!(at(geom.back_btn), model.can_go_back);
+        }
 
         // Verify '+' button is immediately adjacent to the last tab (not stranded at far right).
         let last_tab = layout.visible_tabs.last().expect("last tab");
@@ -6202,6 +6246,7 @@ mod tests {
 
         let dpi = win.window_dpi();
         let y = win.state.borrow().chrome_height() + scale_px_for_dpi(231, dpi);
+        assert!(points_at_action(&win.state.borrow(), 100, y));
         queue_click(win.hwnd, &win.state, 100, y);
         assert_eq!(
             win.drain_commands(),
@@ -6232,6 +6277,11 @@ mod tests {
 
         let layout = history_view::compute_history_layout(&win.state.borrow(), 72);
         let row = &layout.sections[0].rows[0];
+        assert!(points_at_action(
+            &win.state.borrow(),
+            scale_px_for_dpi(row.row_rect.x1 + 80, win.window_dpi()),
+            scale_px_for_dpi(row.row_rect.center_y(), win.window_dpi()),
+        ));
 
         // Click on the history row -> Navigate to URL.
         queue_click(
@@ -6958,6 +7008,21 @@ mod tests {
 
         // Left-click first Speed Dial tile navigates in current tab.
         let layout = home_view::compute_home_layout(&win.state.borrow(), 72);
+        {
+            let state = win.state.borrow();
+            let at = |rect: crate::theme::RectPx| {
+                points_at_action(
+                    &state,
+                    scale_px_for_dpi(rect.center_x(), state.chrome_scale_dpi),
+                    scale_px_for_dpi(rect.center_y(), state.chrome_scale_dpi),
+                )
+            };
+            assert!(at(layout.pinned_tiles[0].card_rect));
+            assert!(at(layout.pinned_tiles[0].menu_btn_rect));
+            assert!(at(layout.add_tile_rect.expect("add shortcut tile")));
+            assert!(at(layout.customize_btn));
+            assert!(!at(layout.search_rect.expect("search field")));
+        }
         let tile0 = layout.pinned_tiles[0].card_rect;
         queue_click(win.hwnd, &win.state, tile0.center_x(), tile0.center_y());
         assert_eq!(

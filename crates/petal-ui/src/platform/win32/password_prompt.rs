@@ -385,6 +385,22 @@ unsafe extern "system" fn prompt_wnd_proc(
     let state = unsafe { &*state_ptr };
 
     match msg {
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_SETCURSOR
+            if super::pointer_cursor::client_point(hwnd, wparam, lparam).is_some_and(
+                |(x, y)| {
+                    state.try_borrow().is_ok_and(|st| {
+                        let dpi = st.dpi.max(96);
+                        st.visible
+                            && PromptLayout::compute()
+                                .hit_test(x.saturating_mul(96) / dpi, y.saturating_mul(96) / dpi)
+                                .is_some()
+                    })
+                },
+            ) =>
+        {
+            super::pointer_cursor::show(hwnd);
+            1
+        }
         WM_MOUSEACTIVATE => isize::try_from(MA_NOACTIVATE).unwrap_or(3),
         WM_MOUSEMOVE => {
             let (px, py) = (

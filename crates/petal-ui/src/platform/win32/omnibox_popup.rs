@@ -423,6 +423,20 @@ unsafe extern "system" fn popup_wnd_proc(
     let state = unsafe { &*state_ptr };
 
     match msg {
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_SETCURSOR
+            if super::pointer_cursor::client_point(hwnd, wparam, lparam).is_some_and(
+                |(_, y)| {
+                    state.try_borrow().is_ok_and(|st| {
+                        st.visible
+                            && row_index_at(to_i32(y).unwrap_or(i32::MAX), st.dpi, st.items.len())
+                                .is_some()
+                    })
+                },
+            ) =>
+        {
+            super::pointer_cursor::show(hwnd);
+            1
+        }
         WM_MOUSEACTIVATE => isize::try_from(MA_NOACTIVATE).unwrap_or(3),
         WM_LBUTTONDOWN => 0,
         WM_MOUSEMOVE => {
