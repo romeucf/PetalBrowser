@@ -1657,6 +1657,196 @@ mod tests {
         assert!(!desktop.window.state.borrow().wallpaper_missing);
     }
 
+    fn capture_editor_bgra(editor: super::HWND, w: i32, h: i32) -> Vec<u8> {
+        use windows_sys::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+            DIB_RGB_COLORS, DeleteDC, DeleteObject, RGBQUAD, SelectObject,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            PRF_CHILDREN, PRF_CLIENT, PRF_ERASEBKGND, SendMessageW, WM_PRINT,
+        };
+
+        unsafe {
+            let mem_dc = CreateCompatibleDC(std::ptr::null_mut());
+            assert!(!mem_dc.is_null());
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: u32::try_from(std::mem::size_of::<BITMAPINFOHEADER>()).unwrap_or(40),
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: [RGBQUAD {
+                    rgbBlue: 0,
+                    rgbGreen: 0,
+                    rgbRed: 0,
+                    rgbReserved: 0,
+                }],
+            };
+            let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(
+                mem_dc,
+                &raw const bmi,
+                DIB_RGB_COLORS,
+                &raw mut bits_ptr,
+                std::ptr::null_mut(),
+                0,
+            );
+            assert!(!bmp.is_null() && !bits_ptr.is_null());
+            let old = SelectObject(mem_dc, bmp.cast());
+            let flags = usize::try_from(PRF_CLIENT | PRF_CHILDREN | PRF_ERASEBKGND).unwrap_or(0);
+            SendMessageW(
+                editor,
+                WM_PRINT,
+                mem_dc as usize,
+                isize::try_from(flags).unwrap_or(0),
+            );
+            let len = usize::try_from(w * h * 4).unwrap_or(0);
+            let out = std::slice::from_raw_parts(bits_ptr.cast::<u8>(), len).to_vec();
+            SelectObject(mem_dc, old);
+            DeleteObject(bmp.cast());
+            DeleteDC(mem_dc);
+            out
+        }
+    }
+
+    fn count_white_erase_runs(bgra: &[u8], w: i32) -> usize {
+        // Detect horizontal runs (>= 6px) of pure white or Windows system-gray (#F0F0F0)
+        // caused by unhandled WM_ERASEBKGND or unclipped copy-bits.
+        let stride = usize::try_from(w.max(1)).unwrap_or(1) * 4;
+        let mut runs = 0_usize;
+        for row in bgra.chunks_exact(stride) {
+            let mut streak = 0_usize;
+            for px in row.chunks_exact(4) {
+                let (b, g, r) = (px[0], px[1], px[2]);
+                let is_erase_white =
+                    (r >= 248 && g >= 248 && b >= 248) || (r == g && g == b && r >= 238);
+                if is_erase_white {
+                    streak += 1;
+                    if streak == 6 {
+                        runs += 1;
+                    }
+                } else {
+                    streak = 0;
+                }
+            }
+        }
+        runs
+    }
+
+    fn assert_editor_scrolls_cleanly(editor: super::HWND, label: &str) {
+        use super::SendMessageW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetClientRect, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, WM_MOUSEWHEEL,
+        };
+        unsafe {
+            // Size editor to a compact laptop viewport height so scrolling is active.
+            SetWindowPos(
+                editor,
+                std::ptr::null_mut(),
+                0,
+                0,
+                1100,
+                420,
+                SWP_NOMOVE | SWP_NOZORDER,
+            );
+            let mut rc = std::mem::zeroed();
+            GetClientRect(editor, &raw mut rc);
+            let (w, h) = (rc.right, rc.bottom);
+
+            let down = usize::from(u16::from_ne_bytes((-120_i16).to_ne_bytes())) << 16;
+            let up = usize::from(120_u16) << 16;
+            for _ in 0..4 {
+                SendMessageW(editor, WM_MOUSEWHEEL, down, 0);
+            }
+            let mid_bgra = capture_editor_bgra(editor, w, h);
+            assert_eq!(
+                count_white_erase_runs(&mid_bgra, w),
+                0,
+                "scrolled-down {label} editor must have zero white erase artifacts"
+            );
+
+            for _ in 0..4 {
+                SendMessageW(editor, WM_MOUSEWHEEL, up, 0);
+            }
+            let top_bgra = capture_editor_bgra(editor, w, h);
+            assert_eq!(
+                count_white_erase_runs(&top_bgra, w),
+                0,
+                "scrolled-back-up {label} editor must have zero white erase artifacts"
+            );
+        }
+    }
+
+    #[test]
+    fn background_editor_scrolls_down_and_up_without_white_artifacts() {
+        use super::{SendMessageW, WM_LBUTTONUP};
+
+        let mut desktop = DesktopChrome::open_window(false).expect("create desktop chrome");
+        let model = ChromeViewModel {
+            showing_native_home: true,
+            ..Default::default()
+        };
+        desktop.window.render(&model).expect("render Home");
+        let (drawer, themes, dpi) = {
+            let state = desktop.window.state.borrow();
+            let layout = super::compute_home_layout(&state, model.chrome_height_px());
+            (
+                layout.customize_btn,
+                layout.drawer.bg_editor_btn,
+                state.chrome_scale_dpi,
+            )
+        };
+        let hwnd = desktop.window.hwnd;
+        for button in [drawer, themes] {
+            let x = super::scale_px_for_dpi(button.center_x(), dpi);
+            let y = super::scale_px_for_dpi(button.center_y(), dpi);
+            let point = isize::try_from((y << 16) | x).expect("valid mouse coordinates");
+            unsafe { SendMessageW(hwnd, WM_LBUTTONUP, 0, point) };
+        }
+        let editor = desktop.window.state.borrow().home_editor_hwnd;
+        assert!(!editor.is_null());
+        assert_editor_scrolls_cleanly(editor, "Background");
+    }
+
+    #[test]
+    fn clock_editor_scrolls_down_and_up_without_white_artifacts() {
+        use super::{SendMessageW, WM_LBUTTONUP};
+
+        let mut desktop = DesktopChrome::open_window(false).expect("create desktop chrome");
+        let model = ChromeViewModel {
+            showing_native_home: true,
+            ..Default::default()
+        };
+        desktop.window.render(&model).expect("render Home");
+        let (drawer, edit_clock, dpi) = {
+            let state = desktop.window.state.borrow();
+            let layout = super::compute_home_layout(&state, model.chrome_height_px());
+            (
+                layout.customize_btn,
+                layout.drawer.clock_settings_btn,
+                state.chrome_scale_dpi,
+            )
+        };
+        let hwnd = desktop.window.hwnd;
+        for button in [drawer, edit_clock] {
+            let x = super::scale_px_for_dpi(button.center_x(), dpi);
+            let y = super::scale_px_for_dpi(button.center_y(), dpi);
+            let point = isize::try_from((y << 16) | x).expect("valid mouse coordinates");
+            unsafe { SendMessageW(hwnd, WM_LBUTTONUP, 0, point) };
+        }
+        let editor = desktop.window.state.borrow().home_editor_hwnd;
+        assert!(!editor.is_null());
+        assert_editor_scrolls_cleanly(editor, "Clock");
+    }
+
     #[test]
     fn desktop_startup_creates_a_working_downloads_search_editor() {
         let mut desktop = DesktopChrome::open_window(false).expect("create desktop chrome");

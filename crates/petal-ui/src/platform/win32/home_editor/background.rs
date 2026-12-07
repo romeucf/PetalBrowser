@@ -18,12 +18,12 @@ use crate::platform::win32::color_from_u32;
 use crate::platform::win32::history_view::{draw_text_rect, paint_rect_rounded};
 use crate::platform::win32::{branding, home_view::paint_home_background};
 use crate::theme::{RectPx, RgbHex, colors};
-use windows_sys::Win32::Foundation::{HWND, RECT};
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateRoundRectRgn, DC_BRUSH, DIB_RGB_COLORS,
-    DeleteObject, ExtSelectClipRgn, FillRect, GetStockObject, HDC, RDW_ALLCHILDREN, RDW_ERASE,
-    RDW_INVALIDATE, RGN_AND, RedrawWindow, RestoreDC, SRCCOPY, SaveDC, SelectObject,
-    SetDCBrushColor, StretchDIBits,
+    DeleteObject, ExtSelectClipRgn, FillRect, GetStockObject, HDC, LPtoDP, RDW_ALLCHILDREN,
+    RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RGN_AND, RedrawWindow, RestoreDC, SRCCOPY, SaveDC,
+    SelectObject, SetDCBrushColor, StretchDIBits,
 };
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
@@ -467,7 +467,9 @@ impl Draft {
             } else {
                 editor.button.0
             };
-            let pen = if active || focused {
+            let pen = if active {
+                editor.accent_thick_pen
+            } else if focused {
                 editor.accent_pen
             } else if hovered {
                 editor.hover_pen
@@ -648,7 +650,7 @@ fn repaint(hwnd: HWND) {
             hwnd,
             ptr::null(),
             ptr::null_mut(),
-            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
         )
     };
 }
@@ -706,14 +708,28 @@ fn draw_bitmap(dc: HDC, rect: RECT, source_w: u32, source_h: u32, bits: &[u8], r
     // SAFETY: The header describes the top-down BGRA slice and GDI consumes it synchronously.
     unsafe {
         let saved = SaveDC(dc);
-        let region = CreateRoundRectRgn(
-            rect.left,
-            rect.top,
-            rect.right,
-            rect.bottom,
-            radius_px,
-            radius_px,
-        );
+        let mut pts = [
+            POINT {
+                x: rect.left,
+                y: rect.top,
+            },
+            POINT {
+                x: rect.right,
+                y: rect.bottom,
+            },
+        ];
+        let region = if LPtoDP(dc, pts.as_mut_ptr(), 2) != 0 {
+            CreateRoundRectRgn(pts[0].x, pts[0].y, pts[1].x, pts[1].y, radius_px, radius_px)
+        } else {
+            CreateRoundRectRgn(
+                rect.left,
+                rect.top,
+                rect.right,
+                rect.bottom,
+                radius_px,
+                radius_px,
+            )
+        };
         if saved != 0 && !region.is_null() {
             ExtSelectClipRgn(dc, region, RGN_AND);
         }

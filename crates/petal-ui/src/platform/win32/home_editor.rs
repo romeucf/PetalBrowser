@@ -17,9 +17,10 @@ use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateRoundRectRgn,
     CreateSolidBrush, DC_BRUSH, DeleteDC, DeleteObject, EndPaint, ExtSelectClipRgn, FillRect,
     GRADIENT_FILL_RECT_V, GRADIENT_RECT, GetStockObject, GradientFill, HBRUSH, HDC, HPEN,
-    IntersectClipRect, InvalidateRect, PAINTSTRUCT, PS_SOLID, RGN_AND, RestoreDC, RoundRect,
-    SRCCOPY, SaveDC, SelectObject, SetBkColor, SetBkMode, SetDCBrushColor, SetTextColor,
-    TRANSPARENT, TRIVERTEX,
+    IntersectClipRect, InvalidateRect, LPtoDP, OPAQUE, PAINTSTRUCT, PS_SOLID, RDW_ALLCHILDREN,
+    RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RGN_AND, RedrawWindow, RestoreDC, RoundRect, SRCCOPY,
+    SaveDC, SelectObject, SetBkColor, SetBkMode, SetDCBrushColor, SetTextColor, TRANSPARENT,
+    TRIVERTEX,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
@@ -40,13 +41,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetDlgCtrlID, GetDlgItem, GetParent, GetWindowLongPtrW, IDC_HAND, IsChild,
     IsDialogMessageW, KillTimer, LoadCursorW, MSG, MapDialogRect, MoveWindow, PostMessageW,
     SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_TOP, SW_SHOW, SWP_NOACTIVATE,
-    SWP_NOZORDER, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
-    WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CTLCOLORDLG, WM_CTLCOLOREDIT,
-    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND, WM_GETFONT, WM_INITDIALOG,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCPAINT, WM_PAINT, WM_PRINT, WM_PRINTCLIENT, WM_SETCURSOR,
-    WM_SETFOCUS, WM_SETFONT, WM_SIZE, WM_TIMER, WM_VSCROLL, WS_CHILD, WS_CLIPCHILDREN, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    SWP_NOCOPYBITS, SWP_NOREDRAW, SWP_NOZORDER, SendMessageW, SetCursor, SetTimer,
+    SetWindowLongPtrW, SetWindowTextW, ShowWindow, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DRAWITEM,
+    WM_ERASEBKGND, WM_GETFONT, WM_INITDIALOG, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCPAINT, WM_PAINT,
+    WM_PRINT, WM_PRINTCLIENT, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SIZE, WM_TIMER, WM_VSCROLL,
+    WS_CHILD, WS_CLIPCHILDREN, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use super::WM_MOUSELEAVE;
@@ -174,6 +175,7 @@ struct Editor {
     border_pen: HPEN,
     hover_pen: HPEN,
     accent_pen: HPEN,
+    accent_thick_pen: HPEN,
     danger_pen: HPEN,
     error_pen: HPEN,
 }
@@ -258,6 +260,7 @@ impl Drop for Editor {
             self.border_pen,
             self.hover_pen,
             self.accent_pen,
+            self.accent_thick_pen,
             self.danger_pen,
             self.error_pen,
         ] {
@@ -381,6 +384,15 @@ fn create_editor(owner: HWND, page: EditorPage, dpi: u32) -> HWND {
         hover_pen: unsafe { CreatePen(PS_SOLID, 1, color_from_u32(colors::BORDER_STRONG)) },
         accent_pen: unsafe {
             CreatePen(PS_SOLID, 1, color_from_u32(colors::OMNIBOX_BORDER_FOCUSED))
+        },
+        accent_thick_pen: unsafe {
+            CreatePen(
+                PS_SOLID,
+                i32::try_from(scale_px_for_dpi(2, dpi.max(96)))
+                    .unwrap_or(2)
+                    .max(2),
+                color_from_u32(colors::OMNIBOX_BORDER_FOCUSED),
+            )
         },
         danger_pen: unsafe { CreatePen(PS_SOLID, 1, color_from_u32(colors::DANGER_GHOST_BORDER)) },
         error_pen: unsafe { CreatePen(PS_SOLID, 1, color_from_u32(colors::AUDIO_MUTED)) },
@@ -510,6 +522,10 @@ unsafe extern "system" fn dialog_proc(
             editor.control_colors(wparam as HDC, lparam as HWND, msg == WM_CTLCOLORSTATIC) as isize
         }
         WM_ERASEBKGND => 1,
+        WM_PRINTCLIENT => {
+            editor.paint_page(hwnd, wparam as HDC);
+            1
+        }
         WM_PAINT => {
             let mut paint: PAINTSTRUCT = unsafe { std::mem::zeroed() };
             let dc = unsafe { BeginPaint(hwnd, &raw mut paint) };
@@ -908,6 +924,18 @@ impl Editor {
         unsafe {
             let id = u16::try_from(GetDlgCtrlID(control)).unwrap_or(0);
             let disabled = IsWindowEnabled(control) == 0;
+            let parent = GetParent(control);
+            let is_edit = self
+                .controls
+                .borrow()
+                .iter()
+                .any(|c| c.hwnd == control && c.kind == ControlKind::Edit)
+                || (!parent.is_null()
+                    && self
+                        .controls
+                        .borrow()
+                        .iter()
+                        .any(|c| c.hwnd == parent && c.kind == ControlKind::Combo));
             let text = if disabled {
                 colors::TEXT_MUTED
             } else if id == STATUS {
@@ -917,7 +945,7 @@ impl Editor {
             } else {
                 colors::TEXT_PRIMARY
             };
-            let (fill, brush) = if !label {
+            let (fill, brush) = if !label || is_edit {
                 (colors::OMNIBOX_FILL, self.field.0)
             } else if id == STATUS {
                 if read_edit_text(control).trim().is_empty() {
@@ -930,9 +958,7 @@ impl Editor {
             } else {
                 (colors::SURFACE_CARD, self.card.0)
             };
-            if label {
-                SetBkMode(dc, i32::try_from(TRANSPARENT).unwrap_or(1));
-            }
+            SetBkMode(dc, i32::try_from(OPAQUE).unwrap_or(2));
             SetTextColor(dc, color_from_u32(text));
             SetBkColor(dc, color_from_u32(fill));
             brush
@@ -1432,7 +1458,7 @@ impl Editor {
                         r.top,
                         cw,
                         ch,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW,
                     )
                 };
             }
@@ -1443,7 +1469,7 @@ impl Editor {
         if !defer.is_null() {
             unsafe { EndDeferWindowPos(defer) };
         }
-        unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+        redraw_all(hwnd);
     }
 
     fn scroll(&self, hwnd: HWND, message: u32, wparam: WPARAM) {
@@ -1595,7 +1621,7 @@ impl Editor {
                 if matches!(id, SHOW_GREETING | SHOW_DATE) {
                     page.sync_fields(hwnd);
                 }
-                unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+                redraw_all(hwnd);
             }
             _ if (CLOCK_COLOR_CHIP..CLOCK_COLOR_CHIP + 3).contains(&id) => {
                 let line = usize::from(id - CLOCK_COLOR_CHIP);
@@ -1905,14 +1931,18 @@ fn preview_gradient(dc: HDC, bounds: RECT, corner: i32) {
     }
     // SAFETY: The region and gradient data are local to this synchronous GDI draw.
     unsafe {
-        let region = CreateRoundRectRgn(
-            bounds.left,
-            bounds.top,
-            bounds.right,
-            bounds.bottom,
-            corner,
-            corner,
-        );
+        let mut pts = [
+            windows_sys::Win32::Foundation::POINT {
+                x: bounds.left,
+                y: bounds.top,
+            },
+            windows_sys::Win32::Foundation::POINT {
+                x: bounds.right,
+                y: bounds.bottom,
+            },
+        ];
+        LPtoDP(dc, pts.as_mut_ptr(), 2);
+        let region = CreateRoundRectRgn(pts[0].x, pts[0].y, pts[1].x, pts[1].y, corner, corner);
         if !region.is_null() {
             ExtSelectClipRgn(dc, region, RGN_AND);
             let vertex = |x, y, rgb: u32| TRIVERTEX {
@@ -1981,6 +2011,11 @@ unsafe extern "system" fn control_proc(
     let editor = unsafe { editor_ptr(parent).as_ref() };
     let id = u16::try_from(item).unwrap_or(0);
     if let Some(editor) = editor {
+        let is_button = editor
+            .controls
+            .borrow()
+            .iter()
+            .any(|c| c.id == id && c.kind == ControlKind::Button);
         let is_combo = editor
             .controls
             .borrow()
@@ -2073,7 +2108,7 @@ unsafe extern "system" fn control_proc(
                 draw_combo(parent, hwnd, id, wparam as HDC, editor, true);
                 return 0;
             }
-            WM_ERASEBKGND if is_combo => return 1,
+            WM_ERASEBKGND if is_combo || is_button => return 1,
             WM_NCPAINT if is_combo => return 0,
             _ => {}
         }
@@ -2215,9 +2250,21 @@ fn selected(hwnd: HWND, id: u16) -> usize {
     usize::try_from(send(hwnd, id, CB_GETCURSEL, 0, 0)).unwrap_or(0)
 }
 
+fn redraw_all(hwnd: HWND) {
+    // Repaint the dialog surface and every child control cleanly without stale copy-bits.
+    unsafe {
+        RedrawWindow(
+            hwnd,
+            ptr::null(),
+            ptr::null_mut(),
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
+    }
+}
+
 fn status(hwnd: HWND, message: &str) {
     set_text(hwnd, STATUS, message);
-    unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+    redraw_all(hwnd);
 }
 
 impl ClockDraft {
