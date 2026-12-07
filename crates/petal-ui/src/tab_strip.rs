@@ -453,6 +453,7 @@ mod tests {
             group_id: group,
             is_pinned: pinned,
             is_active: id == 1,
+            is_loading: false,
             lifecycle_state: TabLifecycleState::Active,
             audio_state: AudioState::Silent,
             is_keep_active: false,

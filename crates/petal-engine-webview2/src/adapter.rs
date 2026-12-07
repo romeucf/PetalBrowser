@@ -300,8 +300,8 @@ pub enum PageEvent {
     Source(TabId, String),
     /// Page title changed.
     Title(TabId, String),
-    /// Current site icon in 16 by 16 RGBA pixels.
-    Favicon(TabId, Option<Box<[u8; 1024]>>),
+    /// Source URL and its current site icon in 16 by 16 RGBA pixels.
+    Favicon(TabId, String, Option<Box<[u8; 1024]>>),
     /// Navigation began.
     Loading(TabId),
     /// Navigation ended, with its success flag.
@@ -686,19 +686,45 @@ impl WebView2EngineAdapter {
                 &raw mut token,
             )?;
             self.bind_context_menu(id, v, &env, &mut token)?;
+        }
+        self.bind_navigation_events(id, v, env, &mut token)?;
+        self.bind_internal_messages(id, v, &mut token)?;
+        self.bind_audio(id, v)?;
+        self.bind_favicon(id, v)?;
+        self.bind_shortcuts(id, v, &mut token)?;
+        Ok(())
+    }
+    fn bind_navigation_events(
+        &self,
+        id: TabId,
+        v: &View,
+        env: ICoreWebView2Environment,
+        token: &mut i64,
+    ) -> windows::core::Result<()> {
+        // SAFETY: The live view owns these registrations and COM writes to the supplied token.
+        unsafe {
             let inbox = self.events.clone();
             let routes = v.filters.clone();
             let internal = v.internal_html.clone();
             let pending_internal_navigation = v.pending_internal_navigation.clone();
+            let navigation = Rc::new(Cell::new(None));
+            let started_navigation = navigation.clone();
             v.web.add_NavigationStarting(
                 &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
-                    if internal.get()
-                        && let Some(args) = args.as_ref()
+                    let Some(args) = args else { return Ok(()) };
+                    let is_internal = internal.get();
+                    if is_internal
+                        && !Self::guard_internal_navigation(&args, &pending_internal_navigation)?
                     {
-                        return Self::guard_internal_navigation(args, &pending_internal_navigation);
+                        return Ok(());
                     }
-                    if let (Some(web), Some(args)) =
-                        (sender.filter(|_| routes.borrow().has_policy()), args)
+                    let mut navigation_id = 0;
+                    args.NavigationId(&raw mut navigation_id)?;
+                    if started_navigation.replace(Some(navigation_id)) != Some(navigation_id) {
+                        inbox.borrow_mut().push(PageEvent::Loading(id));
+                    }
+                    if !is_internal
+                        && let Some(web) = sender.filter(|_| routes.borrow().has_policy())
                     {
                         let mut uri = PWSTR::null();
                         args.Uri(&raw mut uri)?;
@@ -706,11 +732,9 @@ impl WebView2EngineAdapter {
                             .borrow_mut()
                             .navigation(&web, &env, &take_pwstr(uri))?;
                     }
-                    let event = PageEvent::Loading(id);
-                    inbox.borrow_mut().push(event);
                     Ok(())
                 })),
-                &raw mut token,
+                token,
             )?;
             let inbox = self.events.clone();
             let routes = v.filters.clone();
@@ -727,17 +751,23 @@ impl WebView2EngineAdapter {
                         dom_inbox.borrow_mut().push(PageEvent::History(id));
                         Ok(())
                     })),
-                    &raw mut token,
+                    token,
                 );
             }
             let routes = v.filters.clone();
             let internal = v.internal_html.clone();
             v.web.add_NavigationCompleted(
                 &NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
-                    let mut ok = BOOL::default();
-                    if let Some(args) = args {
-                        args.IsSuccess(&raw mut ok)?;
+                    let Some(args) = args else { return Ok(()) };
+                    let mut navigation_id = 0;
+                    args.NavigationId(&raw mut navigation_id)?;
+                    // A superseded navigation can complete after the replacement has started.
+                    if navigation.get() != Some(navigation_id) {
+                        return Ok(());
                     }
+                    navigation.set(None);
+                    let mut ok = BOOL::default();
+                    args.IsSuccess(&raw mut ok)?;
                     if ok.as_bool()
                         && !internal.get()
                         && let Some(web) = sender
@@ -749,29 +779,26 @@ impl WebView2EngineAdapter {
                         .push(PageEvent::Finished(id, ok.as_bool()));
                     Ok(())
                 })),
-                &raw mut token,
+                token,
             )?;
-            self.bind_internal_messages(id, v, &mut token)?;
-            self.bind_audio(id, v)?;
-            self.bind_favicon(id, v)?;
-            self.bind_shortcuts(id, v, &mut token)?;
         }
         Ok(())
     }
     fn guard_internal_navigation(
         args: &ICoreWebView2NavigationStartingEventArgs,
         pending: &Cell<bool>,
-    ) -> windows::core::Result<()> {
+    ) -> windows::core::Result<bool> {
         let mut uri = PWSTR::null();
         // SAFETY: The callback owns args and the out pointer is valid for this call.
         unsafe { args.Uri(&raw mut uri) }?;
         let uri = take_pwstr(uri);
         // NavigateToString starts with a data URI even though script sees about:blank.
         let app_load = pending.replace(false);
-        if uri != "about:blank" && !(app_load && uri.starts_with("data:text/html")) {
+        let allowed = uri == "about:blank" || (app_load && uri.starts_with("data:text/html"));
+        if !allowed {
             unsafe { args.SetCancel(true) }?;
         }
-        Ok(())
+        Ok(allowed)
     }
     fn bind_context_menu(
         &self,
@@ -1107,6 +1134,9 @@ impl WebView2EngineAdapter {
                         let inbox = inbox.clone();
                         let current = generation.clone();
                         if let Some(web) = sender {
+                            let mut source = PWSTR::null();
+                            web.Source(&raw mut source)?;
+                            let source = take_pwstr(source);
                             web.cast::<ICoreWebView2_15>()?.GetFavicon(
                                 COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
                                 &GetFaviconCompletedHandler::create(Box::new(
@@ -1115,7 +1145,11 @@ impl WebView2EngineAdapter {
                                             let pixels = stream
                                                 .filter(|_| status.is_ok())
                                                 .and_then(|s| decode_icon(&s).ok());
-                                            inbox.borrow_mut().push(PageEvent::Favicon(id, pixels));
+                                            inbox.borrow_mut().push(PageEvent::Favicon(
+                                                id,
+                                                source.clone(),
+                                                pixels,
+                                            ));
                                         }
                                         Ok(())
                                     },
@@ -1205,7 +1239,7 @@ impl WebView2EngineAdapter {
         events.retain(|event| {
             let id = match event {
                 PageEvent::Source(id, _)
-                | PageEvent::Favicon(id, _)
+                | PageEvent::Favicon(id, _, _)
                 | PageEvent::Title(id, _)
                 | PageEvent::Loading(id)
                 | PageEvent::History(id)

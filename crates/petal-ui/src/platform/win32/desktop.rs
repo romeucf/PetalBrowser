@@ -595,6 +595,10 @@ pub fn dispatch_windows(chromes: &[&DesktopChrome]) -> Result<bool, UiError> {
             _ => {}
         }
         for chrome in chromes {
+            let clock_editor = chrome.window.state.borrow().home_editor_hwnd;
+            if super::home_editor::dispatch_editor(clock_editor, &msg) {
+                return Ok(true);
+            }
             if chrome.timer != 0
                 && msg.hwnd == chrome.window.hwnd
                 && msg.message == windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER
@@ -1336,6 +1340,192 @@ mod tests {
         desktop.window.render(&model).expect("return to Home");
         assert!(read_edit_text(desktop.home_search_edit).is_empty());
         assert!(desktop.window.state.borrow().native_home_search.is_empty());
+    }
+
+    #[test]
+    fn home_search_button_submits_text_from_the_native_editor() {
+        use super::{SendMessageW, WM_LBUTTONUP};
+        use crate::UiCommand;
+
+        let mut desktop = DesktopChrome::open_window(false).expect("create desktop chrome");
+        let model = ChromeViewModel {
+            showing_native_home: true,
+            ..Default::default()
+        };
+        desktop.window.render(&model).expect("render Home");
+
+        let click_search = |window: &super::Win32ChromeWindow| {
+            let coords = {
+                let state = window.state.borrow();
+                let layout = super::compute_home_layout(&state, model.chrome_height_px());
+                let button = layout.search_submit_btn.expect("search button");
+                let scale = |px| super::scale_px_for_dpi(px, state.chrome_scale_dpi);
+                let x = scale(button.center_x());
+                let y = scale(button.center_y() - state.home_scroll_y);
+                isize::try_from((y << 16) | x).expect("mouse coordinates")
+            };
+            // SAFETY: The hidden window belongs to this UI thread.
+            unsafe { SendMessageW(window.hwnd, WM_LBUTTONUP, 0, coords) };
+        };
+
+        click_search(&desktop.window);
+        assert!(desktop.window.drain_commands().is_empty());
+
+        // SAFETY: This EDIT belongs to the hidden window and can send EN_CHANGE.
+        assert_ne!(
+            unsafe { SetWindowTextW(desktop.home_search_edit, wide("flower").as_ptr()) },
+            0
+        );
+        desktop.window.drain_commands();
+        click_search(&desktop.window);
+        assert_eq!(
+            desktop.window.drain_commands(),
+            [UiCommand::Navigate("flower".into())]
+        );
+        assert!(read_edit_text(desktop.home_search_edit).is_empty());
+    }
+
+    #[test]
+    fn home_clock_editor_saves_inside_the_home_window() {
+        use super::{SendMessageW, WM_LBUTTONUP};
+        use crate::UiCommand;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, GetDlgItem, GetParent, IsWindow, MSG, PM_REMOVE, PeekMessageW,
+            WM_COMMAND,
+        };
+
+        let mut desktop = DesktopChrome::open_window(false).expect("create desktop chrome");
+        let model = ChromeViewModel {
+            showing_native_home: true,
+            ..Default::default()
+        };
+        desktop.window.render(&model).expect("render Home");
+        let (customize, edit_button, dpi) = {
+            let state = desktop.window.state.borrow();
+            let layout = super::compute_home_layout(&state, model.chrome_height_px());
+            (
+                layout.customize_btn,
+                layout.drawer.clock_settings_btn,
+                state.chrome_scale_dpi,
+            )
+        };
+        let hwnd = desktop.window.hwnd;
+        for button in [customize, edit_button] {
+            let x = super::scale_px_for_dpi(button.center_x(), dpi);
+            let y = super::scale_px_for_dpi(button.center_y(), dpi);
+            let point = isize::try_from((y << 16) | x).expect("valid mouse coordinates");
+            unsafe { SendMessageW(hwnd, WM_LBUTTONUP, 0, point) };
+        }
+        let editor = desktop.window.state.borrow().home_editor_hwnd;
+        assert!(!editor.is_null());
+        assert_eq!(unsafe { GetParent(editor) }, hwnd);
+        unsafe {
+            let greeting = GetDlgItem(editor, 105);
+            assert_ne!(SetWindowTextW(greeting, wide("Hello, Petal").as_ptr()), 0);
+            SendMessageW(editor, WM_COMMAND, 1, 0);
+
+            let result = super::super::home_editor::EDITOR_RESULT;
+            let mut message: MSG = std::mem::zeroed();
+            assert_ne!(
+                PeekMessageW(&raw mut message, hwnd, result, result, PM_REMOVE),
+                0
+            );
+            DispatchMessageW(&raw const message);
+            assert_eq!(IsWindow(editor), 0);
+        }
+        assert!(matches!(
+            desktop.window.drain_commands().as_slice(),
+            [UiCommand::UpdateNewTabPrefs(prefs)] if prefs.clock.greeting_text == "Hello, Petal"
+        ));
+    }
+
+    #[test]
+    fn background_editor_saves_a_theme_and_keeps_the_custom_colors() {
+        use super::{SendMessageW, WM_LBUTTONUP};
+        use crate::UiCommand;
+        use crate::ntp_state::{AmbientPreset, GradientEffect, NewTabBackground};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CB_SETCURSEL, DispatchMessageW, GetDlgItem, GetParent, MSG, PM_REMOVE, PeekMessageW,
+            WM_COMMAND,
+        };
+
+        let mut desktop = DesktopChrome::open_window(false).expect("create desktop chrome");
+        let mut model = ChromeViewModel {
+            showing_native_home: true,
+            ..Default::default()
+        };
+        desktop.window.render(&model).expect("render Home");
+        let (drawer, themes, dpi) = {
+            let state = desktop.window.state.borrow();
+            let layout = super::compute_home_layout(&state, model.chrome_height_px());
+            (
+                layout.customize_btn,
+                layout.drawer.bg_editor_btn,
+                state.chrome_scale_dpi,
+            )
+        };
+        let hwnd = desktop.window.hwnd;
+        let open = || {
+            for button in [drawer, themes] {
+                let x = super::scale_px_for_dpi(button.center_x(), dpi);
+                let y = super::scale_px_for_dpi(button.center_y(), dpi);
+                let point = isize::try_from((y << 16) | x).expect("valid mouse coordinates");
+                unsafe { SendMessageW(hwnd, WM_LBUTTONUP, 0, point) };
+            }
+        };
+        let save = |editor| {
+            let result = super::super::home_editor::EDITOR_RESULT;
+            unsafe {
+                SendMessageW(editor, WM_COMMAND, 1, 0);
+                let mut message: MSG = std::mem::zeroed();
+                assert_ne!(
+                    PeekMessageW(&raw mut message, hwnd, result, result, PM_REMOVE),
+                    0
+                );
+                DispatchMessageW(&raw const message);
+            }
+        };
+        open();
+        let editor = desktop.window.state.borrow().home_editor_hwnd;
+        assert!(!editor.is_null());
+        assert_eq!(unsafe { GetParent(editor) }, hwnd);
+        unsafe {
+            SendMessageW(GetDlgItem(editor, 209), CB_SETCURSEL, 2, 0);
+            SendMessageW(GetDlgItem(editor, 210), CB_SETCURSEL, 5, 0);
+            assert_ne!(
+                SetWindowTextW(GetDlgItem(editor, 220), wide("#3ABF94").as_ptr()),
+                0
+            );
+            assert_ne!(
+                SetWindowTextW(GetDlgItem(editor, 211), wide("25").as_ptr()),
+                0
+            );
+            SendMessageW(editor, WM_COMMAND, 208, 0);
+        }
+        save(editor);
+        let commands = desktop.window.drain_commands();
+        let [UiCommand::UpdateNewTabPrefs(prefs)] = commands.as_slice() else {
+            panic!("expected saved gradient preferences");
+        };
+        assert_eq!(prefs.background, NewTabBackground::CustomGradient);
+        assert_eq!(prefs.custom_gradient.effect, GradientEffect::Radial);
+        assert_eq!(prefs.custom_gradient.colors[0], 0x3A_BF_94);
+        assert_eq!(prefs.custom_gradient.direction, 5);
+        assert_eq!(prefs.custom_gradient.dim_pct, 25);
+        model.native_home.ntp_prefs = prefs.clone();
+        desktop.window.render(&model).expect("render gradient");
+
+        open();
+        let editor = desktop.window.state.borrow().home_editor_hwnd;
+        assert!(!editor.is_null());
+        unsafe { SendMessageW(editor, WM_COMMAND, 204, 0) };
+        save(editor);
+        assert!(matches!(
+            desktop.window.drain_commands().as_slice(),
+            [UiCommand::UpdateNewTabPrefs(p)] if
+                p.background == NewTabBackground::Ambient(AmbientPreset::Glacier)
+                && p.custom_gradient == prefs.custom_gradient
+        ));
     }
 
     #[test]

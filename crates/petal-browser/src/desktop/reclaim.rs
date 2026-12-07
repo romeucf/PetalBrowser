@@ -99,6 +99,7 @@ impl Browser {
                         .tab_snapshot(id)
                         .is_some_and(|s| s.lifecycle == TabLifecycleState::Discarded)
                     {
+                        self.windows[w_idx].loading.remove(&id);
                         live -= 1;
                     }
                 }

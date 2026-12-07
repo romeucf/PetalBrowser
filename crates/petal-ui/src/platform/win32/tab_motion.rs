@@ -5,11 +5,16 @@
 //! - Multi-tab opening rise + alpha reveal (handles rapid `Ctrl+T` cleanly).
 //! - Smooth collapsing ghost tabs on close (handles rapid `Ctrl+W` cleanly).
 //! - Smooth per-tab hover pill fade & active-tab highlight transition.
+//! - Interruptible hover bloom for the built-in tab favicon.
 
 use std::time::{Duration, Instant};
 
 use petal_core::TabId;
 
+use super::tab_favicon_motion::TabFaviconMotion;
+use crate::canvas::PixelCanvas;
+use crate::icons::FlowerPose;
+use crate::model::{ChromeViewModel, TabStripItem};
 use crate::motion::{AnimatedFloat, EaseCurve, durations, lerp_f32, progress};
 use crate::tab_strip::{
     NEW_TAB_BUTTON_WIDTH_PX, TabStripHit, TabStripLayout, VirtualizedTabStrip, VisibleTabSlot,
@@ -19,18 +24,23 @@ const DRAG_THRESHOLD_PX: u32 = 5;
 const SLIDE_DURATION: Duration = durations::FAST;
 const OPEN_DURATION: Duration = durations::NORMAL;
 const CLOSE_DURATION: Duration = durations::FAST;
+const BLOSSOM_OPEN_DURATION: Duration = durations::SLOW;
+const BLOSSOM_CLOSE_DURATION: Duration = durations::NORMAL;
 const MAX_CLOSING_GHOSTS: usize = 6;
 const MAX_OPENING_TABS: usize = 8;
 
 pub(super) struct TabMotion {
     pub(super) enabled: bool,
     pub(super) drag: Option<TabDrag>,
+    pub(super) favicons: TabFaviconMotion,
     opening: Vec<OpeningTab>,
     closing: Vec<ClosingTab>,
     settling: Option<TabId>,
     slides: Vec<Slide>,
     hover_levels: Vec<TabScalar>,
     hovered_tab: Option<TabId>,
+    blossom_levels: Vec<TabScalar>,
+    blossom_hover: Option<TabId>,
     active_levels: Vec<TabScalar>,
     active_tab: Option<TabId>,
     new_tab_x: AnimatedFloat,
@@ -98,12 +108,15 @@ impl TabMotion {
         Self {
             enabled,
             drag: None,
+            favicons: TabFaviconMotion::new(),
             opening: Vec::new(),
             closing: Vec::new(),
             settling: None,
             slides: Vec::new(),
             hover_levels: Vec::new(),
             hovered_tab: None,
+            blossom_levels: Vec::new(),
+            blossom_hover: None,
             active_levels: Vec::new(),
             active_tab: None,
             new_tab_x: AnimatedFloat::new(0.0),
@@ -149,6 +162,60 @@ impl TabMotion {
                 durations::INSTANT,
                 EaseCurve::OutExpo,
                 self.enabled,
+            );
+        }
+    }
+
+    pub(super) fn set_blossom_hover(&mut self, next: Option<TabId>) -> bool {
+        std::mem::replace(&mut self.blossom_hover, next) != next
+    }
+
+    pub(super) fn sync_blossom(
+        &mut self,
+        layout: &TabStripLayout,
+        model: &ChromeViewModel,
+        now: Instant,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        let visible_tab = |id| {
+            layout
+                .visible_tabs
+                .iter()
+                .find(|slot| slot.tab_id == id)
+                .and_then(|slot| model.tabs.get(slot.tab_index))
+        };
+        // Let an existing bloom relax during the loading or favicon transition.
+        self.blossom_levels.retain(|entry| {
+            visible_tab(entry.id).is_some_and(|tab| {
+                tab.favicon_rgba_16x16.is_none() || self.favicons.is_transitioning(entry.id)
+            })
+        });
+        let next = self.blossom_hover.filter(|&id| {
+            visible_tab(id).is_some_and(|tab| !tab.is_loading && tab.favicon_rgba_16x16.is_none())
+        });
+        if let Some(previous) = self
+            .blossom_levels
+            .iter_mut()
+            .find(|entry| entry.anim.target() > 0.0)
+        {
+            if Some(previous.id) == next {
+                return;
+            }
+            previous
+                .anim
+                .animate_to(0.0, now, BLOSSOM_CLOSE_DURATION, EaseCurve::Standard, true);
+        }
+        if let Some(id) = next {
+            set_scalar(
+                &mut self.blossom_levels,
+                id,
+                1.0,
+                now,
+                BLOSSOM_OPEN_DURATION,
+                EaseCurve::SpringSnappy,
+                true,
             );
         }
     }
@@ -401,6 +468,7 @@ impl TabMotion {
     }
 
     pub(super) fn advance(&mut self, now: Instant) {
+        self.favicons.advance(now);
         self.slides
             .retain(|slide| now.saturating_duration_since(slide.started) < SLIDE_DURATION);
         self.opening
@@ -419,6 +487,11 @@ impl TabMotion {
         }
         self.hover_levels
             .retain(|entry| entry.anim.is_active() || entry.anim.target() > 0.0);
+        for entry in &mut self.blossom_levels {
+            entry.anim.advance(now);
+        }
+        self.blossom_levels
+            .retain(|entry| entry.anim.is_active() || entry.anim.target() > 0.0);
         for entry in &mut self.active_levels {
             entry.anim.advance(now);
         }
@@ -426,15 +499,18 @@ impl TabMotion {
     }
 
     pub(super) fn has_frames(&self) -> bool {
-        !self.opening.is_empty()
+        self.favicons.has_frames()
+            || !self.opening.is_empty()
             || !self.closing.is_empty()
             || !self.slides.is_empty()
             || self.new_tab_x.is_active()
             || self.hover_levels.iter().any(|e| e.anim.is_active())
+            || self.blossom_levels.iter().any(|e| e.anim.is_active())
             || self.active_levels.iter().any(|e| e.anim.is_active())
     }
 
     pub(super) fn clear_frames(&mut self) {
+        self.favicons.clear();
         self.opening.clear();
         self.closing.clear();
         self.settling = None;
@@ -444,6 +520,11 @@ impl TabMotion {
             entry.anim.snap(entry.anim.target());
         }
         self.hover_levels.retain(|entry| entry.anim.target() > 0.0);
+        self.blossom_levels
+            .retain(|entry| self.enabled && entry.anim.target() > 0.0);
+        for entry in &mut self.blossom_levels {
+            entry.anim.snap(entry.anim.target());
+        }
         self.active_levels.clear();
     }
 }
@@ -476,6 +557,41 @@ fn set_scalar(
 }
 
 impl TabFrame<'_> {
+    pub(super) fn paint_favicon(
+        &self,
+        canvas: &mut PixelCanvas<'_>,
+        tab: &TabStripItem,
+        position: (i32, i32),
+    ) {
+        let (spread, lift) = self.petal_blossom(tab.id);
+        self.motion.favicons.paint(
+            canvas,
+            tab,
+            position,
+            FlowerPose::blossom(spread, lift),
+            self.motion.enabled,
+            self.now,
+        );
+    }
+
+    pub(super) fn petal_blossom(&self, id: TabId) -> (f32, f32) {
+        if !self.motion.enabled {
+            let lift = if self.motion.blossom_hover == Some(id) {
+                0.65
+            } else {
+                0.0
+            };
+            return (0.0, lift);
+        }
+        let spread = self
+            .motion
+            .blossom_levels
+            .iter()
+            .find(|entry| entry.id == id)
+            .map_or(0.0, |entry| entry.anim.value(self.now));
+        (spread, spread.min(1.0))
+    }
+
     pub(super) fn hit_test(&self, x: u32, y: u32) -> Option<TabStripHit> {
         let base_hit = VirtualizedTabStrip::new().hit_test(self.layout, x, y);
         let foreground = self.foreground();
@@ -664,6 +780,7 @@ mod tests {
                 group_id: None,
                 is_pinned: id == 1,
                 is_active: id == active_id,
+                is_loading: false,
                 lifecycle_state: TabLifecycleState::Active,
                 audio_state: AudioState::Silent,
                 is_keep_active: false,

@@ -7,11 +7,102 @@
 #![allow(clippy::cast_precision_loss)]
 
 use crate::canvas::PixelCanvas;
+use crate::motion::{lerp_f32, lerp_rgb, lerp_u8};
 use crate::theme::{RgbHex, colors};
 
 /// Draws the monochrome/branded Petal emblem (`16x16` bounding box) centered at `(cx, cy)`.
 pub fn draw_petal_favicon(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, accent: bool) {
-    let ring = if accent {
+    draw_blossoming_petal_favicon(canvas, cx, cy, accent, 0.0, 0.0);
+}
+
+pub(crate) fn draw_blossoming_petal_favicon(
+    canvas: &mut PixelCanvas<'_>,
+    cx: f32,
+    cy: f32,
+    accent: bool,
+    spread: f32,
+    lift: f32,
+) {
+    draw_petal_favicon_pose(
+        canvas,
+        cx,
+        cy,
+        accent,
+        FlowerPose::blossom(spread, lift),
+        1.0,
+    );
+}
+
+const PETALS: [(f32, f32, u8); 4] = [
+    (0.0, -1.0, 210),
+    (1.0, 0.0, 190),
+    (0.0, 1.0, 210),
+    (-1.0, 0.0, 190),
+];
+
+#[derive(Clone, Copy)]
+pub(crate) struct PetalLobe {
+    pub(crate) offset: f32,
+    pub(crate) scale: f32,
+    pub(crate) alpha: u8,
+    pub(crate) lift: f32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FlowerPose {
+    pub(crate) petals: [PetalLobe; 4],
+    pub(crate) rotation: f32,
+    pub(crate) core_scale: f32,
+    pub(crate) core_alpha: u8,
+    pub(crate) core_lift: f32,
+}
+
+impl FlowerPose {
+    pub(crate) fn blossom(spread: f32, lift: f32) -> Self {
+        Self {
+            petals: PETALS.map(|(_, _, alpha)| PetalLobe {
+                offset: 1.5 * spread,
+                scale: lerp_f32(1.0, 1.08, spread),
+                alpha: lerp_u8(alpha, alpha + 24, lift),
+                lift,
+            }),
+            rotation: 26.0 * spread,
+            core_scale: 1.0,
+            core_alpha: 255,
+            core_lift: lift,
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn mix(self, to: Self, t: f32) -> Self {
+        Self {
+            petals: std::array::from_fn(|i| {
+                let a = self.petals[i];
+                let b = to.petals[i];
+                PetalLobe {
+                    offset: lerp_f32(a.offset, b.offset, t),
+                    scale: lerp_f32(a.scale, b.scale, t),
+                    alpha: lerp_u8(a.alpha, b.alpha, t),
+                    lift: lerp_f32(a.lift, b.lift, t),
+                }
+            }),
+            rotation: lerp_f32(self.rotation, to.rotation, t),
+            core_scale: lerp_f32(self.core_scale, to.core_scale, t),
+            core_alpha: lerp_u8(self.core_alpha, to.core_alpha, t),
+            core_lift: lerp_f32(self.core_lift, to.core_lift, t),
+        }
+    }
+}
+
+pub(crate) fn draw_petal_favicon_pose(
+    canvas: &mut PixelCanvas<'_>,
+    cx: f32,
+    cy: f32,
+    accent: bool,
+    pose: FlowerPose,
+    opacity: f32,
+) {
+    let base = if accent {
         colors::ACCENT_INDIGO
     } else {
         colors::TEXT_SECONDARY
@@ -21,12 +112,32 @@ pub fn draw_petal_favicon(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, accent
     } else {
         colors::TEXT_SECONDARY
     };
-    // Four delicate petal lobes around a luminous center dot.
-    canvas.fill_circle(cx, cy - 3.6, 2.1, ring, 210);
-    canvas.fill_circle(cx + 3.6, cy, 2.1, ring, 190);
-    canvas.fill_circle(cx, cy + 3.6, 2.1, ring, 210);
-    canvas.fill_circle(cx - 3.6, cy, 2.1, ring, 190);
-    canvas.fill_circle(cx, cy, 2.0, core, 255);
+    let (sin, cos) = if pose.rotation == 0.0 {
+        (0.0, 1.0)
+    } else {
+        pose.rotation.to_radians().sin_cos()
+    };
+    for ((dx, dy, _), petal) in PETALS.into_iter().zip(pose.petals) {
+        let distance = 3.6 + petal.offset;
+        let x = cx + distance * (dx * cos - dy * sin);
+        let y = cy + distance * (dx * sin + dy * cos);
+        let color = lerp_rgb(base, colors::TEXT_PRIMARY, 0.18 * petal.lift);
+        canvas.fill_circle(
+            x,
+            y,
+            2.1 * petal.scale,
+            color,
+            lerp_u8(0, petal.alpha, opacity),
+        );
+    }
+    let core = lerp_rgb(core, colors::WHITE, 0.38 * pose.core_lift);
+    canvas.fill_circle(
+        cx,
+        cy,
+        2.0 * pose.core_scale,
+        core,
+        lerp_u8(0, pose.core_alpha, opacity),
+    );
 }
 
 /// Draws a thin-stroke left chevron (`<`) for the Back button.
@@ -352,4 +463,49 @@ pub fn draw_image_frame(canvas: &mut PixelCanvas<'_>, cx: f32, cy: f32, color: R
     canvas.draw_line_aa(cx - 4.8, cy + 3.6, cx - 0.8, cy + 0.2, 1.2, color, 255);
     canvas.draw_line_aa(cx - 0.8, cy + 0.2, cx + 1.6, cy + 2.4, 1.2, color, 255);
     canvas.draw_line_aa(cx + 1.6, cy + 2.4, cx + 4.8, cy - 0.6, 1.2, color, 255);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::motion::EaseCurve;
+
+    #[test]
+    fn petal_blossom_preserves_resting_pixels_and_stays_inside_the_icon_slot() {
+        const SIDE: u32 = 20;
+        const BYTES: usize = (SIDE * SIDE * 4) as usize;
+        let (cx, cy) = (10.0, 10.0);
+        for accent in [false, true] {
+            let mut legacy = [0; BYTES];
+            let mut canvas = PixelCanvas::new(&mut legacy, SIDE, SIDE);
+            let (ring, core) = if accent {
+                (colors::ACCENT_INDIGO, colors::TEXT_PRIMARY)
+            } else {
+                (colors::TEXT_SECONDARY, colors::TEXT_SECONDARY)
+            };
+            canvas.fill_circle(cx, cy - 3.6, 2.1, ring, 210);
+            canvas.fill_circle(cx + 3.6, cy, 2.1, ring, 190);
+            canvas.fill_circle(cx, cy + 3.6, 2.1, ring, 210);
+            canvas.fill_circle(cx - 3.6, cy, 2.1, ring, 190);
+            canvas.fill_circle(cx, cy, 2.0, core, 255);
+
+            let mut rest = [0; BYTES];
+            let mut canvas = PixelCanvas::new(&mut rest, SIDE, SIDE);
+            draw_petal_favicon(&mut canvas, cx, cy, accent);
+            assert_eq!(rest, legacy);
+
+            for step in 1_u8..=100 {
+                let mut frame = [0; BYTES];
+                let mut canvas = PixelCanvas::new(&mut frame, SIDE, SIDE);
+                let spread = EaseCurve::SpringSnappy.sample(f32::from(step) / 100.0);
+                draw_blossoming_petal_favicon(&mut canvas, cx, cy, accent, spread, spread.min(1.0));
+                for (i, pixel) in frame.chunks_exact(4).enumerate() {
+                    let (x, y) = (i % SIDE as usize, i / SIDE as usize);
+                    if !(2..18).contains(&x) || !(2..18).contains(&y) {
+                        assert_eq!(pixel, [0; 4]);
+                    }
+                }
+            }
+        }
+    }
 }

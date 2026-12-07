@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use petal_core::{BookmarkRecord, extract_host_from_url, site_key_from_url};
 
@@ -80,26 +81,44 @@ pub enum AmbientPreset {
     BotanicalEmerald,
     /// Obsidian + subtle twilight plum-rose glow.
     ObsidianRose,
+    /// A steel-blue spotlight with a cool horizon.
+    Glacier,
+    /// Warm copper and burgundy across a diagonal sky.
+    EmberDusk,
+    /// A soft lilac and violet aurora.
+    LavenderHaze,
+    /// A deep ocean-blue and teal aurora.
+    BlueHour,
 }
 
 impl AmbientPreset {
+    /// Presets in the order shown in Home's theme gallery.
+    pub const ALL: [Self; 7] = [
+        Self::MidnightIndigo,
+        Self::BotanicalEmerald,
+        Self::ObsidianRose,
+        Self::Glacier,
+        Self::EmberDusk,
+        Self::LavenderHaze,
+        Self::BlueHour,
+    ];
+
     /// Stable serialization slug.
     pub const fn slug(self) -> &'static str {
         match self {
             Self::MidnightIndigo => "midnight-indigo",
             Self::BotanicalEmerald => "botanical-emerald",
             Self::ObsidianRose => "obsidian-rose",
+            Self::Glacier => "glacier",
+            Self::EmberDusk => "ember-dusk",
+            Self::LavenderHaze => "lavender-haze",
+            Self::BlueHour => "blue-hour",
         }
     }
 
     /// Parses a preset from its serialization slug.
     pub fn from_slug(slug: &str) -> Option<Self> {
-        match slug {
-            "midnight-indigo" => Some(Self::MidnightIndigo),
-            "botanical-emerald" => Some(Self::BotanicalEmerald),
-            "obsidian-rose" => Some(Self::ObsidianRose),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|preset| preset.slug() == slug)
     }
 
     /// Display label shown in the Customize drawer.
@@ -108,16 +127,55 @@ impl AmbientPreset {
             Self::MidnightIndigo => "Midnight Indigo",
             Self::BotanicalEmerald => "Botanical Emerald",
             Self::ObsidianRose => "Obsidian Rose",
+            Self::Glacier => "Glacier",
+            Self::EmberDusk => "Ember Dusk",
+            Self::LavenderHaze => "Lavender Haze",
+            Self::BlueHour => "Blue Hour",
         }
     }
 
     /// `(glow_a, strength_a, glow_b, strength_b)` parameters for `PixelCanvas::fill_ambient_gradient`.
-    pub const fn gradient_params(self) -> (RgbHex, f32, RgbHex, f32) {
+    pub const fn ambient_glows(self) -> Option<(RgbHex, f32, RgbHex, f32)> {
         match self {
-            Self::MidnightIndigo => (0x6E_7B_F2, 0.16, 0x10_B9_81, 0.06),
-            Self::BotanicalEmerald => (0x10_B9_81, 0.15, 0x38_BD_F8, 0.06),
-            Self::ObsidianRose => (0xEC_48_99, 0.14, 0x8B_5C_F6, 0.08),
+            Self::MidnightIndigo => Some((0x6E_7B_F2, 0.16, 0x10_B9_81, 0.06)),
+            Self::BotanicalEmerald => Some((0x10_B9_81, 0.15, 0x38_BD_F8, 0.06)),
+            Self::ObsidianRose => Some((0xEC_48_99, 0.14, 0x8B_5C_F6, 0.08)),
+            _ => None,
         }
+    }
+
+    /// Gradient settings for a preset in the expanded gallery.
+    pub const fn gradient(self) -> Option<HomeGradient> {
+        let (effect, colors, direction) = match self {
+            Self::Glacier => (
+                GradientEffect::Radial,
+                [0x43_7A_9D, 0x1C_3E_58, 0x08_11_23],
+                1,
+            ),
+            Self::EmberDusk => (
+                GradientEffect::Linear,
+                [0x77_37_2A, 0x3A_19_2C, 0x13_0B_1B],
+                1,
+            ),
+            Self::LavenderHaze => (
+                GradientEffect::Aurora,
+                [0x4F_3C_8B, 0x64_39_70, 0x0014_1532],
+                1,
+            ),
+            Self::BlueHour => (
+                GradientEffect::Aurora,
+                [0x0010_5964, 0x22_43_70, 0x0A_12_2D],
+                3,
+            ),
+            _ => return None,
+        };
+        Some(HomeGradient {
+            effect,
+            colors,
+            direction,
+            middle: true,
+            dim_pct: 12,
+        })
     }
 
     /// Swatch preview accent color.
@@ -126,6 +184,75 @@ impl AmbientPreset {
             Self::MidnightIndigo => 0x6E_7B_F2,
             Self::BotanicalEmerald => 0x10_B9_81,
             Self::ObsidianRose => 0xEC_48_99,
+            Self::Glacier => 0x76_BD_E6,
+            Self::EmberDusk => 0xEA_83_54,
+            Self::LavenderHaze => 0xAC_8B_EC,
+            Self::BlueHour => 0x56_BE_CC,
+        }
+    }
+}
+
+/// CPU-rendered Home background effects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GradientEffect {
+    /// A flat fill using the first color.
+    Solid,
+    /// A directional blend across the page.
+    Linear,
+    /// An elliptical blend from an offset focal point.
+    Radial,
+    /// A curved blend with a broad, flowing band of color.
+    Aurora,
+}
+
+impl GradientEffect {
+    /// Effects in display order.
+    pub const ALL: [Self; 4] = [Self::Solid, Self::Linear, Self::Radial, Self::Aurora];
+
+    /// Stable preference value.
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Solid => "solid",
+            Self::Linear => "linear",
+            Self::Radial => "radial",
+            Self::Aurora => "aurora",
+        }
+    }
+
+    /// Name shown in Home background settings.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Solid => "Solid",
+            Self::Linear => "Linear",
+            Self::Radial => "Radial",
+            Self::Aurora => "Aurora",
+        }
+    }
+}
+
+/// Editable Home theme, kept when the user switches to another background.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HomeGradient {
+    /// Selected rendering effect.
+    pub effect: GradientEffect,
+    /// Start, middle and end colors as `0xRRGGBB`.
+    pub colors: [RgbHex; 3],
+    /// Direction in clockwise 45-degree steps, starting from the right.
+    pub direction: u8,
+    /// Include the middle color in the gradient ramp.
+    pub middle: bool,
+    /// Dark scrim opacity from 0 to 85 percent.
+    pub dim_pct: u8,
+}
+
+impl Default for HomeGradient {
+    fn default() -> Self {
+        Self {
+            effect: GradientEffect::Aurora,
+            colors: [0x2B_34_6A, 0x4A_2D_62, 0x0B_16_2A],
+            direction: 1,
+            middle: true,
+            dim_pct: 12,
         }
     }
 }
@@ -138,11 +265,110 @@ pub enum NewTabBackground {
     DefaultDark,
     /// Subtle CPU-rendered radial ambient gradient over `#0C0C0F`.
     Ambient(AmbientPreset),
+    /// The user's saved custom theme.
+    CustomGradient,
     /// User-chosen local image file decoded off the UI thread with dark scrim overlay.
     CustomImage {
         /// Local filesystem path selected via the native Windows file picker.
         path: String,
     },
+}
+
+/// Font, size and color for one Home clock line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClockTextStyle {
+    /// Windows font family.
+    pub family: String,
+    /// Local font file to load privately, or an empty string for a Windows font.
+    pub font_path: String,
+    /// Font size in logical pixels.
+    pub size: u8,
+    /// Text color as `0xRRGGBB`.
+    pub color: u32,
+}
+
+impl ClockTextStyle {
+    /// Smallest size accepted by the clock editor.
+    pub const MIN_SIZE: u8 = 8;
+    /// Largest size accepted by the clock editor.
+    pub const MAX_SIZE: u8 = 72;
+
+    /// Logical height of a text row including room for descenders.
+    pub fn line_height(&self) -> u32 {
+        let size = u32::from(self.size.clamp(Self::MIN_SIZE, Self::MAX_SIZE));
+        size + size.div_ceil(4) + 3
+    }
+}
+
+/// Persisted display settings for the Home clock, greeting and date.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct HomeClockPrefs {
+    /// Clock text style.
+    pub time: ClockTextStyle,
+    /// Greeting text style.
+    pub greeting: ClockTextStyle,
+    /// Date text style.
+    pub date: ClockTextStyle,
+    /// Windows time zone key. An empty key follows the system time zone.
+    pub time_zone: String,
+    /// Use a 24-hour clock.
+    pub hour_24: bool,
+    /// Include seconds in the time.
+    pub show_seconds: bool,
+    /// Show the greeting below the time.
+    pub show_greeting: bool,
+    /// Greeting override. An empty value selects a greeting by time of day.
+    pub greeting_text: String,
+    /// Show the date below the other clock lines.
+    pub show_date: bool,
+    /// Date template. Text outside supported placeholders is displayed verbatim.
+    pub date_text: String,
+}
+
+impl Default for HomeClockPrefs {
+    fn default() -> Self {
+        let style = |size, color| ClockTextStyle {
+            family: "Segoe UI".into(),
+            font_path: String::new(),
+            size,
+            color,
+        };
+        Self {
+            time: style(24, crate::theme::colors::TEXT_PRIMARY),
+            greeting: style(12, crate::theme::colors::TEXT_MUTED),
+            date: style(12, crate::theme::colors::TEXT_MUTED),
+            time_zone: String::new(),
+            hour_24: false,
+            show_seconds: false,
+            show_greeting: true,
+            greeting_text: String::new(),
+            show_date: false,
+            date_text: "{weekday}, {month} {day}".into(),
+        }
+    }
+}
+
+impl HomeClockPrefs {
+    pub(crate) fn styles(&self) -> [&ClockTextStyle; 3] {
+        [&self.time, &self.greeting, &self.date]
+    }
+
+    pub(crate) fn line_heights(&self) -> [u32; 3] {
+        [
+            self.time.line_height(),
+            if self.show_greeting {
+                self.greeting.line_height()
+            } else {
+                0
+            },
+            if self.show_date {
+                self.date.line_height()
+            } else {
+                0
+            },
+        ]
+    }
 }
 
 /// Persisted New Tab visibility and background appearance preferences.
@@ -151,6 +377,8 @@ pub enum NewTabBackground {
 pub struct NewTabPrefs {
     /// Show minimal local clock + greeting header above the Petal lockup.
     pub show_clock_greeting: bool,
+    /// Home clock, greeting and date appearance.
+    pub clock: Arc<HomeClockPrefs>,
     /// Show the centered Hero Search Bar.
     pub show_search_bar: bool,
     /// Show the Speed Dial pinned shortcuts grid.
@@ -161,6 +389,8 @@ pub struct NewTabPrefs {
     pub show_quick_access: bool,
     /// Background appearance mode.
     pub background: NewTabBackground,
+    /// Saved custom theme, including when another background is active.
+    pub custom_gradient: HomeGradient,
     /// Dark overlay scrim opacity percentage (`20..=85`) applied over custom wallpapers.
     pub scrim_opacity_pct: u8,
 }
@@ -169,11 +399,13 @@ impl Default for NewTabPrefs {
     fn default() -> Self {
         Self {
             show_clock_greeting: false,
+            clock: Arc::default(),
             show_search_bar: true,
             show_pinned_shortcuts: true,
             show_most_visited: false,
             show_quick_access: true,
             background: NewTabBackground::DefaultDark,
+            custom_gradient: HomeGradient::default(),
             scrim_opacity_pct: DEFAULT_WALLPAPER_SCRIM_PCT,
         }
     }
@@ -652,10 +884,48 @@ pub fn serialize_prefs_json(prefs: &NewTabPrefs) -> String {
             out.push_str("\"bg_mode\":\"ambient\",\"bg_preset\":");
             push_json_str(&mut out, preset.slug());
         }
+        NewTabBackground::CustomGradient => out.push_str("\"bg_mode\":\"gradient\""),
         NewTabBackground::CustomImage { path } => {
             out.push_str("\"bg_mode\":\"image\",\"bg_path\":");
             push_json_str(&mut out, path);
         }
+    }
+    if prefs.custom_gradient != HomeGradient::default() {
+        let gradient = prefs.custom_gradient;
+        out.push_str(",\"gradient\":{\"effect\":");
+        push_json_str(&mut out, gradient.effect.slug());
+        let _ = write!(
+            out,
+            ",\"start\":{},\"center\":{},\"end\":{},\"direction\":{},\"middle\":{},\"dim\":{}}}",
+            gradient.colors[0],
+            gradient.colors[1],
+            gradient.colors[2],
+            gradient.direction,
+            gradient.middle,
+            gradient.dim_pct,
+        );
+    }
+    if *prefs.clock != HomeClockPrefs::default() {
+        let clock = &prefs.clock;
+        out.push_str(",\"clock\":{");
+        for (key, style) in ["time", "greeting", "date"].into_iter().zip(clock.styles()) {
+            let _ = write!(out, "\"{key}\":{{\"family\":");
+            push_json_str(&mut out, &style.family);
+            out.push_str(",\"font_path\":");
+            push_json_str(&mut out, &style.font_path);
+            let _ = write!(out, ",\"size\":{},\"color\":{}}},", style.size, style.color);
+        }
+        let _ = write!(
+            out,
+            "\"hour_24\":{},\"show_seconds\":{},\"show_greeting\":{},\"show_date\":{},\"time_zone\":",
+            clock.hour_24, clock.show_seconds, clock.show_greeting, clock.show_date,
+        );
+        push_json_str(&mut out, &clock.time_zone);
+        out.push_str(",\"greeting_text\":");
+        push_json_str(&mut out, &clock.greeting_text);
+        out.push_str(",\"date_text\":");
+        push_json_str(&mut out, &clock.date_text);
+        out.push('}');
     }
     out.push('}');
     out
@@ -920,6 +1190,8 @@ pub fn parse_prefs_json(raw: &str) -> Option<NewTabPrefs> {
             }
             match key.as_str() {
                 "show_clock_greeting" => prefs.show_clock_greeting = cur.parse_bool()?,
+                "clock" => parse_clock_prefs(&mut cur, Arc::make_mut(&mut prefs.clock))?,
+                "gradient" => parse_home_gradient(&mut cur, &mut prefs.custom_gradient)?,
                 "show_search_bar" => prefs.show_search_bar = cur.parse_bool()?,
                 "show_pinned_shortcuts" => prefs.show_pinned_shortcuts = cur.parse_bool()?,
                 "show_most_visited" => prefs.show_most_visited = cur.parse_bool()?,
@@ -948,9 +1220,98 @@ pub fn parse_prefs_json(raw: &str) -> Option<NewTabPrefs> {
             AmbientPreset::from_slug(&bg_preset).unwrap_or(AmbientPreset::MidnightIndigo),
         ),
         "image" if !bg_path.trim().is_empty() => NewTabBackground::CustomImage { path: bg_path },
+        "gradient" => NewTabBackground::CustomGradient,
         _ => NewTabBackground::DefaultDark,
     };
     Some(prefs)
+}
+
+fn parse_home_gradient(cur: &mut JsonCursor<'_>, gradient: &mut HomeGradient) -> Option<()> {
+    parse_object_fields(cur, |cur, key| {
+        match key {
+            "effect" => {
+                let slug = cur.parse_string()?;
+                if let Some(effect) = GradientEffect::ALL
+                    .into_iter()
+                    .find(|effect| effect.slug() == slug)
+                {
+                    gradient.effect = effect;
+                }
+            }
+            "start" => gradient.colors[0] = u32::try_from(cur.parse_u64()?.min(0xFF_FF_FF)).ok()?,
+            "center" => {
+                gradient.colors[1] = u32::try_from(cur.parse_u64()?.min(0xFF_FF_FF)).ok()?;
+            }
+            "end" => gradient.colors[2] = u32::try_from(cur.parse_u64()?.min(0xFF_FF_FF)).ok()?,
+            "direction" => gradient.direction = u8::try_from(cur.parse_u64()?.min(7)).ok()?,
+            "middle" => gradient.middle = cur.parse_bool()?,
+            "dim" => gradient.dim_pct = u8::try_from(cur.parse_u64()?.min(85)).ok()?,
+            _ => cur.skip_value()?,
+        }
+        Some(())
+    })
+}
+
+fn parse_clock_prefs(cur: &mut JsonCursor<'_>, clock: &mut HomeClockPrefs) -> Option<()> {
+    parse_object_fields(cur, |cur, key| {
+        match key {
+            "time" => parse_clock_style(cur, &mut clock.time)?,
+            "greeting" => parse_clock_style(cur, &mut clock.greeting)?,
+            "date" => parse_clock_style(cur, &mut clock.date)?,
+            "time_zone" => clock.time_zone = cur.parse_string()?,
+            "greeting_text" => clock.greeting_text = cur.parse_string()?,
+            "date_text" => clock.date_text = cur.parse_string()?,
+            "hour_24" => clock.hour_24 = cur.parse_bool()?,
+            "show_seconds" => clock.show_seconds = cur.parse_bool()?,
+            "show_greeting" => clock.show_greeting = cur.parse_bool()?,
+            "show_date" => clock.show_date = cur.parse_bool()?,
+            _ => cur.skip_value()?,
+        }
+        Some(())
+    })
+}
+
+fn parse_clock_style(cur: &mut JsonCursor<'_>, style: &mut ClockTextStyle) -> Option<()> {
+    parse_object_fields(cur, |cur, key| {
+        match key {
+            "family" => style.family = cur.parse_string()?,
+            "font_path" => style.font_path = cur.parse_string()?,
+            "size" => {
+                let size = cur.parse_u64()?;
+                style.size = u8::try_from(size)
+                    .unwrap_or(ClockTextStyle::MAX_SIZE)
+                    .clamp(ClockTextStyle::MIN_SIZE, ClockTextStyle::MAX_SIZE);
+            }
+            "color" => style.color = u32::try_from(cur.parse_u64()?.min(0xFF_FF_FF)).ok()?,
+            _ => cur.skip_value()?,
+        }
+        Some(())
+    })
+}
+
+fn parse_object_fields(
+    cur: &mut JsonCursor<'_>,
+    mut read_field: impl FnMut(&mut JsonCursor<'_>, &str) -> Option<()>,
+) -> Option<()> {
+    if !cur.eat(b'{') {
+        return None;
+    }
+    if !cur.eat(b'}') {
+        loop {
+            let key = cur.parse_string()?;
+            if !cur.eat(b':') {
+                return None;
+            }
+            read_field(cur, &key)?;
+            if cur.eat(b'}') {
+                break;
+            }
+            if !cur.eat(b',') {
+                return None;
+            }
+        }
+    }
+    Some(())
 }
 
 /// Parses a JSON array of strings.
@@ -1103,18 +1464,63 @@ mod tests {
     }
 
     #[test]
+    fn theme_presets_and_custom_gradient_round_trip() {
+        let mut prefs = NewTabPrefs {
+            background: NewTabBackground::CustomGradient,
+            custom_gradient: HomeGradient {
+                effect: GradientEffect::Radial,
+                colors: [0x23_A7_99, 0x42_17_21, 0xE2_BE_1D],
+                direction: 7,
+                middle: false,
+                dim_pct: 42,
+            },
+            ..NewTabPrefs::default()
+        };
+        assert_eq!(
+            parse_prefs_json(&serialize_prefs_json(&prefs)),
+            Some(prefs.clone())
+        );
+        for preset in AmbientPreset::ALL {
+            prefs.background = NewTabBackground::Ambient(preset);
+            assert_eq!(
+                parse_prefs_json(&serialize_prefs_json(&prefs)),
+                Some(prefs.clone())
+            );
+        }
+    }
+
+    #[test]
     fn json_round_trip_preserves_state_and_handles_empty_or_corrupt_metadata() {
         let mut state = NewTabState::default();
         let _ = state.add_shortcut("Barnes & Noble \"Books\"", "https://bn.com/?a=1&b=2");
         state.dismiss_suggested("ads.example.com");
         state.set_prefs(NewTabPrefs {
             show_clock_greeting: true,
+            clock: Arc::new(HomeClockPrefs {
+                time: ClockTextStyle {
+                    family: "Imported Sans".into(),
+                    font_path: r"C:\Fonts\日本語.otf".into(),
+                    size: 38,
+                    color: 0xED_D9_FF,
+                },
+                show_date: true,
+                date_text: "\"Today\" · {year}".into(),
+                time_zone: "Tokyo Standard Time".into(),
+                ..HomeClockPrefs::default()
+            }),
             show_search_bar: false,
             show_pinned_shortcuts: true,
             show_most_visited: true,
             show_quick_access: false,
             background: NewTabBackground::CustomImage {
                 path: r"C:\Users\Leaf\Pictures\wall.png".to_owned(),
+            },
+            custom_gradient: HomeGradient {
+                effect: GradientEffect::Linear,
+                colors: [0x4C_11_99, 0x33_42_83, 0x04_3B_12],
+                direction: 5,
+                middle: false,
+                dim_pct: 27,
             },
             scrim_opacity_pct: 95,
         });

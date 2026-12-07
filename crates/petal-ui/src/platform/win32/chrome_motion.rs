@@ -21,8 +21,6 @@ pub(super) struct LoadBarVisual {
     pub(super) fraction: f32,
     /// Bar opacity in `0..=255`.
     pub(super) alpha: u8,
-    /// Active spinner angle in degrees (`0..360`) when actively loading.
-    pub(super) spinner_deg: Option<f32>,
 }
 
 pub(super) struct ChromeMotion {
@@ -395,7 +393,7 @@ impl ChromeMotion {
         }
     }
 
-    /// Returns loading progress bar and spinner state when visible or actively loading.
+    /// Returns loading progress bar state when visible or actively loading.
     pub(super) fn load_bar(&self, now: Instant) -> Option<LoadBarVisual> {
         let alpha_t = self.load_bar_alpha.value(now).clamp(0.0, 1.0);
         if !self.is_loading && alpha_t <= 0.005 {
@@ -406,18 +404,9 @@ impl ChromeMotion {
         } else {
             self.load_finish_progress.value(now).clamp(0.0, 1.0)
         };
-        let spinner_deg = if self.is_loading {
-            let elapsed = self
-                .load_started
-                .map_or(0.0, |s| now.saturating_duration_since(s).as_secs_f32());
-            Some((elapsed * 390.0) % 360.0)
-        } else {
-            None
-        };
         Some(LoadBarVisual {
             fraction,
             alpha: lerp_u8(0, 235, alpha_t),
-            spinner_deg,
         })
     }
 

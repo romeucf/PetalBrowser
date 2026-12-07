@@ -12,6 +12,11 @@
 )]
 
 use crate::theme::RgbHex;
+use crate::{
+    motion::lerp_rgb,
+    ntp_state::{GradientEffect, HomeGradient},
+    theme::colors,
+};
 
 /// In-place software rasterizer over a top-down 32bpp BGRA pixel slice.
 pub struct PixelCanvas<'a> {
@@ -92,6 +97,68 @@ impl<'a> PixelCanvas<'a> {
     /// Fills the entire canvas with an opaque `0xRRGGBB` color.
     pub fn clear(&mut self, rgb: RgbHex) {
         self.fill_device_rect(0, 0, self.width, self.height, rgb);
+    }
+
+    /// Draws a Home theme into the existing BGRA buffer.
+    pub fn fill_home_gradient(&mut self, theme: HomeGradient) {
+        if self.width <= 0 || self.height <= 0 {
+            return;
+        }
+        let dim = f32::from(theme.dim_pct.min(85)) / 100.0;
+        let [start, middle, end] = theme
+            .colors
+            .map(|rgb| lerp_rgb(rgb, colors::NATIVE_HOME_BG, dim));
+        if theme.effect == GradientEffect::Solid {
+            self.clear(start);
+            return;
+        }
+        let ramp: [[u8; 4]; 256] = std::array::from_fn(|index| {
+            let t = index as f32 / 255.0;
+            let rgb = if !theme.middle {
+                lerp_rgb(start, end, t)
+            } else if t < 0.5 {
+                lerp_rgb(start, middle, t * 2.0)
+            } else {
+                lerp_rgb(middle, end, (t - 0.5) * 2.0)
+            };
+            let (r, g, b) = unpack_rgb(rgb);
+            [b, g, r, 255]
+        });
+        let angle = f32::from(theme.direction % 8) * std::f32::consts::FRAC_PI_4;
+        let (dy, dx) = angle.sin_cos();
+        let step_x = 2.0 / (self.width - 1).max(1) as f32;
+        let step_y = 2.0 / (self.height - 1).max(1) as f32;
+        let linear_x = dx * self.width as f32;
+        let linear_y = dy * self.height as f32;
+        let linear_scale = 0.5 / (linear_x.abs() + linear_y.abs()).max(1.0);
+        let stride = self.width as usize * 4;
+        for (row, bytes) in self
+            .bits
+            .chunks_exact_mut(stride)
+            .take(self.height as usize)
+            .enumerate()
+        {
+            let y = row as f32 * step_y - 1.0;
+            for (col, pixel) in bytes.chunks_exact_mut(4).enumerate() {
+                let x = col as f32 * step_x - 1.0;
+                let t = match theme.effect {
+                    GradientEffect::Solid => 0.0,
+                    GradientEffect::Linear => 0.5 + (x * linear_x + y * linear_y) * linear_scale,
+                    GradientEffect::Radial => {
+                        let horizontal = x + 0.48 * dx;
+                        let vertical = y + 0.48 * dy;
+                        (horizontal * horizontal + vertical * vertical) * 0.46
+                    }
+                    GradientEffect::Aurora => {
+                        let along = x * dx + y * dy;
+                        let across = -x * dy + y * dx;
+                        let band = across + 0.50 * (along * along - 0.42) + 0.18 * along;
+                        0.5 + band * 0.53
+                    }
+                };
+                pixel.copy_from_slice(&ramp[(t.clamp(0.0, 1.0) * 255.0).round() as usize]);
+            }
+        }
     }
 
     /// Fills an opaque axis-aligned rectangle `[x1, x2) x [y1, y2)`.
@@ -424,6 +491,19 @@ impl<'a> PixelCanvas<'a> {
     /// Alpha-blends a 16x16 `RGBA8` favicon buffer (`1024` bytes) at `(dst_x, dst_y)`
     /// using premultiplied-alpha bilinear filtering when scaled.
     pub fn blit_rgba_16x16(&mut self, dst_x: i32, dst_y: i32, rgba: &[u8; 1024]) {
+        self.blit_rgba_16x16_opacity(dst_x, dst_y, rgba, 255);
+    }
+
+    pub(crate) fn blit_rgba_16x16_opacity(
+        &mut self,
+        dst_x: i32,
+        dst_y: i32,
+        rgba: &[u8; 1024],
+        opacity: u8,
+    ) {
+        if opacity == 0 {
+            return;
+        }
         let left = (dst_x as f32 * self.scale).round() as i32;
         let top = (dst_y as f32 * self.scale + self.y_offset).round() as i32;
         let side = (16.0 * self.scale).round().max(1.0) as i32;
@@ -437,7 +517,7 @@ impl<'a> PixelCanvas<'a> {
                         rgba[src_idx],
                         rgba[src_idx + 1],
                         rgba[src_idx + 2],
-                        rgba[src_idx + 3],
+                        ((u16::from(rgba[src_idx + 3]) * u16::from(opacity) + 127) / 255) as u8,
                     );
                 }
             }
@@ -487,7 +567,7 @@ impl<'a> PixelCanvas<'a> {
                         (pr * inv_a).round().clamp(0.0, 255.0) as u8,
                         (pg * inv_a).round().clamp(0.0, 255.0) as u8,
                         (pb * inv_a).round().clamp(0.0, 255.0) as u8,
-                        (pa * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (pa * f32::from(opacity)).round().clamp(0.0, 255.0) as u8,
                     );
                 }
             }
@@ -806,6 +886,36 @@ mod tests {
         assert!(
             px_dark[2] <= 50 && px_dark[2] >= 35,
             "expected ~15% brightness after 85% scrim, got {px_dark:?}"
+        );
+    }
+
+    #[test]
+    fn home_gradient_uses_direction_and_preserves_opaque_color() {
+        use crate::ntp_state::{GradientEffect, HomeGradient};
+
+        let mut pixels = [0; 3 * 2 * 4];
+        let mut theme = HomeGradient {
+            effect: GradientEffect::Linear,
+            colors: [0xFF_00_00, 0x00_FF_00, 0x00_00_FF],
+            direction: 0,
+            middle: false,
+            dim_pct: 0,
+        };
+        PixelCanvas::new(&mut pixels, 3, 2).fill_home_gradient(theme);
+        assert_eq!(&pixels[..4], &[0, 0, 255, 255]);
+        assert_eq!(&pixels[8..12], &[255, 0, 0, 255]);
+
+        theme.direction = 4;
+        PixelCanvas::new(&mut pixels, 3, 2).fill_home_gradient(theme);
+        assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
+        assert_eq!(&pixels[8..12], &[0, 0, 255, 255]);
+
+        theme.effect = GradientEffect::Solid;
+        PixelCanvas::new(&mut pixels, 3, 2).fill_home_gradient(theme);
+        assert!(
+            pixels
+                .chunks_exact(4)
+                .all(|pixel| pixel == [0, 0, 255, 255])
         );
     }
 

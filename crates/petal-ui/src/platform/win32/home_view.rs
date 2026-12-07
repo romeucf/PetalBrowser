@@ -7,12 +7,12 @@
 //! bottom-right Customize drawer, Add/Edit Shortcut modal, and non-blocking Undo/Copy toast.
 
 use std::ffi::c_void;
-use std::mem::{size_of, zeroed};
+use std::mem::size_of;
 use std::path::PathBuf;
 use std::ptr;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{GlobalFree, HWND, SYSTEMTIME};
+use windows_sys::Win32::Foundation::{GlobalFree, HWND};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, HDC, RGBQUAD, SRCCOPY, SelectObject,
@@ -22,18 +22,17 @@ use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR,
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 
-use super::branding;
 use super::history_view::{draw_text_rect, paint_rect_rounded, stroke_rect_rounded};
 use super::{
     DEFAULT_DPI, DT_LEFT_ELLIPSIS, DT_NOPREFIX_FLAG, SharedWindowState, chrome_logical_px,
     color_from_u32, scale_px_for_dpi, to_i32, to_wide_null,
 };
+use super::{branding, home_clock};
 use crate::canvas::PixelCanvas;
 use crate::history_layout::{domain_fallback_badge, format_display_url};
 use crate::home_layout::{
@@ -42,7 +41,8 @@ use crate::home_layout::{
 use crate::icons;
 use crate::motion::{AnimatedFloat, EaseCurve, durations, lerp_f32, lerp_rgb, lerp_u8};
 use crate::ntp_state::{
-    AmbientPreset, MAX_WALLPAPER_SCRIM_PCT, MIN_WALLPAPER_SCRIM_PCT, NewTabBackground,
+    AmbientPreset, HomeGradient, MAX_WALLPAPER_SCRIM_PCT, MIN_WALLPAPER_SCRIM_PCT,
+    NewTabBackground, WallpaperTexture,
 };
 use crate::theme::{AVATAR_RADIUS_PX, MODAL_RADIUS_PX, RectPx, TILE_CARD_RADIUS_PX, colors};
 
@@ -96,6 +96,7 @@ pub(super) struct HomeMotion {
     pub(super) enabled: bool,
     search_focus: AnimatedFloat,
     search_hover: AnimatedFloat,
+    search_submit_hover: AnimatedFloat,
     hovered_tile: Option<usize>,
     tile_hovers: Vec<(usize, AnimatedFloat)>,
 }
@@ -106,6 +107,7 @@ impl HomeMotion {
             enabled,
             search_focus: AnimatedFloat::new(0.0),
             search_hover: AnimatedFloat::new(0.0),
+            search_submit_hover: AnimatedFloat::new(0.0),
             hovered_tile: None,
             tile_hovers: Vec::new(),
         }
@@ -122,9 +124,20 @@ impl HomeMotion {
     }
 
     pub(super) fn set_hovered(&mut self, hit: Option<HomePageHit>, now: Instant) {
-        let search_hov = matches!(hit, Some(HomePageHit::SearchBox | HomePageHit::ClearSearch));
+        let search_hov = is_search_hit(hit);
         self.search_hover.animate_to(
             if search_hov { 1.0 } else { 0.0 },
+            now,
+            durations::INSTANT,
+            EaseCurve::Standard,
+            self.enabled,
+        );
+        self.search_submit_hover.animate_to(
+            if hit == Some(HomePageHit::SubmitSearch) {
+                1.0
+            } else {
+                0.0
+            },
             now,
             durations::INSTANT,
             EaseCurve::Standard,
@@ -195,10 +208,7 @@ impl HomeMotion {
     pub(super) fn search_hover_t(&self, hovered: Option<HomePageHit>, now: Instant) -> f32 {
         if self.search_hover.is_active() {
             self.search_hover.value(now)
-        } else if matches!(
-            hovered,
-            Some(HomePageHit::SearchBox | HomePageHit::ClearSearch)
-        ) {
+        } else if is_search_hit(hovered) {
             1.0
         } else {
             0.0
@@ -208,6 +218,7 @@ impl HomeMotion {
     pub(super) fn advance(&mut self, now: Instant) {
         self.search_focus.advance(now);
         self.search_hover.advance(now);
+        self.search_submit_hover.advance(now);
         for (_, anim) in &mut self.tile_hovers {
             anim.advance(now);
         }
@@ -219,28 +230,43 @@ impl HomeMotion {
     pub(super) fn has_frames(&self) -> bool {
         self.search_focus.is_active()
             || self.search_hover.is_active()
+            || self.search_submit_hover.is_active()
             || self.tile_hovers.iter().any(|(_, a)| a.is_active())
     }
 
     pub(super) fn clear_frames(&mut self) {
         self.search_focus.snap(self.search_focus.target());
         self.search_hover.snap(self.search_hover.target());
+        self.search_submit_hover
+            .snap(self.search_submit_hover.target());
         self.tile_hovers.clear();
     }
 }
 
+fn is_search_hit(hit: Option<HomePageHit>) -> bool {
+    matches!(
+        hit,
+        Some(HomePageHit::SearchBox | HomePageHit::SubmitSearch | HomePageHit::ClearSearch)
+    )
+}
+
 /// Opens a native Windows file dialog allowing the user to pick a local custom wallpaper image.
 pub fn pick_wallpaper_image_file(owner_hwnd: isize) -> Option<PathBuf> {
+    pick_home_file(
+        owner_hwnd as HWND,
+        "Choose New Tab Background Image",
+        "Image Files (*.png;*.jpg;*.jpeg;*.webp;*.bmp)\0*.png;*.jpg;*.jpeg;*.webp;*.bmp\0All Files (*.*)\0*.*\0\0",
+    )
+}
+
+pub(super) fn pick_home_file(owner: HWND, title: &str, filter: &str) -> Option<PathBuf> {
     let mut file_buf = vec![0_u16; 4096];
-    let filter: Vec<u16> =
-        "Image Files (*.png;*.jpg;*.jpeg;*.webp;*.bmp)\0*.png;*.jpg;*.jpeg;*.webp;*.bmp\0All Files (*.*)\0*.*\0\0"
-            .encode_utf16()
-            .collect();
-    let title = to_wide_null("Choose New Tab Background Image");
+    let filter: Vec<u16> = filter.encode_utf16().collect();
+    let title = to_wide_null(title);
 
     let mut ofn = OPENFILENAMEW {
         lStructSize: u32::try_from(size_of::<OPENFILENAMEW>()).unwrap_or(0),
-        hwndOwner: owner_hwnd as HWND,
+        hwndOwner: owner,
         hInstance: ptr::null_mut(),
         lpstrFilter: filter.as_ptr(),
         lpstrCustomFilter: ptr::null_mut(),
@@ -400,6 +426,9 @@ pub(super) fn paint_native_home_surface_cpu(
     w: i32,
     h: i32,
 ) {
+    if !state.home_editor_hwnd.is_null() {
+        return;
+    }
     let body_w = w.max(1);
     let body_h = (h - top).max(1);
     let Ok(w_u32) = u32::try_from(body_w) else {
@@ -530,14 +559,34 @@ pub(super) fn paint_native_home_surface_cpu(
 }
 
 fn paint_background(canvas: &mut PixelCanvas<'_>, state: &SharedWindowState) {
-    match &state.ntp_prefs.background {
+    paint_home_background(
+        canvas,
+        &state.ntp_prefs.background,
+        state.ntp_prefs.custom_gradient,
+        state.wallpaper.as_deref(),
+        state.ntp_prefs.clamped_scrim_pct(),
+    );
+}
+
+pub(super) fn paint_home_background(
+    canvas: &mut PixelCanvas<'_>,
+    background: &NewTabBackground,
+    gradient: HomeGradient,
+    wallpaper: Option<&WallpaperTexture>,
+    scrim: u8,
+) {
+    match background {
         NewTabBackground::DefaultDark => canvas.clear(colors::NATIVE_HOME_BG),
         NewTabBackground::Ambient(preset) => {
-            let (ga, sa, gb, sb) = preset.gradient_params();
-            canvas.fill_ambient_gradient(colors::NATIVE_HOME_BG, ga, sa, gb, sb);
+            if let Some((ga, sa, gb, sb)) = preset.ambient_glows() {
+                canvas.fill_ambient_gradient(colors::NATIVE_HOME_BG, ga, sa, gb, sb);
+            } else if let Some(theme) = preset.gradient() {
+                canvas.fill_home_gradient(theme);
+            }
         }
+        NewTabBackground::CustomGradient => canvas.fill_home_gradient(gradient),
         NewTabBackground::CustomImage { path } => {
-            if let Some(tex) = &state.wallpaper
+            if let Some(tex) = wallpaper
                 && tex.path == *path
                 && !tex.bgra.is_empty()
             {
@@ -546,7 +595,7 @@ fn paint_background(canvas: &mut PixelCanvas<'_>, state: &SharedWindowState) {
                     tex.height,
                     &tex.bgra,
                     colors::SURFACE_SCRIM,
-                    state.ntp_prefs.clamped_scrim_pct(),
+                    scrim,
                 );
             } else {
                 canvas.clear(colors::NATIVE_HOME_BG);
@@ -566,7 +615,7 @@ fn paint_main_shapes(
     branding::paint_home_logo_canvas(canvas, layout.logo_rect);
 
     // 2. Elevated Hero Search Bar pill.
-    if let Some(srect) = layout.search_rect {
+    if let (Some(srect), Some(submit_btn)) = (layout.search_rect, layout.search_submit_btn) {
         let radius = srect.height() as f32 * 0.5;
         let focus_t = state
             .home_motion
@@ -600,11 +649,23 @@ fn paint_main_shapes(
             colors::OMNIBOX_BORDER_FOCUSED,
             focus_t * 0.85,
         );
+        let submit_hover = state.home_motion.search_submit_hover.value(now);
+        let icon_x = submit_btn.center_x() as f32;
+        let icon_y = submit_btn.center_y() as f32;
+        if submit_hover > 0.0 {
+            canvas.fill_circle(
+                icon_x,
+                icon_y,
+                17.0,
+                colors::SURFACE_GHOST_HOVER,
+                lerp_u8(0, 255, submit_hover),
+            );
+        }
         icons::draw_search(
             canvas,
-            layout.search_icon_cx as f32,
-            srect.center_y() as f32,
-            icon_col,
+            icon_x,
+            icon_y,
+            lerp_rgb(icon_col, colors::TEXT_PRIMARY, submit_hover),
         );
 
         if let Some(clear_rect) = layout.search_clear_btn {
@@ -952,35 +1013,9 @@ fn paint_main_texts(
         unsafe { SelectObject(dc, state.ui_font.cast()) }
     };
 
-    // 1. Optional minimal Clock & Greeting header.
+    // 1. Optional Home clock, greeting and date.
     if let Some(clock_rect) = layout.clock_rect {
-        let (time_str, greeting) = local_clock_and_greeting();
-        if !state.title_font.is_null() {
-            unsafe { SelectObject(dc, state.title_font.cast()) };
-        }
-        draw_text_rect(
-            dc,
-            &time_str,
-            sc(clock_rect.x1),
-            sc(clock_rect.y1),
-            sc(clock_rect.x2),
-            sc(clock_rect.y1.saturating_add(28)),
-            color_from_u32(colors::TEXT_PRIMARY),
-            DT_CENTER_VCENTER_NOPREFIX,
-        );
-        if !state.small_font.is_null() {
-            unsafe { SelectObject(dc, state.small_font.cast()) };
-        }
-        draw_text_rect(
-            dc,
-            greeting,
-            sc(clock_rect.x1),
-            sc(clock_rect.y1.saturating_add(28)),
-            sc(clock_rect.x2),
-            sc(clock_rect.y2),
-            color_from_u32(colors::TEXT_MUTED),
-            DT_CENTER_VCENTER_NOPREFIX,
-        );
+        home_clock::paint(dc, state, clock_rect, dpi);
     }
 
     // 2. Headless/test fallback text inside Hero Search Bar when no Win32 EDIT child exists.
@@ -1627,8 +1662,30 @@ fn paint_drawer_shapes(
         };
         canvas.fill_circle(knob_x, sw.center_y() as f32, 7.5, colors::WHITE, 255);
     }
+    paint_rect_rounded(
+        canvas,
+        d.clock_settings_btn,
+        7.0,
+        if state.home_hovered == Some(HomePageHit::EditClock) {
+            colors::SURFACE_GHOST_HOVER
+        } else {
+            colors::SURFACE_ELEVATED
+        },
+        255,
+    );
 
     // Background appearance swatches.
+    paint_rect_rounded(
+        canvas,
+        d.bg_editor_btn,
+        7.0,
+        if state.home_hovered == Some(HomePageHit::EditBackground) {
+            colors::SURFACE_GHOST_HOVER
+        } else {
+            colors::SURFACE_ELEVATED
+        },
+        255,
+    );
     let is_default = matches!(state.ntp_prefs.background, NewTabBackground::DefaultDark);
     paint_swatch_card(
         canvas,
@@ -1828,7 +1885,7 @@ fn paint_drawer_texts(dc: HDC, state: &SharedWindowState, layout: &HomePageLayou
     );
 
     let toggle_labels = [
-        "Clock & Greeting",
+        "Clock",
         "Search Bar",
         "Pinned Shortcuts",
         "Most Visited",
@@ -1840,22 +1897,47 @@ fn paint_drawer_texts(dc: HDC, state: &SharedWindowState, layout: &HomePageLayou
             toggle_labels[idx],
             sc(row.x1.saturating_add(6)),
             sc(row.y1),
-            sc(sw.x1.saturating_sub(8)),
+            sc(if idx == 0 {
+                d.clock_settings_btn.x1
+            } else {
+                sw.x1
+            }
+            .saturating_sub(8)),
             sc(row.y2),
             color_from_u32(colors::TEXT_PRIMARY),
             DT_LEFT_ELLIPSIS,
         );
     }
+    draw_text_rect(
+        dc,
+        "Edit…",
+        sc(d.clock_settings_btn.x1),
+        sc(d.clock_settings_btn.y1),
+        sc(d.clock_settings_btn.x2),
+        sc(d.clock_settings_btn.y2),
+        color_from_u32(colors::TEXT_PRIMARY),
+        DT_CENTER_VCENTER_NOPREFIX,
+    );
 
     draw_text_rect(
         dc,
         "BACKGROUND",
         sc(d.panel_rect.x1.saturating_add(18)),
         sc(d.bg_heading_y),
-        sc(d.panel_rect.x2.saturating_sub(18)),
+        sc(d.bg_editor_btn.x1.saturating_sub(8)),
         sc(d.bg_heading_y.saturating_add(18)),
         color_from_u32(colors::TEXT_MUTED),
         DT_LEFT_ELLIPSIS,
+    );
+    draw_text_rect(
+        dc,
+        "Themes…",
+        sc(d.bg_editor_btn.x1),
+        sc(d.bg_editor_btn.y1),
+        sc(d.bg_editor_btn.x2),
+        sc(d.bg_editor_btn.y2),
+        color_from_u32(colors::TEXT_PRIMARY),
+        DT_CENTER_VCENTER_NOPREFIX,
     );
 
     draw_text_rect(
@@ -1873,6 +1955,7 @@ fn paint_drawer_texts(dc: HDC, state: &SharedWindowState, layout: &HomePageLayou
             AmbientPreset::MidnightIndigo => "Indigo Glow",
             AmbientPreset::BotanicalEmerald => "Emerald Glow",
             AmbientPreset::ObsidianRose => "Rose Glow",
+            _ => preset.label(),
         };
         draw_text_rect(
             dc,
@@ -1957,24 +2040,4 @@ fn paint_drawer_texts(dc: HDC, state: &SharedWindowState, layout: &HomePageLayou
     if !old_font.is_null() {
         unsafe { SelectObject(dc, old_font) };
     }
-}
-
-fn local_clock_and_greeting() -> (String, &'static str) {
-    // SAFETY: Plain Win32 POD struct filled by `GetLocalTime`.
-    let mut st: SYSTEMTIME = unsafe { zeroed() };
-    unsafe { GetLocalTime(&raw mut st) };
-    let hour24 = st.wHour;
-    let minute = st.wMinute;
-    let (hour12, suffix) = match hour24 {
-        0 => (12, "AM"),
-        1..=11 => (hour24, "AM"),
-        12 => (12, "PM"),
-        _ => (hour24 - 12, "PM"),
-    };
-    let greeting = match hour24 {
-        5..=11 => "Good morning",
-        12..=17 => "Good afternoon",
-        _ => "Good evening",
-    };
-    (format!("{hour12}:{minute:02} {suffix}"), greeting)
 }

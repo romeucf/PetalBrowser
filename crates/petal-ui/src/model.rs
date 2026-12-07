@@ -80,6 +80,7 @@ pub struct TabGroupMeta {
 ///
 /// Strictly avoids thumbnail buffers; only an optional 16x16 `RGBA` favicon is permitted.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct TabStripItem {
     /// Control-plane tab identifier.
     pub id: TabId,
@@ -93,6 +94,8 @@ pub struct TabStripItem {
     pub is_pinned: bool,
     /// Whether this tab is currently active in the foreground.
     pub is_active: bool,
+    /// Whether a navigation is in flight for this tab, including in the background.
+    pub is_loading: bool,
     /// Current four-state lifecycle classification.
     pub lifecycle_state: TabLifecycleState,
     /// Current audio playback/mute state.

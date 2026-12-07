@@ -1459,7 +1459,10 @@ impl Browser {
                     self.reload_active_tab_in(w_idx, active, mode)?;
                 }
             }
-            UiCommand::Stop => self.engine.stop(active)?,
+            UiCommand::Stop => {
+                self.engine.stop(active)?;
+                self.windows[w_idx].loading.remove(&active);
+            }
             UiCommand::ZoomDelta(delta) => self
                 .engine
                 .set_zoom_level(active, self.engine.zoom_level(active)? + delta)?,
@@ -2248,6 +2251,7 @@ impl Browser {
         let Some(w_idx) = self.window_index_for_tab(id) else {
             return Ok(());
         };
+        self.windows[w_idx].loading.remove(&id);
         if let Some(y) = self.windows[w_idx]
             .restore_scroll
             .remove(&id)
@@ -2255,7 +2259,6 @@ impl Browser {
         {
             self.engine.restore_scroll(id, y)?;
         }
-        self.windows[w_idx].loading.remove(&id);
         if let Some(tab) = self.windows[w_idx]
             .tabs
             .get_tab(id)
@@ -2344,35 +2347,36 @@ impl Browser {
             PageEvent::OpenLinkInNewTab { tab, url } => {
                 self.open_link_in_new_tab(tab, &url)?;
             }
-            PageEvent::Favicon(id, icon) => {
-                let Some(w_idx) = self.window_index_for_tab(id) else {
-                    return Ok(());
-                };
-                self.windows[w_idx].icons.remove(&id);
-                let persist_url = {
-                    let win = &mut self.windows[w_idx];
-                    if let Some(pixels) = icon.filter(|_| win.tabs.get_tab(id).is_some()) {
-                        let url = win.tabs.get_tab(id).and_then(|tab| {
-                            if tab.profile == ProfileMode::Normal
-                                && let NavigationTarget::Url(url) = &tab.target
-                            {
-                                Some(url.clone())
-                            } else {
-                                None
-                            }
-                        });
-                        win.icons.insert(id, pixels.clone());
-                        url.map(|u| (u, pixels))
-                    } else {
-                        None
-                    }
-                };
-                if let Some((url, pixels)) = persist_url {
-                    self.record_favicon_for_url(&url, &pixels);
-                }
-            }
+            PageEvent::Favicon(id, source, icon) => self.handle_page_favicon(id, &source, icon),
         }
         Ok(())
+    }
+    fn handle_page_favicon(&mut self, id: TabId, source: &str, icon: Option<Box<[u8; 1024]>>) {
+        let Some(w_idx) = self.window_index_for_tab(id) else {
+            return;
+        };
+        let win = &mut self.windows[w_idx];
+        let Some(tab) = win.tabs.get_tab(id) else {
+            return;
+        };
+        let NavigationTarget::Url(url) = &tab.target else {
+            return;
+        };
+        // An asynchronous favicon can arrive after a new document has taken over the tab.
+        if url.split('#').next() != source.split('#').next() {
+            return;
+        }
+        if let Some(pixels) = icon {
+            if tab.profile == ProfileMode::Normal {
+                let url = url.clone();
+                win.icons.insert(id, pixels.clone());
+                self.record_favicon_for_url(&url, &pixels);
+            } else {
+                win.icons.insert(id, pixels);
+            }
+        } else {
+            win.icons.remove(&id);
+        }
     }
     fn render_all(&mut self) -> Result<()> {
         for w_idx in 0..self.windows.len() {
@@ -2445,6 +2449,7 @@ impl Browser {
                 group_id: None,
                 is_pinned: t.pinned,
                 is_active: t.id == active.id,
+                is_loading: win.loading.contains(&t.id),
                 lifecycle_state: self
                     .engine
                     .tab_snapshot(t.id)

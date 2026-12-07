@@ -156,6 +156,7 @@ fn build_thousand_tabs_fixture() -> (Vec<TabStripItem>, Vec<TabGroupMeta>) {
             group_id,
             is_pinned,
             is_active: idx == 5,
+            is_loading: false,
             lifecycle_state,
             audio_state: if idx == 6 {
                 AudioState::Playing
@@ -193,6 +194,7 @@ fn assert_zero_thumbnail_buffers(tabs: &[TabStripItem]) {
             group_id: _,
             is_pinned: _,
             is_active: _,
+            is_loading: _,
             lifecycle_state: _,
             audio_state: _,
             is_keep_active: _,
@@ -540,6 +542,7 @@ fn build_win32_smoke_model(group_id: TabGroupId) -> ChromeViewModel {
                 group_id: None,
                 is_pinned: true,
                 is_active: false,
+                is_loading: false,
                 lifecycle_state: TabLifecycleState::Active,
                 audio_state: AudioState::Silent,
                 is_keep_active: true,
@@ -551,6 +554,7 @@ fn build_win32_smoke_model(group_id: TabGroupId) -> ChromeViewModel {
                 group_id: Some(group_id),
                 is_pinned: false,
                 is_active: true,
+                is_loading: false,
                 lifecycle_state: TabLifecycleState::Active,
                 audio_state: AudioState::Playing,
                 is_keep_active: false,

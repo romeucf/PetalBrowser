@@ -97,7 +97,9 @@ pub enum HomeOverlayKind {
 pub enum HomePageHit {
     /// Hero search bar pill container.
     SearchBox,
-    /// Trailing clear (`×`) button inside the hero search bar.
+    /// Trailing search submit button inside the hero search bar.
+    SubmitSearch,
+    /// Clear (`×`) button beside the submit button.
     ClearSearch,
     /// Primary clickable area of a Speed Dial shortcut mini-card.
     PinnedTile(usize),
@@ -137,6 +139,8 @@ pub enum HomePageHit {
     DrawerClose,
     /// Visibility toggle: Clock & Greeting.
     ToggleClockGreeting,
+    /// Open the Home clock and date settings.
+    EditClock,
     /// Visibility toggle: Search Bar.
     ToggleSearchBar,
     /// Visibility toggle: Pinned Shortcuts.
@@ -149,6 +153,8 @@ pub enum HomePageHit {
     BgDefaultDark,
     /// Background choice: Ambient Gradient preset.
     BgAmbient(AmbientPreset),
+    /// Open the theme gallery and custom Home background editor.
+    EditBackground,
     /// Background choice: Pick custom local image via Windows file dialog.
     BgCustomImagePick,
     /// Clear custom image back to Default Dark.
@@ -264,8 +270,12 @@ pub struct CustomizeDrawerLayout {
     pub close_btn: RectPx,
     /// Visibility toggle rows: `(HomePageHit, row_rect, switch_rect)`.
     pub toggles: [(HomePageHit, RectPx, RectPx); 5],
+    /// Clock settings button beside the visibility switch.
+    pub clock_settings_btn: RectPx,
     /// Section heading Y for Background Appearance.
     pub bg_heading_y: u32,
+    /// Theme gallery button on the background heading row.
+    pub bg_editor_btn: RectPx,
     /// Default Dark swatch card.
     pub bg_default_rect: RectPx,
     /// Ambient gradient swatch cards.
@@ -299,11 +309,11 @@ pub struct HomePageLayout {
     pub logo_rect: RectPx,
     /// Optional Hero Search Bar outer pill rectangle (present when `prefs.show_search_bar`).
     pub search_rect: Option<RectPx>,
-    /// Center X of the leading magnifying glass icon inside `search_rect`.
-    pub search_icon_cx: u32,
+    /// Trailing magnifying glass button inside `search_rect`.
+    pub search_submit_btn: Option<RectPx>,
     /// Inner bounds for the native Win32 Hero Search `EDIT` control (document space).
     pub search_edit_rect: Option<RectPx>,
-    /// Trailing clear (`×`) button inside `search_rect` when search query is non-empty.
+    /// Clear (`×`) button immediately left of the submit button when the query is non-empty.
     pub search_clear_btn: Option<RectPx>,
     /// Number of Speed Dial grid columns used for 2D keyboard navigation.
     pub tile_cols: usize,
@@ -363,7 +373,11 @@ impl HomePageLayout {
         let right = left.saturating_add(content_w);
 
         // 1. Measure composition height first so we can optically upper-center it vertically.
-        let clock_h = if prefs.show_clock_greeting { 52_u32 } else { 0 };
+        let clock_h = if prefs.show_clock_greeting {
+            prefs.clock.line_heights().into_iter().sum()
+        } else {
+            0
+        };
         let clock_gap = if prefs.show_clock_greeting { 10_u32 } else { 0 };
         let logo_h = HOME_LOGO_HEIGHT_PX;
         let search_block_h = if prefs.show_search_bar {
@@ -454,7 +468,7 @@ impl HomePageLayout {
         y = logo_rect.y2;
 
         // Hero Search Bar pill.
-        let (search_rect, search_icon_cx, search_edit_rect, search_clear_btn) =
+        let (search_rect, search_submit_btn, search_edit_rect, search_clear_btn) =
             if prefs.show_search_bar {
                 y = y.saturating_add(24);
                 let search_w = content_w.min(HOME_SEARCH_MAX_WIDTH_PX);
@@ -462,25 +476,30 @@ impl HomePageLayout {
                 let sx2 = sx1.saturating_add(search_w);
                 let sy2 = y.saturating_add(HOME_SEARCH_HEIGHT_PX);
                 let srect = RectPx::new(sx1, y, sx2, sy2);
-                let icon_cx = sx1.saturating_add(23);
+                let submit_size = 40;
+                let submit_top = y.saturating_add((HOME_SEARCH_HEIGHT_PX - submit_size) / 2);
+                let submit_btn = RectPx::new(
+                    sx2 - 8 - submit_size,
+                    submit_top,
+                    sx2 - 8,
+                    submit_top.saturating_add(submit_size),
+                );
 
                 let clear_size = 26_u32;
                 let clear_btn = if has_search_query {
                     let cy1 = y.saturating_add((HOME_SEARCH_HEIGHT_PX - clear_size) / 2);
                     Some(RectPx::new(
-                        sx2.saturating_sub(clear_size + 10),
+                        submit_btn.x1 - clear_size,
                         cy1,
-                        sx2.saturating_sub(10),
+                        submit_btn.x1,
                         cy1.saturating_add(clear_size),
                     ))
                 } else {
                     None
                 };
 
-                let edit_left = sx1.saturating_add(44);
-                let edit_right = clear_btn
-                    .map_or_else(|| sx2.saturating_sub(18), |c| c.x1.saturating_sub(8))
-                    .max(edit_left.saturating_add(40));
+                let edit_left = sx1 + 20;
+                let edit_right = clear_btn.map_or(submit_btn.x1, |c| c.x1) - 8;
                 let edit_h = 22_u32;
                 let edit_top = y.saturating_add((HOME_SEARCH_HEIGHT_PX - edit_h) / 2);
                 let edit_rect = RectPx::new(
@@ -490,9 +509,9 @@ impl HomePageLayout {
                     edit_top.saturating_add(edit_h),
                 );
                 y = sy2;
-                (Some(srect), icon_cx, Some(edit_rect), clear_btn)
+                (Some(srect), Some(submit_btn), Some(edit_rect), clear_btn)
             } else {
-                (None, 0, None, None)
+                (None, None, None, None)
             };
 
         // Speed Dial pinned shortcuts grid (+ trailing `+ Add shortcut` card when < 12).
@@ -730,7 +749,7 @@ impl HomePageLayout {
             clock_rect,
             logo_rect,
             search_rect,
-            search_icon_cx,
+            search_submit_btn,
             search_edit_rect,
             search_clear_btn,
             tile_cols,
@@ -784,6 +803,11 @@ impl HomePageLayout {
         }
 
         let doc_y = y.saturating_add(scroll_y);
+        if let Some(submit_btn) = self.search_submit_btn
+            && submit_btn.contains(x, doc_y)
+        {
+            return Some(HomePageHit::SubmitSearch);
+        }
         if let Some(clear_rect) = self.search_clear_btn
             && clear_rect.contains(x, doc_y)
         {
@@ -856,6 +880,12 @@ impl HomePageLayout {
         }
         if d.close_btn.contains(x, y) {
             return HomePageHit::DrawerClose;
+        }
+        if d.clock_settings_btn.contains(x, y) {
+            return HomePageHit::EditClock;
+        }
+        if d.bg_editor_btn.contains(x, y) {
+            return HomePageHit::EditBackground;
         }
         for (hit, row_rect, _) in d.toggles {
             if row_rect.contains(x, y) {
@@ -1207,8 +1237,21 @@ fn compute_drawer_layout(
         toggles[idx] = (hit, row, sw);
         cy = row.y2.saturating_add(4);
     }
+    let clock_switch = toggles[0].2;
+    let clock_settings_btn = RectPx::new(
+        clock_switch.x1.saturating_sub(82),
+        clock_switch.y1.saturating_sub(2),
+        clock_switch.x1.saturating_sub(8),
+        clock_switch.y2.saturating_add(2),
+    );
 
     let bg_heading_y = cy.saturating_add(14);
+    let bg_editor_btn = RectPx::new(
+        inner_x2.saturating_sub(82),
+        bg_heading_y.saturating_sub(6),
+        inner_x2,
+        bg_heading_y.saturating_add(20),
+    );
     cy = bg_heading_y.saturating_add(24);
 
     // 2x2 swatch grid for Default Dark + 3 Ambient Gradients.
@@ -1283,7 +1326,9 @@ fn compute_drawer_layout(
         panel_rect,
         close_btn,
         toggles,
+        clock_settings_btn,
         bg_heading_y,
+        bg_editor_btn,
         bg_default_rect,
         bg_ambient_rects,
         bg_image_pick_rect,

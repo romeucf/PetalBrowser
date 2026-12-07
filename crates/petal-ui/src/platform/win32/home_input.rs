@@ -14,8 +14,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    KillTimer, MoveWindow, SW_HIDE, SW_SHOW, SendMessageW, SetTimer, SetWindowTextW, ShowWindow,
-    WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    DestroyWindow, KillTimer, MoveWindow, SW_HIDE, SW_SHOW, SendMessageW, SetTimer, SetWindowTextW,
+    ShowWindow, WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
 };
 
 use super::home_view::{
@@ -88,6 +88,7 @@ pub(super) fn sync_home_edits(state_cell: &RefCell<SharedWindowState>) {
             unsafe { ShowWindow(edit, SW_HIDE) };
         }
     }
+    sync_home_editor(state_cell);
 }
 
 fn position_and_show_edit(edit: HWND, rect: RectPx, dpi: u32) {
@@ -285,6 +286,7 @@ pub(super) fn handle_home_page_click(
                 ClickAction::FocusEdit(state.home_search_hwnd)
             }
         }
+        HomePageHit::SubmitSearch => ClickAction::SubmitHomeSearch(state.home_search_hwnd),
         HomePageHit::ClearSearch => {
             state.native_home_search.clear();
             state.commands.push_back(UiCommand::HomeSearchInputChanged {
@@ -392,6 +394,8 @@ pub(super) fn handle_home_page_click(
         }
         HomePageHit::ModalSave => ClickAction::SubmitShortcutModal,
         HomePageHit::DrawerBackdrop | HomePageHit::DrawerClose => ClickAction::CloseHomeOverlay,
+        HomePageHit::EditClock => ClickAction::EditHomeClock,
+        HomePageHit::EditBackground => ClickAction::EditHomeBackground,
         HomePageHit::ToggleClockGreeting => {
             state.ntp_prefs.show_clock_greeting = !state.ntp_prefs.show_clock_greeting;
             push_prefs(state)
@@ -439,6 +443,135 @@ fn push_prefs(state: &mut SharedWindowState) -> ClickAction {
         .commands
         .push_back(UiCommand::UpdateNewTabPrefs(prefs));
     ClickAction::SyncHomeEdits
+}
+
+pub(super) fn edit_clock(hwnd: HWND, state_cell: &RefCell<SharedWindowState>) {
+    let (clock, visible, dpi) = {
+        let state = state_cell.borrow();
+        if !state.home_editor_hwnd.is_null() {
+            return;
+        }
+        (
+            state.ntp_prefs.clock.as_ref().clone(),
+            state.ntp_prefs.show_clock_greeting,
+            state.chrome_scale_dpi,
+        )
+    };
+    let editor = super::home_editor::create_clock_editor(hwnd, clock, visible, dpi);
+    show_home_editor(hwnd, state_cell, editor);
+}
+
+pub(super) fn edit_background(hwnd: HWND, state_cell: &RefCell<SharedWindowState>) {
+    let (prefs, wallpaper, dpi) = {
+        let state = state_cell.borrow();
+        if !state.home_editor_hwnd.is_null() {
+            return;
+        }
+        (
+            state.ntp_prefs.clone(),
+            state.wallpaper.clone(),
+            state.chrome_scale_dpi,
+        )
+    };
+    let editor = super::home_editor::create_background_editor(hwnd, &prefs, wallpaper, dpi);
+    show_home_editor(hwnd, state_cell, editor);
+}
+
+fn show_home_editor(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, editor: HWND) {
+    if editor.is_null() {
+        return;
+    }
+    {
+        let mut state = state_cell.borrow_mut();
+        state.home_editor_hwnd = editor;
+        state.home_editor_bounds = [0; 3];
+        super::home_clock::sync_timer(hwnd, &mut state);
+    }
+    sync_home_edits(state_cell);
+    super::home_editor::show_editor(editor);
+}
+
+fn sync_home_editor(state_cell: &RefCell<SharedWindowState>) {
+    let (editor, bounds) = {
+        let mut state = state_cell.borrow_mut();
+        if state.home_editor_hwnd.is_null() {
+            return;
+        }
+        if !is_plain_new_tab(&state)
+            || state.is_fullscreen
+            || state.home_overlay != HomeOverlayKind::CustomizeDrawer
+        {
+            (
+                std::mem::replace(&mut state.home_editor_hwnd, ptr::null_mut()),
+                None,
+            )
+        } else {
+            let bounds = [
+                state.chrome_height(),
+                state.client_width_px,
+                state.client_height_px,
+            ];
+            if state.home_editor_bounds == bounds {
+                return;
+            }
+            state.home_editor_bounds = bounds;
+            (state.home_editor_hwnd, Some(bounds))
+        }
+    };
+    // SAFETY: The form is a child of the Home window and owned by this thread.
+    unsafe {
+        if let Some([top, width, height]) = bounds {
+            MoveWindow(
+                editor,
+                0,
+                to_i32(top).unwrap_or(0),
+                to_i32(width).unwrap_or(0),
+                to_i32(height.saturating_sub(top)).unwrap_or(0),
+                1,
+            );
+        } else {
+            let owner = windows_sys::Win32::UI::WindowsAndMessaging::GetParent(editor);
+            DestroyWindow(editor);
+            super::home_clock::sync_timer(owner, &mut state_cell.borrow_mut());
+        }
+    }
+}
+
+pub(super) fn home_editor_result(
+    hwnd: HWND,
+    state_cell: &RefCell<SharedWindowState>,
+    editor: HWND,
+    save: bool,
+) {
+    {
+        let mut state = state_cell.borrow_mut();
+        if editor.is_null() || state.home_editor_hwnd != editor {
+            return;
+        }
+        if save && let Some(result) = super::home_editor::editor_result(editor) {
+            match result {
+                super::home_editor::EditorResult::Clock(clock, visible) => {
+                    state.ntp_prefs.clock = clock;
+                    state.ntp_prefs.show_clock_greeting = visible;
+                }
+                super::home_editor::EditorResult::Background(background, gradient) => {
+                    state.ntp_prefs.background = background;
+                    state.ntp_prefs.custom_gradient = gradient;
+                }
+            }
+            state.home_overlay = HomeOverlayKind::None;
+            let _ = push_prefs(&mut state);
+        }
+        state.home_editor_hwnd = ptr::null_mut();
+        super::home_clock::sync_timer(hwnd, &mut state);
+    }
+    // SAFETY: The form posted this result after its event handler returned.
+    unsafe { DestroyWindow(editor) };
+    sync_home_edits(state_cell);
+    unsafe {
+        SetFocus(hwnd);
+        InvalidateRect(hwnd, ptr::null(), 0);
+    }
 }
 
 /// Handles drag-and-drop Speed Dial tile reordering and Customize scrim slider dragging.
