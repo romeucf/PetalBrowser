@@ -1529,6 +1529,135 @@ mod tests {
     }
 
     #[test]
+    fn clock_editor_disables_hidden_lines_and_applies_palette_swatch() {
+        use super::{SendMessageW, WM_LBUTTONUP};
+        use crate::UiCommand;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, GetDlgItem, MSG, PM_REMOVE, PeekMessageW, WM_COMMAND,
+        };
+
+        let mut desktop = DesktopChrome::open_window(false).expect("create desktop chrome");
+        let model = ChromeViewModel {
+            showing_native_home: true,
+            ..Default::default()
+        };
+        desktop.window.render(&model).expect("render Home");
+        let (customize, edit_button, dpi) = {
+            let state = desktop.window.state.borrow();
+            let layout = super::compute_home_layout(&state, model.chrome_height_px());
+            (
+                layout.customize_btn,
+                layout.drawer.clock_settings_btn,
+                state.chrome_scale_dpi,
+            )
+        };
+        let hwnd = desktop.window.hwnd;
+        for button in [customize, edit_button] {
+            let x = super::scale_px_for_dpi(button.center_x(), dpi);
+            let y = super::scale_px_for_dpi(button.center_y(), dpi);
+            let point = isize::try_from((y << 16) | x).expect("valid mouse coordinates");
+            unsafe { SendMessageW(hwnd, WM_LBUTTONUP, 0, point) };
+        }
+        let editor = desktop.window.state.borrow().home_editor_hwnd;
+        assert!(!editor.is_null());
+        unsafe {
+            // Greeting starts enabled; Date starts disabled by default.
+            assert_ne!(IsWindowEnabled(GetDlgItem(editor, 105)), 0);
+            assert_eq!(IsWindowEnabled(GetDlgItem(editor, 107)), 0);
+
+            // Toggling SHOW_GREETING (104) disables greeting text & appearance controls.
+            SendMessageW(editor, WM_COMMAND, 104, 0);
+            assert_eq!(IsWindowEnabled(GetDlgItem(editor, 105)), 0);
+            assert_eq!(IsWindowEnabled(GetDlgItem(editor, 111)), 0);
+            assert_eq!(IsWindowEnabled(GetDlgItem(editor, 121)), 0);
+            assert_eq!(IsWindowEnabled(GetDlgItem(editor, 131)), 0);
+
+            // Clicking quick clock palette swatch 183 updates Time color (130) to #8B95F6.
+            SendMessageW(editor, WM_COMMAND, 183, 0);
+            assert_eq!(read_edit_text(GetDlgItem(editor, 130)), "#8B95F6");
+
+            // Save commits cleanly even while Greeting & Date are disabled.
+            SendMessageW(editor, WM_COMMAND, 1, 0);
+            let result = super::super::home_editor::EDITOR_RESULT;
+            let mut message: MSG = std::mem::zeroed();
+            assert_ne!(
+                PeekMessageW(&raw mut message, hwnd, result, result, PM_REMOVE),
+                0
+            );
+            DispatchMessageW(&raw const message);
+        }
+        assert!(matches!(
+            desktop.window.drain_commands().as_slice(),
+            [UiCommand::UpdateNewTabPrefs(p)]
+                if !p.clock.show_greeting && !p.clock.show_date && p.clock.time.color == 0x8B_95_F6
+        ));
+    }
+
+    #[test]
+    fn background_editor_clears_stale_missing_wallpaper_flag_and_lays_out_compact_cleanly() {
+        use super::{SendMessageW, WM_LBUTTONUP};
+        use crate::ntp_state::NewTabBackground;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
+            WM_COMMAND,
+        };
+
+        let mut desktop = DesktopChrome::open_window(false).expect("create desktop chrome");
+        let mut model = ChromeViewModel {
+            showing_native_home: true,
+            ..Default::default()
+        };
+        model.native_home.ntp_prefs.background = NewTabBackground::CustomImage {
+            path: r"C:\missing\wall.png".to_owned(),
+        };
+        model.native_home.wallpaper_missing = true;
+        desktop.window.render(&model).expect("render Home");
+        assert!(desktop.window.state.borrow().wallpaper_missing);
+
+        let (drawer, themes, dpi) = {
+            let state = desktop.window.state.borrow();
+            let layout = super::compute_home_layout(&state, model.chrome_height_px());
+            (
+                layout.customize_btn,
+                layout.drawer.bg_editor_btn,
+                state.chrome_scale_dpi,
+            )
+        };
+        let hwnd = desktop.window.hwnd;
+        for button in [drawer, themes] {
+            let x = super::scale_px_for_dpi(button.center_x(), dpi);
+            let y = super::scale_px_for_dpi(button.center_y(), dpi);
+            let point = isize::try_from((y << 16) | x).expect("valid mouse coordinates");
+            unsafe { SendMessageW(hwnd, WM_LBUTTONUP, 0, point) };
+        }
+        let editor = desktop.window.state.borrow().home_editor_hwnd;
+        assert!(!editor.is_null());
+        // Resize editor into compact width (<456 DLU) to exercise compact preview & Reset layout.
+        unsafe {
+            SetWindowPos(
+                editor,
+                std::ptr::null_mut(),
+                0,
+                0,
+                520,
+                480,
+                SWP_NOMOVE | SWP_NOZORDER,
+            );
+            SendMessageW(editor, WM_COMMAND, 201, 0);
+            SendMessageW(editor, WM_COMMAND, 1, 0);
+            let result = super::super::home_editor::EDITOR_RESULT;
+            let mut message: MSG = std::mem::zeroed();
+            assert_ne!(
+                PeekMessageW(&raw mut message, hwnd, result, result, PM_REMOVE),
+                0
+            );
+            DispatchMessageW(&raw const message);
+        }
+        assert!(!desktop.window.state.borrow().wallpaper_missing);
+    }
+
+    #[test]
     fn desktop_startup_creates_a_working_downloads_search_editor() {
         let mut desktop = DesktopChrome::open_window(false).expect("create desktop chrome");
         let mut model = ChromeViewModel {

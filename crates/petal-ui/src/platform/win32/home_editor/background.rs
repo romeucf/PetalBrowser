@@ -7,16 +7,15 @@ use std::sync::Arc;
 
 use super::{
     CANCEL, EM_SETLIMITTEXT, Editor, EditorResult, FORM_WIDTH, PageLayout, RESET, Region, SAVE,
-    SECTION_TITLE, STATUS, TITLE, add_item, checked, client_rect, map_units, notify_owner, rounded,
-    scrolled, selected, send, set_checked, set_text, status, style, text,
+    SECTION_TITLE, STATUS, SUBTITLE, TITLE, add_item, checked, client_rect, enable, map_units,
+    notify_owner, rounded, scrolled, selected, send, set_checked, set_text, status, style, text,
 };
 use crate::canvas::PixelCanvas;
 use crate::ntp_state::{
     AmbientPreset, GradientEffect, HomeGradient, NewTabBackground, WallpaperTexture,
 };
 use crate::platform::win32::color_from_u32;
-use crate::platform::win32::history_view::draw_text_rect;
-use crate::platform::win32::history_view::paint_rect_rounded;
+use crate::platform::win32::history_view::{draw_text_rect, paint_rect_rounded};
 use crate::platform::win32::{branding, home_view::paint_home_background};
 use crate::theme::{RectPx, RgbHex, colors};
 use windows_sys::Win32::Foundation::{HWND, RECT};
@@ -26,8 +25,8 @@ use windows_sys::Win32::Graphics::Gdi::{
     RDW_INVALIDATE, RGN_AND, RedrawWindow, RestoreDC, SRCCOPY, SaveDC, SelectObject,
     SetDCBrushColor, StretchDIBits,
 };
-use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BS_OWNERDRAW, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CBS_HASSTRINGS,
     CBS_OWNERDRAWFIXED, EN_CHANGE, EN_SETFOCUS, ES_AUTOHSCROLL, ES_NUMBER, GetDlgItem,
@@ -57,11 +56,11 @@ const DIRECTIONS: [&str; 8] = [
     "Up right · 315°",
 ];
 const STOP_NAMES: [&str; 3] = ["Start", "Middle", "End"];
-const THUMB_WIDTH: u32 = 96;
-const THUMB_HEIGHT: u32 = 24;
-const PREVIEW_W: u32 = 224;
-const PREVIEW_MAX_H: u32 = 168;
-pub(super) const FORM_HEIGHT: i32 = 300;
+const THUMB_WIDTH: u32 = 160;
+const THUMB_HEIGHT: u32 = 64;
+const PREVIEW_W: u32 = 320;
+const PREVIEW_MAX_H: u32 = 192;
+pub(super) const FORM_HEIGHT: i32 = 320;
 
 pub(super) struct Draft {
     background: RefCell<NewTabBackground>,
@@ -131,48 +130,53 @@ impl Draft {
         };
         self.updating.set(true);
         let mut mounted = vec![
-            label(TITLE, "Background", [0, 2, 183, 29]),
-            button(CANCEL, "Cancel", [210, 3, 50, 22]),
-            button(SAVE, "Save changes", [267, 3, 75, 22]),
-            button(RESET, "Reset custom", [0, 167, 80, 21]),
-            label(SECTION_TITLE, "Themes", [13, 9, 190, 15]),
+            label(TITLE, "Background", [0, 2, 176, 20]),
+            label(
+                SUBTITLE,
+                "Curated Obsidian themes and custom gradients",
+                [0, 23, 210, 13],
+            ),
+            button(CANCEL, "Cancel", [204, 8, 64, 23]),
+            button(SAVE, "Save changes", [274, 8, 82, 23]),
+            button(RESET, "Reset custom", [0, 180, 96, 22]),
+            label(SECTION_TITLE, "Themes", [14, 10, 190, 15]),
         ];
         for index in 0_u16..8 {
             let preset = preset_choice(index);
-            let x = 13 + 80 * i32::from(index % 4);
-            let y = 28 + 47 * i32::from(index / 4);
-            mounted.push(button(PRESET + index, title(&preset), [x, y, 75, 42]));
+            let x = 14 + 83 * i32::from(index % 4);
+            let y = 30 + 47 * i32::from(index / 4);
+            mounted.push(button(PRESET + index, short_title(&preset), [x, y, 79, 43]));
         }
         mounted.extend([
-            label(SECTION_TITLE, "Custom theme", [13, 134, 186, 15]),
-            button(CUSTOM, "Use custom", [246, 130, 83, 20]),
-            label(0, "Effect", [13, 158, 103, 12]),
-            label(0, "Direction", [124, 158, 112, 12]),
-            label(0, "Dim (%)", [252, 158, 73, 12]),
-            combo(EFFECT, [13, 173, 105, 95]),
-            combo(DIRECTION, [124, 173, 118, 153]),
-            edit(DIM, ES_NUMBER, [252, 174, 77, 17]),
-            label(0, "Start color", [13, 202, 98, 12]),
-            button(MIDDLE, "Middle color", [120, 198, 100, 18]),
-            label(0, "End color", [228, 202, 100, 12]),
-            label(PALETTE_LABEL, "Palette for Start", [13, 258, 106, 13]),
-            label(STATUS, "", [2, 287, 338, 12]),
+            label(SECTION_TITLE, "Custom theme", [14, 146, 186, 15]),
+            button(CUSTOM, "Use custom", [254, 142, 88, 21]),
+            label(SUBTITLE, "Effect", [14, 170, 102, 12]),
+            label(SUBTITLE, "Direction", [124, 170, 120, 12]),
+            label(SUBTITLE, "Dim (%)", [252, 170, 90, 12]),
+            combo(EFFECT, [14, 185, 102, 95]),
+            combo(DIRECTION, [124, 185, 120, 153]),
+            edit(DIM, ES_NUMBER, [252, 185, 90, 19]),
+            label(SUBTITLE, "Start color", [14, 214, 96, 12]),
+            button(MIDDLE, "Middle color", [124, 211, 102, 18]),
+            label(SUBTITLE, "End color", [240, 214, 102, 12]),
+            label(PALETTE_LABEL, "Palette for Start", [14, 267, 102, 13]),
+            label(STATUS, "", [6, 301, 344, 14]),
         ]);
         for index in 0_u16..3 {
-            let x = 13 + 107 * i32::from(index);
+            let x = 14 + 113 * i32::from(index);
             mounted.push(button(
                 COLOR_CHIP + index,
                 STOP_NAMES[usize::from(index)],
-                [x, 221, 23, 21],
+                [x, 232, 23, 20],
             ));
-            mounted.push(edit(COLOR_INPUT + index, 0, [x + 27, 222, 73, 19]));
+            mounted.push(edit(COLOR_INPUT + index, 0, [x + 27, 232, 75, 20]));
             send(hwnd, COLOR_INPUT + index, EM_SETLIMITTEXT, 7, 0);
         }
         for (index, rgb) in (0_u16..).zip(PALETTE) {
             mounted.push(button(
                 COLOR_CHIP + 3 + index,
                 &format!("Use #{rgb:06X}"),
-                [119 + 26 * i32::from(index), 254, 22, 21],
+                [124 + 27 * i32::from(index), 264, 22, 20],
             ));
         }
         if mounted.into_iter().any(HWND::is_null) {
@@ -267,7 +271,7 @@ impl Draft {
         Ok(gradient)
     }
 
-    pub(super) fn field_changed(&self, hwnd: HWND, id: u16, code: u32) {
+    pub(super) fn field_changed(&self, hwnd: HWND, editor: &Editor, id: u16, code: u32) {
         if self.updating.get() {
             return;
         }
@@ -277,15 +281,16 @@ impl Draft {
         } else if (color || id == DIM) && code == EN_CHANGE
             || matches!(id, EFFECT | DIRECTION) && code == CBN_SELCHANGE
         {
-            self.apply_custom(hwnd);
+            self.apply_custom(hwnd, editor);
         }
     }
 
-    fn apply_custom(&self, hwnd: HWND) {
+    fn apply_custom(&self, hwnd: HWND, editor: &Editor) {
         self.background.replace(NewTabBackground::CustomGradient);
         self.sync_fields(hwnd);
         if let Ok(value) = self.read_gradient(hwnd) {
             self.gradient.set(value);
+            editor.error_id.set(0);
             status(hwnd, "");
         }
         repaint(hwnd);
@@ -296,8 +301,12 @@ impl Draft {
             SAVE => {
                 if *self.background.borrow() == NewTabBackground::CustomGradient {
                     match self.read_gradient(hwnd) {
-                        Ok(gradient) => self.gradient.set(gradient),
+                        Ok(gradient) => {
+                            editor.error_id.set(0);
+                            self.gradient.set(gradient);
+                        }
                         Err((control, message)) => {
+                            editor.error_id.set(control);
                             status(hwnd, message);
                             unsafe { SetFocus(GetDlgItem(hwnd, i32::from(control))) };
                             editor.reveal_focus(hwnd);
@@ -309,19 +318,21 @@ impl Draft {
             }
             CANCEL => notify_owner(hwnd, false),
             RESET => {
+                editor.error_id.set(0);
                 self.gradient.set(HomeGradient::default());
                 self.updating.set(true);
                 self.load_controls(hwnd);
                 self.updating.set(false);
                 self.select_stop(hwnd, 0);
-                self.apply_custom(hwnd);
+                self.apply_custom(hwnd, editor);
             }
-            CUSTOM => self.apply_custom(hwnd),
+            CUSTOM => self.apply_custom(hwnd, editor),
             MIDDLE => {
                 set_checked(hwnd, MIDDLE, !checked(hwnd, MIDDLE));
-                self.apply_custom(hwnd);
+                self.apply_custom(hwnd, editor);
             }
             _ if (PRESET..CUSTOM).contains(&id) => {
+                editor.error_id.set(0);
                 self.background.replace(preset_choice(id - PRESET));
                 status(hwnd, "");
                 repaint(hwnd);
@@ -336,7 +347,7 @@ impl Draft {
                 let index = usize::from(id - COLOR_CHIP - 3);
                 let input = COLOR_INPUT + u16::try_from(stop).unwrap_or(0);
                 set_text(hwnd, input, &format!("#{:06X}", PALETTE[index]));
-                self.apply_custom(hwnd);
+                self.apply_custom(hwnd, editor);
             }
             _ => {}
         }
@@ -351,27 +362,40 @@ impl Draft {
         corner: i32,
     ) {
         let scroll = editor.scroll.get();
-        for (top, height) in [(0, 123), (128, 153)] {
+        for (top, height) in [(0, 128), (136, 160)] {
             let rect = scrolled(
-                layout.position(hwnd, Region::Form, [0, top, FORM_WIDTH, height]),
+                layout.position(hwnd, editor, 0, Region::Form, [0, top, FORM_WIDTH, height]),
                 scroll,
             );
             rounded(dc, rect, editor.card.0, editor.border_pen, corner);
         }
+        // Subtle divider above palette bar inside Custom theme card.
+        let pal_div = scrolled(
+            layout.position(hwnd, editor, 0, Region::Form, [14, 258, FORM_WIDTH - 28, 1]),
+            scroll,
+        );
+        let pal_line = RECT {
+            left: pal_div.left,
+            top: pal_div.top,
+            right: pal_div.right,
+            bottom: pal_div.top + 1,
+        };
+        unsafe { FillRect(dc, &raw const pal_line, editor.border.0) };
+
         let rect = scrolled(layout.preview, scroll);
         if rect.bottom <= 0 || rect.top >= client_rect(hwnd).bottom {
             return;
         }
         rounded(dc, rect, editor.card.0, editor.border_pen, corner);
-        let (inset, _) = map_units(hwnd, 13, 0);
+        let (inset, _) = map_units(hwnd, 14, 0);
         let old_font = unsafe { SelectObject(dc, editor.section_font.cast()) };
         draw_text_rect(
             dc,
             "Home preview",
             rect.left + inset,
-            rect.top + map_units(hwnd, 0, 10).1,
+            rect.top + map_units(hwnd, 0, 11).1,
             rect.right - inset,
-            rect.top + map_units(hwnd, 0, 26).1,
+            rect.top + map_units(hwnd, 0, 27).1,
             color_from_u32(colors::TEXT_PRIMARY),
             0x0000_8824,
         );
@@ -379,10 +403,15 @@ impl Draft {
             unsafe { SelectObject(dc, old_font) };
         }
 
-        let top = rect.top + map_units(hwnd, 0, 34).1;
-        let bottom = rect.bottom - map_units(hwnd, 0, 31).1;
+        let top = rect.top + map_units(hwnd, 0, 32).1;
+        let footer_reserved = if layout.compact {
+            map_units(hwnd, 0, 34).1
+        } else {
+            map_units(hwnd, 0, 32).1
+        };
+        let bottom = rect.bottom - footer_reserved;
         let max_w = rect.right - rect.left - inset * 2;
-        let w = max_w.min((bottom - top) * 2);
+        let w = max_w.min((bottom - top).max(1) * 16 / 9);
         let left = rect.left + (rect.right - rect.left - w) / 2;
         let preview = RECT {
             left,
@@ -391,14 +420,23 @@ impl Draft {
             bottom,
         };
         let selection = self.background.borrow();
-        self.draw_gradient(dc, preview, &selection, true);
+        self.draw_gradient(dc, preview, &selection, true, editor.px(10));
+        let caption_right = if layout.compact {
+            let reset_rect = scrolled(
+                layout.position(hwnd, editor, RESET, Region::PreviewReset, [0, 180, 96, 22]),
+                scroll,
+            );
+            (reset_rect.left - editor.px(8)).max(rect.left + inset + 20)
+        } else {
+            rect.right - inset
+        };
         let body_font = unsafe { SelectObject(dc, editor.label_font.cast()) };
         draw_text_rect(
             dc,
             title(&selection),
             rect.left + inset,
-            preview.bottom + 4,
-            rect.right - inset,
+            preview.bottom + editor.px(4),
+            caption_right,
             rect.bottom - map_units(hwnd, 0, 8).1,
             color_from_u32(colors::TEXT_SECONDARY),
             0x0000_8824,
@@ -408,34 +446,57 @@ impl Draft {
         }
     }
 
-    pub(super) fn draw_button(&self, editor: &Editor, item: &DRAWITEMSTRUCT, id: u16) -> bool {
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn draw_button(
+        &self,
+        editor: &Editor,
+        item: &DRAWITEMSTRUCT,
+        id: u16,
+        hovered: bool,
+    ) -> bool {
+        let focused = item.itemState & ODS_FOCUS != 0;
+        let selected_press = item.itemState & ODS_SELECTED != 0;
         if (PRESET..CUSTOM).contains(&id) {
             let preset = preset_choice(id - PRESET);
             let active = *self.background.borrow() == preset;
             let rect = item.rcItem;
-            let pen = if active || item.itemState & ODS_FOCUS != 0 {
+            let brush = if active {
+                editor.selected_card.0
+            } else if hovered || selected_press {
+                editor.button_hover.0
+            } else {
+                editor.button.0
+            };
+            let pen = if active || focused {
                 editor.accent_pen
+            } else if hovered {
+                editor.hover_pen
             } else {
                 editor.border_pen
             };
             unsafe { FillRect(item.hDC, &raw const rect, editor.card.0) };
-            rounded(item.hDC, rect, editor.button.0, pen, 12);
+            rounded(item.hDC, rect, brush, pen, editor.px(10));
+            let pad = editor.px(5);
             let sample = RECT {
-                left: rect.left + 6,
-                right: rect.right - 6,
-                top: rect.top + 6,
-                bottom: rect.top + (rect.bottom - rect.top) * 3 / 5,
+                left: rect.left + pad,
+                right: rect.right - pad,
+                top: rect.top + pad,
+                bottom: rect.top + (rect.bottom - rect.top) * 58 / 100,
             };
-            self.draw_gradient(item.hDC, sample, &preset, false);
+            self.draw_gradient(item.hDC, sample, &preset, false, editor.px(6));
             draw_text_rect(
                 item.hDC,
-                title(&preset),
-                rect.left + 6,
-                sample.bottom + 3,
-                rect.right - 6,
-                rect.bottom - 3,
-                color_from_u32(colors::TEXT_PRIMARY),
-                0x0000_8824,
+                short_title(&preset),
+                rect.left + pad,
+                sample.bottom + editor.px(2),
+                rect.right - pad,
+                rect.bottom - editor.px(2),
+                color_from_u32(if active || hovered {
+                    colors::TEXT_PRIMARY
+                } else {
+                    colors::TEXT_SECONDARY
+                }),
+                0x0000_8825,
             );
             return true;
         }
@@ -443,10 +504,10 @@ impl Draft {
             let index = usize::from(id - COLOR_CHIP);
             let mut rect = item.rcItem;
             unsafe { FillRect(item.hDC, &raw const rect, editor.card.0) };
-            rect.left += 2;
-            rect.top += 3;
-            rect.right -= 2;
-            rect.bottom -= 3;
+            rect.left += editor.px(2);
+            rect.top += editor.px(2);
+            rect.right -= editor.px(2);
+            rect.bottom -= editor.px(2);
             let mut color = if index < 3 {
                 self.gradient.get().colors[index]
             } else {
@@ -455,9 +516,11 @@ impl Draft {
             if item.itemState & ODS_DISABLED != 0 {
                 color = crate::motion::lerp_rgb(color, colors::SURFACE_CARD, 0.65);
             }
-            let focus = (index == self.stop.get() && index < 3) || item.itemState & ODS_FOCUS != 0;
+            let focus = (index == self.stop.get() && index < 3) || focused;
             let pen = if focus {
                 editor.accent_pen
+            } else if hovered {
+                editor.hover_pen
             } else {
                 editor.border_pen
             };
@@ -467,20 +530,35 @@ impl Draft {
                 rect,
                 unsafe { GetStockObject(DC_BRUSH) }.cast(),
                 pen,
-                10,
+                editor.px(8),
             );
             return true;
         }
-        if id == CUSTOM && *self.background.borrow() == NewTabBackground::CustomGradient {
+        if id == CUSTOM {
+            let is_active = *self.background.borrow() == NewTabBackground::CustomGradient;
             let rect = item.rcItem;
             unsafe { FillRect(item.hDC, &raw const rect, editor.card.0) };
-            rounded(item.hDC, rect, editor.selected.0, editor.accent_pen, 12);
+            let brush = if is_active {
+                editor.selected_card.0
+            } else if hovered || selected_press {
+                editor.button_hover.0
+            } else {
+                editor.button.0
+            };
+            let pen = if is_active || focused {
+                editor.accent_pen
+            } else if hovered {
+                editor.hover_pen
+            } else {
+                editor.border_pen
+            };
+            rounded(item.hDC, rect, brush, pen, editor.px(9));
             draw_text_rect(
                 item.hDC,
-                "Selected",
-                rect.left,
+                if is_active { "Selected" } else { "Use custom" },
+                rect.left + editor.px(4),
                 rect.top,
-                rect.right,
+                rect.right - editor.px(4),
                 rect.bottom,
                 color_from_u32(colors::TEXT_PRIMARY),
                 0x0000_8825,
@@ -490,13 +568,20 @@ impl Draft {
         false
     }
 
-    fn draw_gradient(&self, dc: HDC, rect: RECT, background: &NewTabBackground, preview: bool) {
+    fn draw_gradient(
+        &self,
+        dc: HDC,
+        rect: RECT,
+        background: &NewTabBackground,
+        preview: bool,
+        radius_px: i32,
+    ) {
         let (w, h) = if preview {
             let width = u32::try_from((rect.right - rect.left).max(1)).unwrap_or(1);
             let height = u32::try_from((rect.bottom - rect.top).max(1)).unwrap_or(1);
             (
                 PREVIEW_W,
-                (PREVIEW_W * height / width).clamp(62, PREVIEW_MAX_H),
+                (PREVIEW_W * height / width).clamp(80, PREVIEW_MAX_H),
             )
         } else {
             (THUMB_WIDTH, THUMB_HEIGHT)
@@ -515,19 +600,44 @@ impl Draft {
             let center_y = h / 2;
             branding::paint_home_logo_canvas(
                 &mut canvas,
-                RectPx::new(72, center_y.saturating_sub(35), 152, center_y + 2),
+                RectPx::new(
+                    w / 2 - 48,
+                    center_y.saturating_sub(48),
+                    w / 2 + 48,
+                    center_y.saturating_sub(4),
+                ),
             );
             paint_rect_rounded(
                 &mut canvas,
-                RectPx::new(57, center_y + 10, 167, center_y + 29),
-                9.0,
+                RectPx::new(w / 2 - 74, center_y + 2, w / 2 + 74, center_y + 22),
+                10.0,
                 colors::SURFACE_CARD,
                 244,
             );
-            let icon_y = f32::from(u16::try_from(center_y + 19).unwrap_or(0));
-            crate::icons::draw_search(&mut canvas, 153.0, icon_y, colors::TEXT_SECONDARY);
+            let icon_y = f32::from(u16::try_from(center_y + 12).unwrap_or(0));
+            let icon_x = f32::from(u16::try_from(w / 2 + 60).unwrap_or(0));
+            crate::icons::draw_search(&mut canvas, icon_x, icon_y, colors::TEXT_SECONDARY);
+            // Mini Speed Dial tile silhouettes to judge real foreground contrast.
+            let tile_w = 24_u32;
+            let tile_gap = 8_u32;
+            let row_w = tile_w * 4 + tile_gap * 3;
+            let start_x = (w - row_w) / 2;
+            let tile_y1 = center_y + 30;
+            let tile_y2 = (tile_y1 + 22).min(h.saturating_sub(6));
+            if tile_y2 > tile_y1 + 8 {
+                for i in 0..4_u32 {
+                    let tx1 = start_x + i * (tile_w + tile_gap);
+                    paint_rect_rounded(
+                        &mut canvas,
+                        RectPx::new(tx1, tile_y1, tx1 + tile_w, tile_y2),
+                        4.0,
+                        colors::SURFACE_CARD,
+                        216,
+                    );
+                }
+            }
         }
-        draw_bitmap(dc, rect, w, h, bits);
+        draw_bitmap(dc, rect, w, h, bits, radius_px);
     }
 }
 
@@ -543,19 +653,28 @@ fn repaint(hwnd: HWND) {
     };
 }
 
-fn enable(hwnd: HWND, id: u16, enabled: bool) {
-    unsafe { EnableWindow(GetDlgItem(hwnd, i32::from(id)), i32::from(enabled)) };
-}
-
-pub(super) fn is_color_field(id: u16) -> bool {
-    (COLOR_INPUT..COLOR_INPUT + 3).contains(&id)
-}
-
 fn preset_choice(index: u16) -> NewTabBackground {
     if index == 0 {
         NewTabBackground::DefaultDark
     } else {
         NewTabBackground::Ambient(AmbientPreset::ALL[usize::from(index - 1)])
+    }
+}
+
+fn short_title(background: &NewTabBackground) -> &'static str {
+    match background {
+        NewTabBackground::DefaultDark => "Default Dark",
+        NewTabBackground::Ambient(preset) => match preset {
+            AmbientPreset::MidnightIndigo => "Indigo Glow",
+            AmbientPreset::BotanicalEmerald => "Emerald",
+            AmbientPreset::ObsidianRose => "Rose Glow",
+            AmbientPreset::Glacier => "Glacier",
+            AmbientPreset::EmberDusk => "Ember Dusk",
+            AmbientPreset::LavenderHaze => "Lavender",
+            AmbientPreset::BlueHour => "Blue Hour",
+        },
+        NewTabBackground::CustomGradient => "Custom theme",
+        NewTabBackground::CustomImage { .. } => "Local image",
     }
 }
 
@@ -568,7 +687,7 @@ fn title(background: &NewTabBackground) -> &'static str {
     }
 }
 
-fn draw_bitmap(dc: HDC, rect: RECT, source_w: u32, source_h: u32, bits: &[u8]) {
+fn draw_bitmap(dc: HDC, rect: RECT, source_w: u32, source_h: u32, bits: &[u8], radius_px: i32) {
     let w = i32::try_from(source_w).unwrap_or(0);
     let h = i32::try_from(source_h).unwrap_or(0);
     if rect.right <= rect.left || rect.bottom <= rect.top {
@@ -587,7 +706,14 @@ fn draw_bitmap(dc: HDC, rect: RECT, source_w: u32, source_h: u32, bits: &[u8]) {
     // SAFETY: The header describes the top-down BGRA slice and GDI consumes it synchronously.
     unsafe {
         let saved = SaveDC(dc);
-        let region = CreateRoundRectRgn(rect.left, rect.top, rect.right, rect.bottom, 12, 12);
+        let region = CreateRoundRectRgn(
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom,
+            radius_px,
+            radius_px,
+        );
         if saved != 0 && !region.is_null() {
             ExtSelectClipRgn(dc, region, RGN_AND);
         }

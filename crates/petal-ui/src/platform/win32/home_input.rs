@@ -196,6 +196,7 @@ pub(super) fn close_overlay(hwnd: HWND, state_cell: &RefCell<SharedWindowState>)
         st.home_overlay = HomeOverlayKind::None;
         st.shortcut_modal.error = None;
         st.home_scrim_dragging = false;
+        st.home_drawer_scroll_y = 0;
     }
     sync_home_edits(state_cell);
     // SAFETY: Returning focus to parent window after borrow drop.
@@ -271,8 +272,14 @@ pub(super) fn handle_home_page_click(
     ctrl: bool,
 ) -> ClickAction {
     let layout = compute_home_layout(state, chrome_top);
-    let Some(hit) = layout.hit_test(x, y, chrome_top, state.home_scroll_y, state.home_overlay)
-    else {
+    let Some(hit) = layout.hit_test_scrolled(
+        x,
+        y,
+        chrome_top,
+        state.home_scroll_y,
+        state.home_drawer_scroll_y,
+        state.home_overlay,
+    ) else {
         state.home_focus = None;
         return ClickAction::BlurToParent;
     };
@@ -384,6 +391,7 @@ pub(super) fn handle_home_page_click(
         HomePageHit::ModalBackdrop | HomePageHit::ModalClose | HomePageHit::ModalCancel => {
             ClickAction::CloseHomeOverlay
         }
+        HomePageHit::ModalBody | HomePageHit::DrawerBody => ClickAction::None,
         HomePageHit::ModalNameField => {
             state.shortcut_modal.focused_field = ShortcutModalField::Name;
             ClickAction::FocusEdit(state.modal_name_hwnd)
@@ -394,6 +402,14 @@ pub(super) fn handle_home_page_click(
         }
         HomePageHit::ModalSave => ClickAction::SubmitShortcutModal,
         HomePageHit::DrawerBackdrop | HomePageHit::DrawerClose => ClickAction::CloseHomeOverlay,
+        HomePageHit::DrawerReset => {
+            state.ntp_prefs = crate::NewTabPrefs::default();
+            state.wallpaper_missing = false;
+            state.home_drawer_scroll_y = 0;
+            show_toast(state, "Home settings reset", false);
+            arm_toast_timer(hwnd);
+            push_prefs(state)
+        }
         HomePageHit::EditClock => ClickAction::EditHomeClock,
         HomePageHit::EditBackground => ClickAction::EditHomeBackground,
         HomePageHit::ToggleClockGreeting => {
@@ -555,11 +571,15 @@ pub(super) fn home_editor_result(
                     state.ntp_prefs.show_clock_greeting = visible;
                 }
                 super::home_editor::EditorResult::Background(background, gradient) => {
+                    if !matches!(background, NewTabBackground::CustomImage { .. }) {
+                        state.wallpaper_missing = false;
+                    }
                     state.ntp_prefs.background = background;
                     state.ntp_prefs.custom_gradient = gradient;
                 }
             }
             state.home_overlay = HomeOverlayKind::None;
+            state.home_drawer_scroll_y = 0;
             let _ = push_prefs(&mut state);
         }
         state.home_editor_hwnd = ptr::null_mut();
@@ -606,14 +626,17 @@ pub(super) fn handle_home_drag_message(
     match msg {
         WM_LBUTTONDOWN => {
             let layout = compute_home_layout(&state, chrome_top);
-            let hit = layout.hit_test(lx, ly, chrome_top, state.home_scroll_y, state.home_overlay);
+            let hit = layout.hit_test_scrolled(
+                lx,
+                ly,
+                chrome_top,
+                state.home_scroll_y,
+                state.home_drawer_scroll_y,
+                state.home_overlay,
+            );
             if let Some(HomePageHit::ScrimSlider(pct)) = hit {
                 state.home_scrim_dragging = true;
                 state.ntp_prefs.scrim_opacity_pct = pct;
-                let prefs = state.ntp_prefs.clone();
-                state
-                    .commands
-                    .push_back(UiCommand::UpdateNewTabPrefs(prefs));
                 drop(state);
                 unsafe {
                     SetCapture(hwnd);
@@ -647,10 +670,6 @@ pub(super) fn handle_home_drag_message(
                     let pct = crate::home_layout::scrim_pct_for_x(track, lx);
                     if pct != state.ntp_prefs.scrim_opacity_pct {
                         state.ntp_prefs.scrim_opacity_pct = pct;
-                        let prefs = state.ntp_prefs.clone();
-                        state
-                            .commands
-                            .push_back(UiCommand::UpdateNewTabPrefs(prefs));
                         drop(state);
                         unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
                     }
@@ -685,11 +704,16 @@ pub(super) fn handle_home_drag_message(
         WM_LBUTTONUP => {
             if state.home_scrim_dragging {
                 state.home_scrim_dragging = false;
+                let prefs = state.ntp_prefs.clone();
+                state
+                    .commands
+                    .push_back(UiCommand::UpdateNewTabPrefs(prefs));
                 drop(state);
                 unsafe {
                     if GetCapture() == hwnd {
                         ReleaseCapture();
                     }
+                    InvalidateRect(hwnd, ptr::null(), 0);
                 }
                 return true;
             }
@@ -715,8 +739,15 @@ pub(super) fn handle_home_drag_message(
             false
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
-            let had = state.home_tile_drag.take().is_some() || state.home_scrim_dragging;
+            let was_scrim = state.home_scrim_dragging;
+            let had = state.home_tile_drag.take().is_some() || was_scrim;
             state.home_scrim_dragging = false;
+            if was_scrim {
+                let prefs = state.ntp_prefs.clone();
+                state
+                    .commands
+                    .push_back(UiCommand::UpdateNewTabPrefs(prefs));
+            }
             if had {
                 drop(state);
                 unsafe { InvalidateRect(hwnd, ptr::null(), 0) };

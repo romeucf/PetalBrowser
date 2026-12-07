@@ -25,17 +25,22 @@ pub struct PixelCanvas<'a> {
     height: i32,
     scale: f32,
     y_offset: f32,
+    clip_y1: i32,
+    clip_y2: i32,
 }
 
 impl<'a> PixelCanvas<'a> {
     /// Wraps a top-down 32bpp BGRA pixel buffer of size `width * height * 4`.
     pub fn new(bits: &'a mut [u8], width: u32, height: u32) -> Self {
+        let height = i32::try_from(height).unwrap_or(0);
         Self {
             bits,
             width: i32::try_from(width).unwrap_or(0),
-            height: i32::try_from(height).unwrap_or(0),
+            height,
             scale: 1.0,
             y_offset: 0.0,
+            clip_y1: 0,
+            clip_y2: height,
         }
     }
 
@@ -44,6 +49,20 @@ impl<'a> PixelCanvas<'a> {
     pub(crate) fn set_transform(&mut self, scale: f32, band_top: i32) {
         self.scale = scale;
         self.y_offset = -(band_top as f32);
+    }
+
+    /// Restricts vertical rasterization to physical device rows `[y1, y2)`.
+    #[cfg(windows)]
+    pub(crate) fn set_clip_y(&mut self, y1: i32, y2: i32) {
+        self.clip_y1 = y1.clamp(0, self.height);
+        self.clip_y2 = y2.clamp(self.clip_y1, self.height);
+    }
+
+    /// Clears any vertical clip restriction back to the full canvas height.
+    #[cfg(windows)]
+    pub(crate) fn clear_clip_y(&mut self) {
+        self.clip_y1 = 0;
+        self.clip_y2 = self.height;
     }
 
     /// Fills a closed polygon using subpixel coverage for antialiased edges.
@@ -174,9 +193,9 @@ impl<'a> PixelCanvas<'a> {
 
     fn fill_device_rect(&mut self, x1: i32, y1: i32, x2: i32, y2: i32, rgb: RgbHex) {
         let sx1 = x1.max(0);
-        let sy1 = y1.max(0);
+        let sy1 = y1.max(self.clip_y1);
         let sx2 = x2.min(self.width);
-        let sy2 = y2.min(self.height);
+        let sy2 = y2.min(self.clip_y2);
         if sx1 >= sx2 || sy1 >= sy2 {
             return;
         }
@@ -209,7 +228,12 @@ impl<'a> PixelCanvas<'a> {
     /// Alpha-blends a single pixel at `(px_x, px_y)` using `0..=255` coverage/alpha.
     #[inline]
     pub fn blend_pixel(&mut self, px_x: i32, px_y: i32, red: u8, green: u8, blue: u8, alpha: u8) {
-        if alpha == 0 || px_x < 0 || px_y < 0 || px_x >= self.width || px_y >= self.height {
+        if alpha == 0
+            || px_x < 0
+            || px_y < self.clip_y1
+            || px_x >= self.width
+            || px_y >= self.clip_y2
+        {
             return;
         }
         let idx = ((px_y as usize) * (self.width as usize) + (px_x as usize)) * 4;

@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{GlobalFree, HWND};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, HDC, RGBQUAD, SRCCOPY, SelectObject,
-    SetViewportOrgEx,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, HDC, IntersectClipRect, RGBQUAD, RestoreDC,
+    SRCCOPY, SaveDC, SelectObject, SetViewportOrgEx,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -406,6 +406,11 @@ pub(super) fn home_max_scroll(state: &SharedWindowState, chrome_top: u32) -> u32
     layout.total_content_height.saturating_sub(view_h)
 }
 
+/// Computes maximum vertical scroll distance for the Customize side drawer on compact windows.
+pub(super) fn drawer_max_scroll(state: &SharedWindowState, chrome_top: u32) -> u32 {
+    compute_home_layout(state, chrome_top).drawer.max_scroll()
+}
+
 /// Hit-tests `(x, y)` in logical window coordinates against the native New Tab surface.
 pub(super) fn hit_test_home_page(
     state: &SharedWindowState,
@@ -414,7 +419,14 @@ pub(super) fn hit_test_home_page(
     chrome_top: u32,
 ) -> Option<HomePageHit> {
     let layout = compute_home_layout(state, chrome_top);
-    layout.hit_test(x, y, chrome_top, state.home_scroll_y, state.home_overlay)
+    layout.hit_test_scrolled(
+        x,
+        y,
+        chrome_top,
+        state.home_scroll_y,
+        state.home_drawer_scroll_y,
+        state.home_overlay,
+    )
 }
 
 /// Paints the complete native New Tab / Home page below `top` using an off-screen 32bpp DIB.
@@ -535,7 +547,7 @@ pub(super) fn paint_native_home_surface_cpu(
                 HomeOverlayKind::None => {}
                 HomeOverlayKind::ShortcutModal => paint_modal_shapes(&mut canvas, state, &layout),
                 HomeOverlayKind::CustomizeDrawer => {
-                    paint_drawer_shapes(&mut canvas, state, &layout);
+                    paint_drawer_shapes(&mut canvas, state, &layout, scale, top, dpi);
                 }
             }
         }
@@ -546,7 +558,9 @@ pub(super) fn paint_native_home_surface_cpu(
         match state.home_overlay {
             HomeOverlayKind::None => {}
             HomeOverlayKind::ShortcutModal => paint_modal_texts(mem_dc, state, &layout, dpi),
-            HomeOverlayKind::CustomizeDrawer => paint_drawer_texts(mem_dc, state, &layout, dpi),
+            HomeOverlayKind::CustomizeDrawer => {
+                paint_drawer_texts(mem_dc, state, &layout, dpi, top);
+            }
         }
 
         SetViewportOrgEx(mem_dc, 0, 0, ptr::null_mut());
@@ -1583,6 +1597,9 @@ fn paint_drawer_shapes(
     canvas: &mut PixelCanvas<'_>,
     state: &SharedWindowState,
     layout: &HomePageLayout,
+    scale: f32,
+    top: i32,
+    dpi: u32,
 ) {
     let d = layout.drawer;
     paint_rect_rounded(
@@ -1601,6 +1618,7 @@ fn paint_drawer_shapes(
         255,
     );
 
+    // Sticky header close button + divider hairline.
     let close_hov = state.home_hovered == Some(HomePageHit::DrawerClose);
     if close_hov {
         paint_rect_rounded(canvas, d.close_btn, 7.0, colors::SURFACE_GHOST_HOVER, 255);
@@ -1617,6 +1635,57 @@ fn paint_drawer_shapes(
             colors::TEXT_MUTED
         },
     );
+    canvas.h_line(
+        to_i32(d.panel_rect.x1.saturating_add(1)).unwrap_or(0),
+        to_i32(d.header_divider_y).unwrap_or(0),
+        to_i32(d.panel_rect.x2.saturating_sub(1)).unwrap_or(0),
+        colors::BORDER_SUBTLE,
+    );
+
+    // Sticky footer divider hairline + Reset to defaults button.
+    canvas.h_line(
+        to_i32(d.panel_rect.x1.saturating_add(1)).unwrap_or(0),
+        to_i32(d.footer_divider_y).unwrap_or(0),
+        to_i32(d.panel_rect.x2.saturating_sub(1)).unwrap_or(0),
+        colors::BORDER_SUBTLE,
+    );
+    let reset_hov = state.home_hovered == Some(HomePageHit::DrawerReset);
+    paint_rect_rounded(
+        canvas,
+        d.reset_btn,
+        8.0,
+        if reset_hov {
+            colors::SURFACE_GHOST_HOVER
+        } else {
+            colors::SURFACE_ELEVATED
+        },
+        255,
+    );
+    stroke_rect_rounded(
+        canvas,
+        d.reset_btn,
+        8.0,
+        1.0,
+        if reset_hov {
+            colors::BORDER_STRONG
+        } else {
+            colors::BORDER_DEFAULT
+        },
+        255,
+    );
+
+    // Thin scrollbar thumb when drawer body overflows compact windows.
+    let drawer_scroll = state.home_drawer_scroll_y.min(d.max_scroll());
+    if let Some(thumb) = d.scrollbar_thumb(drawer_scroll) {
+        paint_rect_rounded(canvas, thumb, 2.0, colors::BORDER_STRONG, 190);
+    }
+
+    // Clip and translate scrollable body shapes cleanly inside `body_clip_rect`.
+    let clip_y1_phys = to_i32(scale_px_for_dpi(d.body_clip_rect.y1, dpi)).unwrap_or(0) - top;
+    let clip_y2_phys = to_i32(scale_px_for_dpi(d.body_clip_rect.y2, dpi)).unwrap_or(0) - top;
+    let scroll_phys = to_i32(scale_px_for_dpi(drawer_scroll, dpi)).unwrap_or(0);
+    canvas.set_clip_y(clip_y1_phys, clip_y2_phys);
+    canvas.set_transform(scale, top.saturating_add(scroll_phys));
 
     // Visibility toggle rows with Password Manager-style pill switches.
     let states = [
@@ -1627,7 +1696,8 @@ fn paint_drawer_shapes(
         state.ntp_prefs.show_quick_access,
     ];
     for (idx, (hit, row, sw)) in d.toggles.into_iter().enumerate() {
-        if state.home_hovered == Some(hit) {
+        let row_hov = state.home_hovered == Some(hit);
+        if row_hov {
             paint_rect_rounded(canvas, row, 9.0, colors::SURFACE_ROW_HOVER, 255);
         }
         let on = states[idx];
@@ -1650,8 +1720,10 @@ fn paint_drawer_shapes(
             1.0,
             if on {
                 colors::OMNIBOX_BORDER_FOCUSED
-            } else {
+            } else if row_hov {
                 colors::BORDER_STRONG
+            } else {
+                colors::BORDER_DEFAULT
             },
             255,
         );
@@ -1662,30 +1734,68 @@ fn paint_drawer_shapes(
         };
         canvas.fill_circle(knob_x, sw.center_y() as f32, 7.5, colors::WHITE, 255);
     }
+    let clock_edit_hov = state.home_hovered == Some(HomePageHit::EditClock);
     paint_rect_rounded(
         canvas,
         d.clock_settings_btn,
         7.0,
-        if state.home_hovered == Some(HomePageHit::EditClock) {
+        if clock_edit_hov {
             colors::SURFACE_GHOST_HOVER
         } else {
             colors::SURFACE_ELEVATED
+        },
+        255,
+    );
+    stroke_rect_rounded(
+        canvas,
+        d.clock_settings_btn,
+        7.0,
+        1.0,
+        if clock_edit_hov {
+            colors::BORDER_STRONG
+        } else {
+            colors::BORDER_DEFAULT
         },
         255,
     );
 
-    // Background appearance swatches.
+    // Section divider hairline between Visible Sections and Background.
+    canvas.h_line(
+        to_i32(d.panel_rect.x1.saturating_add(18)).unwrap_or(0),
+        to_i32(d.section_divider_y).unwrap_or(0),
+        to_i32(d.panel_rect.x2.saturating_sub(18)).unwrap_or(0),
+        colors::BORDER_SUBTLE,
+    );
+
+    // Background appearance controls.
+    let bg_edit_hov = state.home_hovered == Some(HomePageHit::EditBackground);
+    let expanded_active = d.bg_active_theme_rect.is_some();
     paint_rect_rounded(
         canvas,
         d.bg_editor_btn,
         7.0,
-        if state.home_hovered == Some(HomePageHit::EditBackground) {
+        if bg_edit_hov {
             colors::SURFACE_GHOST_HOVER
         } else {
             colors::SURFACE_ELEVATED
         },
         255,
     );
+    stroke_rect_rounded(
+        canvas,
+        d.bg_editor_btn,
+        7.0,
+        1.0,
+        if bg_edit_hov {
+            colors::BORDER_STRONG
+        } else if expanded_active {
+            colors::OMNIBOX_BORDER_FOCUSED
+        } else {
+            colors::BORDER_DEFAULT
+        },
+        255,
+    );
+
     let is_default = matches!(state.ntp_prefs.background, NewTabBackground::DefaultDark);
     paint_swatch_card(
         canvas,
@@ -1693,11 +1803,53 @@ fn paint_drawer_shapes(
         is_default,
         state.home_hovered == Some(HomePageHit::BgDefaultDark),
         colors::NATIVE_HOME_BG,
+        true,
     );
     for (preset, rect) in d.bg_ambient_rects {
         let selected = state.ntp_prefs.background == NewTabBackground::Ambient(preset);
         let hovered = state.home_hovered == Some(HomePageHit::BgAmbient(preset));
-        paint_swatch_card(canvas, rect, selected, hovered, preset.swatch_accent());
+        paint_swatch_card(
+            canvas,
+            rect,
+            selected,
+            hovered,
+            preset.swatch_accent(),
+            false,
+        );
+    }
+
+    if let Some(active_rect) = d.bg_active_theme_rect {
+        let active_rgb = match &state.ntp_prefs.background {
+            NewTabBackground::Ambient(preset) => preset.swatch_accent(),
+            NewTabBackground::CustomGradient => state.ntp_prefs.custom_gradient.colors[0],
+            _ => colors::ACCENT_INDIGO,
+        };
+        paint_rect_rounded(
+            canvas,
+            active_rect,
+            10.0,
+            if bg_edit_hov {
+                colors::SURFACE_CARD_HOVER
+            } else {
+                0x17_1A_2D
+            },
+            255,
+        );
+        stroke_rect_rounded(
+            canvas,
+            active_rect,
+            10.0,
+            1.5,
+            colors::OMNIBOX_BORDER_FOCUSED,
+            255,
+        );
+        paint_theme_orb(
+            canvas,
+            (active_rect.x1 + 18) as f32,
+            active_rect.center_y() as f32,
+            active_rgb,
+            false,
+        );
     }
 
     // Custom local image picker + optional Clear button.
@@ -1787,6 +1939,17 @@ fn paint_drawer_shapes(
                 255,
             );
         }
+        let slider_active = state.home_scrim_dragging
+            || matches!(state.home_hovered, Some(HomePageHit::ScrimSlider(_)));
+        if slider_active {
+            canvas.fill_circle(
+                fill_x2 as f32,
+                track.center_y() as f32,
+                11.0,
+                colors::OMNIBOX_BORDER_FOCUSED,
+                64,
+            );
+        }
         canvas.fill_circle(
             fill_x2 as f32,
             track.center_y() as f32,
@@ -1802,6 +1965,45 @@ fn paint_drawer_shapes(
             colors::OMNIBOX_BORDER_FOCUSED,
             255,
         );
+        if state.wallpaper_missing {
+            let callout = RectPx::new(
+                d.panel_rect.x1.saturating_add(18),
+                track.y2.saturating_add(12),
+                d.panel_rect.x2.saturating_sub(18),
+                track.y2.saturating_add(40),
+            );
+            paint_rect_rounded(canvas, callout, 8.0, colors::DANGER_GHOST_BG, 255);
+            stroke_rect_rounded(canvas, callout, 8.0, 1.0, colors::DANGER_GHOST_BORDER, 255);
+        }
+    }
+
+    canvas.clear_clip_y();
+    canvas.set_transform(scale, top);
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn paint_theme_orb(
+    canvas: &mut PixelCanvas<'_>,
+    cx: f32,
+    cy: f32,
+    dot_rgb: u32,
+    is_default_dark: bool,
+) {
+    if is_default_dark {
+        canvas.fill_circle(cx, cy, 7.5, colors::NATIVE_HOME_BG, 255);
+        canvas.stroke_circle(cx, cy, 7.5, 1.1, 0x4A_4A_5A, 255);
+        canvas.stroke_circle(cx, cy, 5.2, 0.9, 0x2A_2A_35, 220);
+    } else {
+        canvas.fill_circle(cx, cy, 7.5, 0x12_12_1A, 255);
+        canvas.fill_circle(cx, cy, 5.6, dot_rgb, 235);
+        canvas.stroke_circle(
+            cx,
+            cy,
+            7.5,
+            1.0,
+            lerp_rgb(dot_rgb, colors::WHITE, 0.30),
+            210,
+        );
     }
 }
 
@@ -1812,12 +2014,15 @@ fn paint_swatch_card(
     selected: bool,
     hovered: bool,
     dot_rgb: u32,
+    is_default_dark: bool,
 ) {
     paint_rect_rounded(
         canvas,
         rect,
         10.0,
-        if hovered {
+        if selected {
+            0x17_1A_2D
+        } else if hovered {
             colors::SURFACE_CARD_HOVER
         } else {
             colors::SURFACE_ELEVATED
@@ -1838,14 +2043,32 @@ fn paint_swatch_card(
         },
         255,
     );
-    let cx = (rect.x1 + 16) as f32;
-    let cy = rect.center_y() as f32;
-    canvas.fill_circle(cx, cy, 6.5, dot_rgb, 255);
-    canvas.stroke_circle(cx, cy, 6.5, 1.0, colors::BORDER_STRONG, 220);
+    paint_theme_orb(
+        canvas,
+        (rect.x1 + 17) as f32,
+        rect.center_y() as f32,
+        dot_rgb,
+        is_default_dark,
+    );
+    if selected {
+        icons::draw_check(
+            canvas,
+            rect.x2.saturating_sub(14) as f32,
+            rect.center_y() as f32,
+            0.82,
+            colors::OMNIBOX_BORDER_FOCUSED,
+        );
+    }
 }
 
 #[allow(clippy::too_many_lines)]
-fn paint_drawer_texts(dc: HDC, state: &SharedWindowState, layout: &HomePageLayout, dpi: u32) {
+fn paint_drawer_texts(
+    dc: HDC,
+    state: &SharedWindowState,
+    layout: &HomePageLayout,
+    dpi: u32,
+    top: i32,
+) {
     let sc = |v: u32| to_i32(scale_px_for_dpi(v, dpi)).unwrap_or(0);
     let d = layout.drawer;
     let semibold = if state.semibold_font.is_null() {
@@ -1859,13 +2082,14 @@ fn paint_drawer_texts(dc: HDC, state: &SharedWindowState, layout: &HomePageLayou
         unsafe { SelectObject(dc, semibold.cast()) }
     };
 
+    // Sticky Header & Footer labels.
     draw_text_rect(
         dc,
         "Customize New Tab",
         sc(d.panel_rect.x1.saturating_add(18)),
-        sc(d.panel_rect.y1.saturating_add(16)),
+        sc(d.panel_rect.y1.saturating_add(14)),
         sc(d.close_btn.x1.saturating_sub(8)),
-        sc(d.panel_rect.y1.saturating_add(42)),
+        sc(d.panel_rect.y1.saturating_add(40)),
         color_from_u32(colors::TEXT_PRIMARY),
         DT_LEFT_ELLIPSIS,
     );
@@ -1873,36 +2097,80 @@ fn paint_drawer_texts(dc: HDC, state: &SharedWindowState, layout: &HomePageLayou
     if !state.small_font.is_null() {
         unsafe { SelectObject(dc, state.small_font.cast()) };
     }
+    let reset_hov = state.home_hovered == Some(HomePageHit::DrawerReset);
+    draw_text_rect(
+        dc,
+        "Reset to defaults",
+        sc(d.reset_btn.x1),
+        sc(d.reset_btn.y1),
+        sc(d.reset_btn.x2),
+        sc(d.reset_btn.y2),
+        color_from_u32(if reset_hov {
+            colors::TEXT_PRIMARY
+        } else {
+            colors::TEXT_SECONDARY
+        }),
+        DT_CENTER_VCENTER_NOPREFIX,
+    );
+
+    // Clip and scroll body text inside `body_clip_rect`.
+    let saved = unsafe { SaveDC(dc) };
+    let drawer_scroll = state.home_drawer_scroll_y.min(d.max_scroll());
+    let scroll_phys = to_i32(scale_px_for_dpi(drawer_scroll, dpi)).unwrap_or(0);
+    unsafe {
+        IntersectClipRect(
+            dc,
+            sc(d.body_clip_rect.x1),
+            sc(d.body_clip_rect.y1),
+            sc(d.body_clip_rect.x2),
+            sc(d.body_clip_rect.y2),
+        );
+        SetViewportOrgEx(dc, 0, -(top.saturating_add(scroll_phys)), ptr::null_mut());
+    }
+
     draw_text_rect(
         dc,
         "VISIBLE SECTIONS",
         sc(d.panel_rect.x1.saturating_add(18)),
-        sc(d.panel_rect.y1.saturating_add(52)),
+        sc(d.section_visible_y),
         sc(d.panel_rect.x2.saturating_sub(18)),
-        sc(d.panel_rect.y1.saturating_add(70)),
+        sc(d.section_visible_y.saturating_add(18)),
         color_from_u32(colors::TEXT_MUTED),
         DT_LEFT_ELLIPSIS,
     );
 
     let toggle_labels = [
-        "Clock",
-        "Search Bar",
-        "Pinned Shortcuts",
-        "Most Visited",
-        "Quick Access Links",
+        "Clock & greeting",
+        "Search bar",
+        "Pinned shortcuts",
+        "Most visited",
+        "Quick access links",
     ];
     for (idx, (_, row, sw)) in d.toggles.into_iter().enumerate() {
+        let label_right = if idx == 0 {
+            d.clock_settings_btn.x1.saturating_sub(8)
+        } else if idx == 3 && state.ntp_prefs.show_most_visited && state.most_visited.is_empty() {
+            let hint_left = sw.x1.saturating_sub(90);
+            draw_text_rect(
+                dc,
+                "No history yet",
+                sc(hint_left),
+                sc(row.y1),
+                sc(sw.x1.saturating_sub(8)),
+                sc(row.y2),
+                color_from_u32(colors::TEXT_MUTED),
+                DT_RIGHT_VCENTER_NOPREFIX,
+            );
+            hint_left.saturating_sub(6)
+        } else {
+            sw.x1.saturating_sub(8)
+        };
         draw_text_rect(
             dc,
             toggle_labels[idx],
-            sc(row.x1.saturating_add(6)),
+            sc(row.x1.saturating_add(8)),
             sc(row.y1),
-            sc(if idx == 0 {
-                d.clock_settings_btn.x1
-            } else {
-                sw.x1
-            }
-            .saturating_sub(8)),
+            sc(label_right),
             sc(row.y2),
             color_from_u32(colors::TEXT_PRIMARY),
             DT_LEFT_ELLIPSIS,
@@ -1940,17 +2208,21 @@ fn paint_drawer_texts(dc: HDC, state: &SharedWindowState, layout: &HomePageLayou
         DT_CENTER_VCENTER_NOPREFIX,
     );
 
+    let is_default = matches!(state.ntp_prefs.background, NewTabBackground::DefaultDark);
     draw_text_rect(
         dc,
         "Default Dark",
-        sc(d.bg_default_rect.x1.saturating_add(28)),
+        sc(d.bg_default_rect.x1.saturating_add(30)),
         sc(d.bg_default_rect.y1),
-        sc(d.bg_default_rect.x2.saturating_sub(6)),
+        sc(d.bg_default_rect
+            .x2
+            .saturating_sub(if is_default { 22 } else { 6 })),
         sc(d.bg_default_rect.y2),
         color_from_u32(colors::TEXT_PRIMARY),
         DT_LEFT_ELLIPSIS,
     );
     for (preset, rect) in d.bg_ambient_rects {
+        let selected = state.ntp_prefs.background == NewTabBackground::Ambient(preset);
         let short = match preset {
             AmbientPreset::MidnightIndigo => "Indigo Glow",
             AmbientPreset::BotanicalEmerald => "Emerald Glow",
@@ -1960,12 +2232,40 @@ fn paint_drawer_texts(dc: HDC, state: &SharedWindowState, layout: &HomePageLayou
         draw_text_rect(
             dc,
             short,
-            sc(rect.x1.saturating_add(28)),
+            sc(rect.x1.saturating_add(30)),
             sc(rect.y1),
-            sc(rect.x2.saturating_sub(6)),
+            sc(rect.x2.saturating_sub(if selected { 22 } else { 6 })),
             sc(rect.y2),
             color_from_u32(colors::TEXT_PRIMARY),
             DT_LEFT_ELLIPSIS,
+        );
+    }
+
+    if let Some(active_rect) = d.bg_active_theme_rect {
+        let label = match &state.ntp_prefs.background {
+            NewTabBackground::Ambient(preset) => format!("Active: {}", preset.label()),
+            NewTabBackground::CustomGradient => "Active: Custom theme".to_owned(),
+            _ => String::new(),
+        };
+        draw_text_rect(
+            dc,
+            &label,
+            sc(active_rect.x1.saturating_add(32)),
+            sc(active_rect.y1),
+            sc(active_rect.x2.saturating_sub(48)),
+            sc(active_rect.y2),
+            color_from_u32(colors::TEXT_PRIMARY),
+            DT_LEFT_ELLIPSIS,
+        );
+        draw_text_rect(
+            dc,
+            "Edit ›",
+            sc(active_rect.x2.saturating_sub(46)),
+            sc(active_rect.y1),
+            sc(active_rect.x2.saturating_sub(10)),
+            sc(active_rect.y2),
+            color_from_u32(colors::TEXT_SECONDARY),
+            DT_RIGHT_VCENTER_NOPREFIX,
         );
     }
 
@@ -1975,7 +2275,7 @@ fn paint_drawer_texts(dc: HDC, state: &SharedWindowState, layout: &HomePageLayou
             .and_then(|n| n.to_str())
             .unwrap_or("Custom Image")
             .to_owned(),
-        _ => "Choose Local Image...".to_owned(),
+        _ => "Choose Local Image…".to_owned(),
     };
     draw_text_rect(
         dc,
@@ -2024,19 +2324,28 @@ fn paint_drawer_texts(dc: HDC, state: &SharedWindowState, layout: &HomePageLayou
             DT_RIGHT_VCENTER_NOPREFIX,
         );
         if state.wallpaper_missing {
+            let callout = RectPx::new(
+                d.panel_rect.x1.saturating_add(18),
+                track.y2.saturating_add(12),
+                d.panel_rect.x2.saturating_sub(18),
+                track.y2.saturating_add(40),
+            );
             draw_text_rect(
                 dc,
-                "Image file not found — using Default Dark.",
-                sc(track.x1),
-                sc(track.y2.saturating_add(12)),
-                sc(track.x2),
-                sc(track.y2.saturating_add(34)),
+                "Image not found — using Default Dark",
+                sc(callout.x1.saturating_add(10)),
+                sc(callout.y1),
+                sc(callout.x2.saturating_sub(10)),
+                sc(callout.y2),
                 color_from_u32(colors::DANGER_GHOST_TEXT),
                 DT_LEFT_ELLIPSIS,
             );
         }
     }
 
+    if saved != 0 {
+        unsafe { RestoreDC(dc, saved) };
+    }
     if !old_font.is_null() {
         unsafe { SelectObject(dc, old_font) };
     }

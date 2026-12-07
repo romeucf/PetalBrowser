@@ -481,6 +481,7 @@ struct SharedWindowState {
     wallpaper_missing: bool,
     undo_removed_shortcut_title: Option<String>,
     home_scroll_y: u32,
+    home_drawer_scroll_y: u32,
     home_hovered: Option<crate::home_layout::HomePageHit>,
     home_focus: Option<crate::home_layout::HomeFocusTarget>,
     home_overlay: crate::home_layout::HomeOverlayKind,
@@ -582,6 +583,7 @@ impl SharedWindowState {
             wallpaper_missing: false,
             undo_removed_shortcut_title: None,
             home_scroll_y: 0,
+            home_drawer_scroll_y: 0,
             home_hovered: None,
             home_focus: None,
             home_overlay: crate::home_layout::HomeOverlayKind::None,
@@ -1784,12 +1786,15 @@ impl crate::NativeWindowChrome for Win32ChromeWindow {
                 };
                 let max_scroll = home_view::home_max_scroll(&state, chrome_top);
                 state.home_scroll_y = state.home_scroll_y.min(max_scroll);
+                let max_drawer_scroll = home_view::drawer_max_scroll(&state, chrome_top);
+                state.home_drawer_scroll_y = state.home_drawer_scroll_y.min(max_drawer_scroll);
             } else {
                 state
                     .native_home_search
                     .clone_from(&model.native_home.search_query);
                 if was_plain_home {
                     state.home_scroll_y = 0;
+                    state.home_drawer_scroll_y = 0;
                     state.home_hovered = None;
                     state.home_motion.set_hovered(None, Instant::now());
                     state.home_focus = None;
@@ -3361,7 +3366,9 @@ fn points_at_action(state: &SharedWindowState, x: u32, y: u32) -> bool {
                     | HomePageHit::ModalNameField
                     | HomePageHit::ModalUrlField
                     | HomePageHit::ModalBackdrop
+                    | HomePageHit::ModalBody
                     | HomePageHit::DrawerBackdrop
+                    | HomePageHit::DrawerBody
             )
         })
 }
@@ -4603,6 +4610,31 @@ unsafe extern "system" fn wnd_proc(
                         false
                     } else {
                         state.history_scroll_y = next;
+                        true
+                    }
+                } else if home_view::is_plain_new_tab(&state)
+                    && state.home_overlay == crate::home_layout::HomeOverlayKind::CustomizeDrawer
+                    && state.home_editor_hwnd.is_null()
+                {
+                    let chrome_top = if state.is_fullscreen {
+                        0
+                    } else {
+                        ChromeGeometry::compute(state.chrome_width(), state.show_bookmarks_bar)
+                            .total_height_px
+                    };
+                    let max_scroll = home_view::drawer_max_scroll(&state, chrome_top);
+                    let next = if delta < 0 {
+                        state
+                            .home_drawer_scroll_y
+                            .saturating_add(step)
+                            .min(max_scroll)
+                    } else {
+                        state.home_drawer_scroll_y.saturating_sub(step)
+                    };
+                    if next == state.home_drawer_scroll_y {
+                        false
+                    } else {
+                        state.home_drawer_scroll_y = next;
                         true
                     }
                 } else if home_view::is_plain_new_tab(&state)
@@ -7429,6 +7461,31 @@ mod tests {
             c,
             UiCommand::UpdateNewTabPrefs(p)
                 if p.background == NewTabBackground::Ambient(AmbientPreset::MidnightIndigo)
+        )));
+
+        // Clicking inert empty space inside the drawer panel keeps it open.
+        queue_click(
+            win.hwnd,
+            &win.state,
+            drawer_layout.drawer.panel_rect.x1 + 24,
+            drawer_layout.drawer.panel_rect.y1 + 20,
+        );
+        assert_eq!(
+            win.state.borrow().home_overlay,
+            HomeOverlayKind::CustomizeDrawer
+        );
+
+        // Clicking Reset to defaults restores NewTabPrefs::default() and triggers toast.
+        queue_click(
+            win.hwnd,
+            &win.state,
+            drawer_layout.drawer.reset_btn.center_x(),
+            drawer_layout.drawer.reset_btn.center_y(),
+        );
+        let reset_cmds = win.drain_commands();
+        assert!(reset_cmds.iter().any(|c| matches!(
+            c,
+            UiCommand::UpdateNewTabPrefs(p) if *p == crate::NewTabPrefs::default()
         )));
     }
 

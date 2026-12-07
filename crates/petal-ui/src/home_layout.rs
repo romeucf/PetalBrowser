@@ -26,7 +26,7 @@ pub const MODAL_HEIGHT_PX: u32 = 292;
 /// Logical width of the Add/Edit Shortcut modal card.
 pub const MODAL_WIDTH_PX: u32 = 420;
 /// Logical width of the right-anchored Customize side drawer.
-pub const DRAWER_WIDTH_PX: u32 = 328;
+pub const DRAWER_WIDTH_PX: u32 = 340;
 
 const TILE_HEIGHT_PX: u32 = 104;
 const TILE_GAP_PX: u32 = 14;
@@ -123,6 +123,8 @@ pub enum HomePageHit {
     ToastDismiss,
     /// Dimmed scrim outside the Add/Edit Shortcut modal.
     ModalBackdrop,
+    /// Inert area inside the Add/Edit Shortcut modal card (absorbs clicks without closing).
+    ModalBody,
     /// Close `×` button in the Add/Edit Shortcut modal header.
     ModalClose,
     /// Name input container inside the Add/Edit Shortcut modal.
@@ -135,8 +137,12 @@ pub enum HomePageHit {
     ModalSave,
     /// Dimmed scrim outside the Customize drawer.
     DrawerBackdrop,
+    /// Inert area inside the Customize drawer panel (absorbs clicks without closing).
+    DrawerBody,
     /// Close `×` button inside the Customize drawer header.
     DrawerClose,
+    /// Sticky footer button resetting all New Tab customizations to defaults.
+    DrawerReset,
     /// Visibility toggle: Clock & Greeting.
     ToggleClockGreeting,
     /// Open the Home clock and date settings.
@@ -268,10 +274,20 @@ pub struct CustomizeDrawerLayout {
     pub panel_rect: RectPx,
     /// Top-right close `×` button.
     pub close_btn: RectPx,
+    /// Horizontal hairline Y coordinate below the sticky header.
+    pub header_divider_y: u32,
+    /// Scrollable body viewport rectangle between header and footer dividers.
+    pub body_clip_rect: RectPx,
+    /// Total logical height of the scrollable body content.
+    pub body_content_height: u32,
+    /// Section heading Y for Visible Sections (document-space inside drawer body).
+    pub section_visible_y: u32,
     /// Visibility toggle rows: `(HomePageHit, row_rect, switch_rect)`.
     pub toggles: [(HomePageHit, RectPx, RectPx); 5],
     /// Clock settings button beside the visibility switch.
     pub clock_settings_btn: RectPx,
+    /// Horizontal divider Y between Visible Sections and Background.
+    pub section_divider_y: u32,
     /// Section heading Y for Background Appearance.
     pub bg_heading_y: u32,
     /// Theme gallery button on the background heading row.
@@ -280,6 +296,8 @@ pub struct CustomizeDrawerLayout {
     pub bg_default_rect: RectPx,
     /// Ambient gradient swatch cards.
     pub bg_ambient_rects: [(AmbientPreset, RectPx); 3],
+    /// Active expanded gallery theme or custom gradient summary card (`EditBackground`).
+    pub bg_active_theme_rect: Option<RectPx>,
     /// Custom Local Image action card / picker button.
     pub bg_image_pick_rect: RectPx,
     /// Optional `"Clear"` button when a custom image is active.
@@ -288,6 +306,45 @@ pub struct CustomizeDrawerLayout {
     pub scrim_track_rect: Option<RectPx>,
     /// Scrim slider label Y coordinate.
     pub scrim_label_y: u32,
+    /// Horizontal hairline Y coordinate above the sticky footer.
+    pub footer_divider_y: u32,
+    /// Sticky footer `"Reset to defaults"` button.
+    pub reset_btn: RectPx,
+}
+
+impl CustomizeDrawerLayout {
+    /// Maximum vertical scroll distance for the drawer body.
+    pub const fn max_scroll(&self) -> u32 {
+        self.body_content_height
+            .saturating_sub(self.body_clip_rect.height())
+    }
+
+    /// Computes the thin scrollbar thumb rectangle inside `body_clip_rect` when overflowing.
+    pub fn scrollbar_thumb(&self, drawer_scroll_y: u32) -> Option<RectPx> {
+        let view_h = self.body_clip_rect.height();
+        let max_scroll = self.max_scroll();
+        if max_scroll == 0 || view_h < 28 {
+            return None;
+        }
+        let track_top = self.body_clip_rect.y1.saturating_add(6);
+        let track_bottom = self.body_clip_rect.y2.saturating_sub(6);
+        let track_h = track_bottom.saturating_sub(track_top);
+        if track_h < 20 {
+            return None;
+        }
+        let thumb_h = (track_h.saturating_mul(view_h) / self.body_content_height)
+            .clamp(24, track_h.saturating_sub(1));
+        let travel = track_h.saturating_sub(thumb_h);
+        let clamped_scroll = drawer_scroll_y.min(max_scroll);
+        let top = track_top.saturating_add(travel.saturating_mul(clamped_scroll) / max_scroll);
+        let right = self.body_clip_rect.x2.saturating_sub(4);
+        Some(RectPx::new(
+            right.saturating_sub(4),
+            top,
+            right,
+            top.saturating_add(thumb_h),
+        ))
+    }
 }
 
 /// Complete deterministic logical layout for the native New Tab / Home page.
@@ -778,12 +835,28 @@ impl HomePageLayout {
         scroll_y: u32,
         overlay: HomeOverlayKind,
     ) -> Option<HomePageHit> {
+        self.hit_test_scrolled(x, y, chrome_top, scroll_y, 0, overlay)
+    }
+
+    /// Hit-tests `(x, y)` in logical window coordinates with explicit `drawer_scroll_y`
+    /// for scrollable Customize drawer bodies on compact viewports.
+    pub fn hit_test_scrolled(
+        &self,
+        x: u32,
+        y: u32,
+        chrome_top: u32,
+        scroll_y: u32,
+        drawer_scroll_y: u32,
+        overlay: HomeOverlayKind,
+    ) -> Option<HomePageHit> {
         if y < chrome_top {
             return None;
         }
         match overlay {
             HomeOverlayKind::ShortcutModal => return Some(self.hit_test_modal(x, y)),
-            HomeOverlayKind::CustomizeDrawer => return Some(self.hit_test_drawer(x, y)),
+            HomeOverlayKind::CustomizeDrawer => {
+                return Some(self.hit_test_drawer(x, y, drawer_scroll_y));
+            }
             HomeOverlayKind::None => {}
         }
 
@@ -870,10 +943,10 @@ impl HomePageLayout {
         if m.save_btn.contains(x, y) {
             return HomePageHit::ModalSave;
         }
-        HomePageHit::ModalNameField
+        HomePageHit::ModalBody
     }
 
-    fn hit_test_drawer(&self, x: u32, y: u32) -> HomePageHit {
+    fn hit_test_drawer(&self, x: u32, y: u32, drawer_scroll_y: u32) -> HomePageHit {
         let d = self.drawer;
         if !d.panel_rect.contains(x, y) {
             return HomePageHit::DrawerBackdrop;
@@ -881,31 +954,43 @@ impl HomePageLayout {
         if d.close_btn.contains(x, y) {
             return HomePageHit::DrawerClose;
         }
-        if d.clock_settings_btn.contains(x, y) {
+        if d.reset_btn.contains(x, y) {
+            return HomePageHit::DrawerReset;
+        }
+        if !d.body_clip_rect.contains(x, y) {
+            return HomePageHit::DrawerBody;
+        }
+        let by = y.saturating_add(drawer_scroll_y.min(d.max_scroll()));
+        if d.clock_settings_btn.contains(x, by) {
             return HomePageHit::EditClock;
         }
-        if d.bg_editor_btn.contains(x, y) {
+        if d.bg_editor_btn.contains(x, by) {
+            return HomePageHit::EditBackground;
+        }
+        if let Some(active_rect) = d.bg_active_theme_rect
+            && active_rect.contains(x, by)
+        {
             return HomePageHit::EditBackground;
         }
         for (hit, row_rect, _) in d.toggles {
-            if row_rect.contains(x, y) {
+            if row_rect.contains(x, by) {
                 return hit;
             }
         }
-        if d.bg_default_rect.contains(x, y) {
+        if d.bg_default_rect.contains(x, by) {
             return HomePageHit::BgDefaultDark;
         }
         for (preset, rect) in d.bg_ambient_rects {
-            if rect.contains(x, y) {
+            if rect.contains(x, by) {
                 return HomePageHit::BgAmbient(preset);
             }
         }
         if let Some(clear_rect) = d.bg_image_clear_rect
-            && clear_rect.contains(x, y)
+            && clear_rect.contains(x, by)
         {
             return HomePageHit::BgCustomImageClear;
         }
-        if d.bg_image_pick_rect.contains(x, y) {
+        if d.bg_image_pick_rect.contains(x, by) {
             return HomePageHit::BgCustomImagePick;
         }
         if let Some(track) = d.scrim_track_rect {
@@ -915,11 +1000,11 @@ impl HomePageLayout {
                 track.x2.saturating_add(6),
                 track.y2.saturating_add(10),
             );
-            if expanded.contains(x, y) {
+            if expanded.contains(x, by) {
                 return HomePageHit::ScrimSlider(scrim_pct_for_x(track, x));
             }
         }
-        HomePageHit::DrawerBackdrop
+        HomePageHit::DrawerBody
     }
 
     /// Maps a pointer X coordinate inside a Speed Dial drag operation to the nearest target index.
@@ -1203,17 +1288,41 @@ fn compute_drawer_layout(
     let panel_rect = RectPx::new(x1, y1, x2, y2);
 
     let close_btn = RectPx::new(
-        panel_rect.x2.saturating_sub(38),
-        panel_rect.y1.saturating_add(14),
+        panel_rect.x2.saturating_sub(40),
+        panel_rect.y1.saturating_add(12),
         panel_rect.x2.saturating_sub(12),
         panel_rect.y1.saturating_add(40),
     );
+    let header_divider_y = panel_rect.y1.saturating_add(52).min(panel_rect.y2);
+    let footer_h = if panel_rect.height() > 140 {
+        52_u32
+    } else {
+        44
+    };
+    let footer_divider_y = panel_rect
+        .y2
+        .saturating_sub(footer_h)
+        .max(header_divider_y.saturating_add(1));
 
     let inner_x1 = panel_rect.x1.saturating_add(18);
     let inner_x2 = panel_rect.x2.saturating_sub(18);
     let inner_w = inner_x2.saturating_sub(inner_x1);
 
-    let mut cy = panel_rect.y1.saturating_add(76);
+    let reset_btn = RectPx::new(
+        inner_x1,
+        footer_divider_y.saturating_add(10),
+        inner_x2,
+        panel_rect.y2.saturating_sub(10),
+    );
+    let body_clip_rect = RectPx::new(
+        panel_rect.x1.saturating_add(1),
+        header_divider_y.saturating_add(1),
+        panel_rect.x2.saturating_sub(1),
+        footer_divider_y,
+    );
+
+    let section_visible_y = body_clip_rect.y1.saturating_add(12);
+    let mut cy = section_visible_y.saturating_add(24);
     let toggle_hits = [
         HomePageHit::ToggleClockGreeting,
         HomePageHit::ToggleSearchBar,
@@ -1227,37 +1336,38 @@ fn compute_drawer_layout(
         RectPx::default(),
     ); 5];
     for (idx, hit) in toggle_hits.into_iter().enumerate() {
-        let row = RectPx::new(inner_x1, cy, inner_x2, cy.saturating_add(36));
+        let row = RectPx::new(inner_x1, cy, inner_x2, cy.saturating_add(38));
         let sw = RectPx::new(
             inner_x2.saturating_sub(42),
-            cy.saturating_add(7),
+            cy.saturating_add(8),
             inner_x2.saturating_sub(4),
-            cy.saturating_add(29),
+            cy.saturating_add(30),
         );
         toggles[idx] = (hit, row, sw);
         cy = row.y2.saturating_add(4);
     }
     let clock_switch = toggles[0].2;
     let clock_settings_btn = RectPx::new(
-        clock_switch.x1.saturating_sub(82),
-        clock_switch.y1.saturating_sub(2),
+        clock_switch.x1.saturating_sub(68),
+        clock_switch.y1.saturating_sub(1),
         clock_switch.x1.saturating_sub(8),
-        clock_switch.y2.saturating_add(2),
+        clock_switch.y2.saturating_add(1),
     );
 
-    let bg_heading_y = cy.saturating_add(14);
+    let section_divider_y = cy.saturating_add(8);
+    let bg_heading_y = section_divider_y.saturating_add(14);
     let bg_editor_btn = RectPx::new(
-        inner_x2.saturating_sub(82),
-        bg_heading_y.saturating_sub(6),
+        inner_x2.saturating_sub(84),
+        bg_heading_y.saturating_sub(5),
         inner_x2,
-        bg_heading_y.saturating_add(20),
+        bg_heading_y.saturating_add(21),
     );
-    cy = bg_heading_y.saturating_add(24);
+    cy = bg_heading_y.saturating_add(28);
 
     // 2x2 swatch grid for Default Dark + 3 Ambient Gradients.
     let gap = 8_u32;
     let swatch_w = inner_w.saturating_sub(gap) / 2;
-    let swatch_h = 40_u32;
+    let swatch_h = 44_u32;
     let bg_default_rect = RectPx::new(inner_x1, cy, inner_x1 + swatch_w, cy + swatch_h);
     let bg_ambient_rects = [
         (
@@ -1283,7 +1393,25 @@ fn compute_drawer_layout(
             ),
         ),
     ];
-    cy = cy.saturating_add(swatch_h * 2 + gap + 12);
+    cy = cy.saturating_add(swatch_h * 2 + gap + 10);
+
+    let has_expanded_theme = matches!(
+        prefs.background,
+        NewTabBackground::CustomGradient
+            | NewTabBackground::Ambient(
+                AmbientPreset::Glacier
+                    | AmbientPreset::EmberDusk
+                    | AmbientPreset::LavenderHaze
+                    | AmbientPreset::BlueHour
+            )
+    );
+    let bg_active_theme_rect = if has_expanded_theme {
+        let rect = RectPx::new(inner_x1, cy, inner_x2, cy.saturating_add(40));
+        cy = rect.y2.saturating_add(10);
+        Some(rect)
+    } else {
+        None
+    };
 
     let is_custom = matches!(prefs.background, NewTabBackground::CustomImage { .. });
     let (bg_image_pick_rect, bg_image_clear_rect) = if is_custom {
@@ -1292,26 +1420,27 @@ fn compute_drawer_layout(
             inner_x1,
             cy,
             inner_x2.saturating_sub(clear_w + 8),
-            cy.saturating_add(36),
+            cy.saturating_add(38),
         );
         let clear = RectPx::new(
             inner_x2.saturating_sub(clear_w),
             cy,
             inner_x2,
-            cy.saturating_add(36),
+            cy.saturating_add(38),
         );
         (pick, Some(clear))
     } else {
         (
-            RectPx::new(inner_x1, cy, inner_x2, cy.saturating_add(36)),
+            RectPx::new(inner_x1, cy, inner_x2, cy.saturating_add(38)),
             None,
         )
     };
-    cy = bg_image_pick_rect.y2.saturating_add(14);
+    cy = bg_image_pick_rect.y2.saturating_add(12);
 
     let scrim_label_y = cy;
     let scrim_track_rect = if is_custom {
         let track_y = cy.saturating_add(24);
+        cy = track_y.saturating_add(48);
         Some(RectPx::new(
             inner_x1.saturating_add(4),
             track_y,
@@ -1319,22 +1448,33 @@ fn compute_drawer_layout(
             track_y.saturating_add(6),
         ))
     } else {
+        cy = cy.saturating_add(4);
         None
     };
+
+    let body_content_height = cy.saturating_sub(body_clip_rect.y1);
 
     CustomizeDrawerLayout {
         panel_rect,
         close_btn,
+        header_divider_y,
+        body_clip_rect,
+        body_content_height,
+        section_visible_y,
         toggles,
         clock_settings_btn,
+        section_divider_y,
         bg_heading_y,
         bg_editor_btn,
         bg_default_rect,
         bg_ambient_rects,
+        bg_active_theme_rect,
         bg_image_pick_rect,
         bg_image_clear_rect,
         scrim_track_rect,
         scrim_label_y,
+        footer_divider_y,
+        reset_btn,
     }
 }
 
@@ -1502,5 +1642,97 @@ mod tests {
             layout.move_focus(Some(HomeFocusTarget::PinnedTile(0)), HomeNavKey::Down),
             Some(HomeFocusTarget::PinnedTile(layout.tile_cols.min(5)))
         );
+    }
+
+    #[test]
+    fn drawer_absorbs_dead_space_scrolls_compact_heights_and_exposes_reset() {
+        let mut prefs = NewTabPrefs {
+            background: NewTabBackground::Ambient(AmbientPreset::Glacier),
+            ..Default::default()
+        };
+        let wide = HomePageLayout::compute(1280, 72, 760, 4, 0, false, false, false, &prefs);
+        // Active expanded preset surfaces a dedicated summary card.
+        let active_card = wide
+            .drawer
+            .bg_active_theme_rect
+            .expect("expanded preset should expose active theme card");
+        assert_eq!(
+            wide.hit_test_scrolled(
+                active_card.center_x(),
+                active_card.center_y(),
+                72,
+                0,
+                0,
+                HomeOverlayKind::CustomizeDrawer
+            ),
+            Some(HomePageHit::EditBackground)
+        );
+        // Clicking empty header/padding inside panel_rect stays open (DrawerBody).
+        assert_eq!(
+            wide.hit_test_scrolled(
+                wide.drawer.panel_rect.x1 + 24,
+                wide.drawer.panel_rect.y1 + 20,
+                72,
+                0,
+                0,
+                HomeOverlayKind::CustomizeDrawer
+            ),
+            Some(HomePageHit::DrawerBody)
+        );
+        // Clicking reset button in sticky footer hits DrawerReset.
+        assert_eq!(
+            wide.hit_test_scrolled(
+                wide.drawer.reset_btn.center_x(),
+                wide.drawer.reset_btn.center_y(),
+                72,
+                0,
+                0,
+                HomeOverlayKind::CustomizeDrawer
+            ),
+            Some(HomePageHit::DrawerReset)
+        );
+        // Clicking dead space inside ShortcutModal returns ModalBody (does not steal focus or close).
+        assert_eq!(
+            wide.hit_test_scrolled(
+                wide.modal.card_rect.x1 + 12,
+                wide.modal.card_rect.y1 + 12,
+                72,
+                0,
+                0,
+                HomeOverlayKind::ShortcutModal
+            ),
+            Some(HomePageHit::ModalBody)
+        );
+
+        // Compact height triggers drawer scrolling and reaches bottom controls via drawer_scroll_y.
+        prefs.background = NewTabBackground::CustomImage {
+            path: r"C:\wall.png".to_owned(),
+        };
+        let compact = HomePageLayout::compute(1000, 72, 400, 2, 0, false, false, false, &prefs);
+        let max_scroll = compact.drawer.max_scroll();
+        assert!(max_scroll > 0);
+        assert!(compact.drawer.scrollbar_thumb(max_scroll).is_some());
+        let track = compact
+            .drawer
+            .scrim_track_rect
+            .expect("scrim slider active");
+        let target_y = track.center_y().saturating_sub(max_scroll);
+        assert!(
+            compact
+                .drawer
+                .body_clip_rect
+                .contains(track.center_x(), target_y)
+        );
+        assert!(matches!(
+            compact.hit_test_scrolled(
+                track.center_x(),
+                target_y,
+                72,
+                0,
+                max_scroll,
+                HomeOverlayKind::CustomizeDrawer
+            ),
+            Some(HomePageHit::ScrimSlider(_))
+        ));
     }
 }
