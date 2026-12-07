@@ -35,13 +35,14 @@ use webview2_com::{
         GetAvailableCoreWebView2BrowserVersionString, ICoreWebView2, ICoreWebView2_2,
         ICoreWebView2_8, ICoreWebView2_11, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_28,
         ICoreWebView2ContextMenuItem, ICoreWebView2ContextMenuTarget, ICoreWebView2Controller,
-        ICoreWebView2Controller2, ICoreWebView2Environment, ICoreWebView2Environment8,
-        ICoreWebView2Environment9, ICoreWebView2Environment10, ICoreWebView2Environment15,
-        ICoreWebView2NavigationStartingEventArgs,
+        ICoreWebView2Controller2, ICoreWebView2Deferral, ICoreWebView2Environment,
+        ICoreWebView2Environment8, ICoreWebView2Environment9, ICoreWebView2Environment10,
+        ICoreWebView2Environment15, ICoreWebView2NavigationStartingEventArgs,
+        ICoreWebView2NewWindowRequestedEventArgs,
     },
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, SourceChangedEventHandler, WebMessageReceivedEventHandler,
-    take_pwstr, wait_with_pump,
+    WindowCloseRequestedEventHandler, take_pwstr, wait_with_pump,
 };
 use windows::{
     Win32::{
@@ -358,12 +359,26 @@ pub enum PageEvent {
         /// `false` for previous page (`GoBack`), `true` for following page (`GoForward`).
         forward: bool,
     },
-    /// Open a page link, popup target, or image source in another tab.
+    /// Open a page link or image source in another tab.
     OpenUrlInNewTab {
         /// Originating tab ID.
         tab: TabId,
         /// Target URL.
         url: String,
+    },
+    /// Open a user-initiated window with its original opener connection.
+    OpenPopup {
+        /// Originating tab ID.
+        tab: TabId,
+        /// Deferred window request and its initial tab presentation.
+        request: PopupRequest,
+    },
+    /// A script-opened tab called `window.close()`.
+    ClosePopup {
+        /// Popup tab ID.
+        tab: TabId,
+        /// Tab that opened the popup.
+        opener: TabId,
     },
     /// User chose "Open image in another window" from the page context menu.
     OpenImageInNewWindow {
@@ -372,6 +387,24 @@ pub enum PageEvent {
         /// Image source URL.
         url: String,
     },
+}
+
+/// A pending `WebView2` window request owned by the UI apartment.
+#[derive(Debug)]
+pub struct PopupRequest {
+    /// Initial address before `WebView2` takes over navigation.
+    pub url: String,
+    /// Whether the site asked for a separate popup rather than a regular tab.
+    pub foreground: bool,
+    args: ICoreWebView2NewWindowRequestedEventArgs,
+    deferral: ICoreWebView2Deferral,
+}
+
+impl Drop for PopupRequest {
+    fn drop(&mut self) {
+        // The event is already handled, so dropping a request without a view cancels it.
+        let _ = unsafe { self.deferral.Complete() };
+    }
 }
 
 struct View {
@@ -506,6 +539,59 @@ impl WebView2EngineAdapter {
     /// Creates a tab bound to a specific host child HWND instead of the primary adapter HWND.
     pub fn create_tab_in_host(&mut self, hwnd: isize, r: CreateTabRequest) -> Result<TabId> {
         self.create_tab_with_host(HWND(hwnd as *mut _), r)
+    }
+    /// Creates a tab in the opener's profile and lets `WebView2` perform the requested navigation.
+    pub fn create_popup_tab(&mut self, opener: TabId, request: PopupRequest) -> Result<TabId> {
+        self.view(opener)?;
+        let profile = self.tab(opener)?.state.profile;
+        let id = self.create_tab_with_host(
+            self.host_hwnd(opener),
+            CreateTabRequest {
+                profile,
+                initial_target: NavigationTarget::NativeHome,
+                pinned: false,
+            },
+        )?;
+        if let Err(err) = self.attach_popup(id, opener, profile, &request) {
+            self.destroy_tab(id)?;
+            return Err(err);
+        }
+        drop(request);
+        Ok(id)
+    }
+
+    fn attach_popup(
+        &mut self,
+        id: TabId,
+        opener: TabId,
+        profile: ProfileMode,
+        request: &PopupRequest,
+    ) -> Result<()> {
+        if let Some(policy) = &self.tab(id)?.policy {
+            policy.prepare();
+        }
+        let view = self.create_view(id, profile == ProfileMode::Incognito)?;
+        let inbox = self.events.clone();
+        let mut token = 0;
+        unsafe {
+            view.web
+                .add_WindowCloseRequested(
+                    &WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
+                        inbox
+                            .borrow_mut()
+                            .push(PageEvent::ClosePopup { tab: id, opener });
+                        Ok(())
+                    })),
+                    &raw mut token,
+                )
+                .map_err(error)?;
+            // An unnavigated view in the same environment/profile preserves window.opener.
+            request.args.SetNewWindow(&view.web).map_err(error)?;
+        }
+        let tab = self.tabs.get_mut(&id).ok_or(EngineError::TabNotFound(id))?;
+        tab.state.target = NavigationTarget::Url(request.url.clone());
+        tab.view = Some(view);
+        Ok(())
     }
     /// Moves an existing tab (including its live `WebView2` controller, if any) to another host HWND.
     pub fn set_tab_host(&mut self, id: TabId, hwnd: isize) -> Result<()> {
@@ -673,10 +759,7 @@ impl WebView2EngineAdapter {
         // Controller.Close releases all registered handlers. Closures retain only the inbox.
         self.bind_document_events(id, v, &mut token)?;
         unsafe {
-            // A download click can give an unrelated popup the same user activation.
-            // Without a host handler, WebView2 opens it outside Petal's tab and filter policy.
-            // Always handled by the host; navigable http(s) targets (target=_blank,
-            // Ctrl/middle-click) are routed into a new Petal tab.
+            // Defer accepted popups until the UI can supply a tab with Petal's filters.
             let popup_inbox = self.events.clone();
             let popup_internal = v.internal_html.clone();
             v.web.add_NewWindowRequested(
@@ -686,14 +769,35 @@ impl WebView2EngineAdapter {
                     if popup_internal.get() {
                         return Ok(());
                     }
+                    let mut initiated = BOOL::default();
+                    args.IsUserInitiated(&raw mut initiated)?;
+                    if !initiated.as_bool() {
+                        return Ok(());
+                    }
                     let mut raw_uri = PWSTR::null();
                     args.Uri(&raw mut raw_uri)?;
-                    let url = take_pwstr(raw_uri);
-                    if is_navigable_http_url(&url) {
-                        popup_inbox
-                            .borrow_mut()
-                            .push(PageEvent::OpenUrlInNewTab { tab: id, url });
+                    let mut url = take_pwstr(raw_uri);
+                    let blank = url.is_empty() || url == "about:blank";
+                    if !blank && !is_navigable_http_url(&url) {
+                        return Ok(());
                     }
+                    if url.is_empty() {
+                        url.push_str("about:blank");
+                    }
+                    let (mut sized, mut positioned) = (BOOL::default(), BOOL::default());
+                    let features = args.WindowFeatures()?;
+                    features.HasSize(&raw mut sized)?;
+                    features.HasPosition(&raw mut positioned)?;
+                    let deferral = args.GetDeferral()?;
+                    popup_inbox.borrow_mut().push(PageEvent::OpenPopup {
+                        tab: id,
+                        request: PopupRequest {
+                            url,
+                            foreground: blank || sized.as_bool() || positioned.as_bool(),
+                            args,
+                            deferral,
+                        },
+                    });
                     Ok(())
                 })),
                 &raw mut token,
@@ -1338,6 +1442,8 @@ impl WebView2EngineAdapter {
                 | PageEvent::CredentialSubmitted { tab: id, .. }
                 | PageEvent::SwipeNavigate { tab: id, .. }
                 | PageEvent::OpenUrlInNewTab { tab: id, .. }
+                | PageEvent::OpenPopup { tab: id, .. }
+                | PageEvent::ClosePopup { tab: id, .. }
                 | PageEvent::OpenImageInNewWindow { tab: id, .. } => id,
                 PageEvent::Download(_) => return true,
             };
@@ -1658,11 +1764,13 @@ impl EngineAdapter for WebView2EngineAdapter {
     fn navigate(&mut self, id: TabId, target: NavigationTarget) -> Result<()> {
         let t = self.tab(id)?;
         if let NavigationTarget::Url(url) = &target {
-            if !url.split_once("://").is_some_and(|(scheme, _)| {
-                ["https", "http", "file"]
-                    .iter()
-                    .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
-            }) {
+            if url != "about:blank"
+                && !url.split_once("://").is_some_and(|(scheme, _)| {
+                    ["https", "http", "file"]
+                        .iter()
+                        .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+                })
+            {
                 return Err(EngineError::InvalidTarget(url.clone()));
             }
             if let Some(policy) = &t.policy {
@@ -1985,6 +2093,8 @@ impl EngineAdapter for WebView2EngineAdapter {
         self.callback = callback;
     }
     fn shutdown(&mut self) -> Result<()> {
+        let events = std::mem::take(&mut *self.events.borrow_mut());
+        drop(events);
         for env in self.environments.iter().flatten() {
             self.processes.observe(env);
         }
@@ -2160,6 +2270,127 @@ mod tests {
         }
         .unwrap()
     }
+
+    #[test]
+    #[ignore = "requires installed Evergreen and an interactive Windows session"]
+    fn evergreen_popup_can_reply_to_its_opener_and_close() {
+        use std::time::{Duration, Instant};
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let folder = tempfile::tempdir().unwrap();
+        let page = folder.path().join("opener.html");
+        std::fs::write(
+            &page,
+            "<title>Opener</title><script>
+            addEventListener('message', e => { document.title = e.data; });
+            window.open('about:blank', 'unsolicited');</script>",
+        )
+        .unwrap();
+        let path = page
+            .to_str()
+            .unwrap()
+            .replace('\\', "/")
+            .replace(' ', "%20");
+        let url = format!("file:///{path}");
+        let parent = test_window();
+        let mut engine =
+            WebView2EngineAdapter::new(parent.0 as isize, folder.path().join("profile"), |_| false)
+                .unwrap();
+        let opener = engine
+            .create_tab(CreateTabRequest::normal(NavigationTarget::Url(url)))
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let batch = engine.drain_events();
+            assert!(
+                !batch
+                    .iter()
+                    .any(|event| matches!(event, PageEvent::OpenPopup { .. }))
+            );
+            if batch
+                .iter()
+                .any(|event| matches!(event, PageEvent::Finished(id, true) if *id == opener))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "opener did not load");
+            pump_test_messages();
+        }
+
+        unsafe {
+            engine.view(opener).unwrap().web.CallDevToolsProtocolMethod(
+                w!("Runtime.evaluate"),
+                w!(r#"{"expression":"window.open('about:blank', 'signin', 'popup,width=480,height=600'); void 0","userGesture":true}"#),
+                &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|status, _| status)),
+            )
+        }
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let popup = loop {
+            if let Some(request) = engine
+                .drain_events()
+                .into_iter()
+                .find_map(|event| match event {
+                    PageEvent::OpenPopup { tab, request } if tab == opener => Some(request),
+                    _ => None,
+                })
+            {
+                assert!(request.foreground);
+                break engine.create_popup_tab(opener, request).unwrap();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "user-initiated popup did not open"
+            );
+            pump_test_messages();
+        };
+
+        unsafe {
+            engine.view(popup).unwrap().web.ExecuteScript(
+                w!("window.opener.postMessage('Sign-in callback received', '*'); window.close();"),
+                &webview2_com::ExecuteScriptCompletedHandler::create(Box::new(|status, _| status)),
+            )
+        }
+        .unwrap();
+        let (mut received, mut closed) = (false, false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(received && closed) && Instant::now() < deadline {
+            pump_test_messages();
+            for event in engine.drain_events() {
+                match event {
+                    PageEvent::Title(id, title)
+                        if id == opener && title == "Sign-in callback received" =>
+                    {
+                        received = true;
+                    }
+                    PageEvent::ClosePopup { tab, .. } if tab == popup => {
+                        closed = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        engine.shutdown().unwrap();
+        unsafe { DestroyWindow(parent) }.unwrap();
+        assert!(received, "popup could not reply to its opener");
+        assert!(closed, "popup could not close itself");
+    }
+
+    fn pump_test_messages() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        };
+        let mut msg = MSG::default();
+        unsafe {
+            while PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&raw const msg);
+                DispatchMessageW(&raw const msg);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
     #[test]
     #[ignore = "requires installed Evergreen and an interactive Windows session"]
     fn evergreen_controller_lifecycle() {
@@ -2654,7 +2885,21 @@ mod tests {
             )
         }
         .unwrap();
-        wait_with_pump(rx).unwrap().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            pump_test_messages();
+            // This host supplies no tabs. Decline the deferred requests so the click
+            // handler can finish, then verify no unhosted popup reached the network.
+            drop(engine.drain_events());
+            if let Ok(status) = rx.try_recv() {
+                status.unwrap();
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "download click script did not finish"
+            );
+        }
         let settle = Instant::now();
         while settle.elapsed() < Duration::from_secs(10) {
             let mut msg = MSG::default();

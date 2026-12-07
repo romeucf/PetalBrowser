@@ -136,7 +136,7 @@ use petal_core::{
     extract_host_from_url,
     features::TabManager,
 };
-use petal_engine_webview2::{PageEvent, WebView2EngineAdapter};
+use petal_engine_webview2::{PageEvent, PopupRequest, WebView2EngineAdapter};
 use petal_storage::{HistoryRow, StorageHandle, StorageWriteOp};
 use petal_ui::{
     AudioState, BookmarkTile, ChromeViewModel, ClosedTabViewItem, HistoryViewItem, ImportFeedback,
@@ -779,6 +779,55 @@ impl Browser {
             browser.sync_visibility(w_idx)
         })
     }
+    fn open_popup_tab(&mut self, opener: TabId, request: PopupRequest) -> Result<()> {
+        let Some(w_idx) = self.window_index_for_tab(opener) else {
+            return Ok(());
+        };
+        let win = &self.windows[w_idx];
+        let Some((opener_index, opener_tab)) = win
+            .tabs
+            .tabs()
+            .iter()
+            .enumerate()
+            .find(|(_, tab)| tab.id == opener)
+        else {
+            return Ok(());
+        };
+        let profile = opener_tab.profile;
+        let previous = win.tabs.active_tab_id();
+        let background = !request.foreground || previous != Some(opener);
+        let url = request.url.clone();
+        let id = self.engine.create_popup_tab(opener, request)?;
+        let tabs = &mut self.windows[w_idx].tabs;
+        if let Err(err) =
+            tabs.open_tab(id, profile, NavigationTarget::Url(url.clone()), &url, false)
+        {
+            self.engine.destroy_tab(id)?;
+            return Err(err.into());
+        }
+        let _ = tabs.reorder_tab(id, opener_index + 1);
+        if background && let Some(id) = previous {
+            tabs.activate_tab(id)?;
+        }
+        self.sync_visibility(w_idx)
+    }
+
+    fn close_popup_tab(&mut self, id: TabId, opener: TabId) -> Result<()> {
+        let Some(w_idx) = self.window_index_for_tab(id) else {
+            return Ok(());
+        };
+        if let [tab] = self.windows[w_idx].tabs.tabs() {
+            self.new_tab_in(w_idx, tab.profile)?;
+        } else {
+            let tabs = &mut self.windows[w_idx].tabs;
+            if tabs.active_tab_id() == Some(id) && tabs.get_tab(opener).is_some() {
+                tabs.activate_tab(opener)?;
+            }
+        }
+        self.close_tab_in(w_idx, id)?;
+        Ok(())
+    }
+
     fn create_url_tab_in(
         &mut self,
         w_idx: usize,
@@ -2375,6 +2424,12 @@ impl Browser {
             PageEvent::OpenUrlInNewTab { tab, url } => {
                 self.open_url_in_new_tab(tab, &url)?;
             }
+            PageEvent::OpenPopup { tab, request } => {
+                if let Err(err) = self.open_popup_tab(tab, request) {
+                    eprintln!("petal-browser: could not open site popup: {err}");
+                }
+            }
+            PageEvent::ClosePopup { tab, opener } => self.close_popup_tab(tab, opener)?,
             PageEvent::OpenImageInNewWindow { tab, url } => {
                 self.open_image_in_new_window(tab, &url)?;
             }
