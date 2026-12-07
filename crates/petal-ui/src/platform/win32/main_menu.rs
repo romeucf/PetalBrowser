@@ -341,7 +341,7 @@ pub(super) fn track_downloads(
     track_rows(hwnd, anchor, rows)
 }
 
-pub(super) fn track_download_actions(
+pub(super) fn track_actions(
     hwnd: HWND,
     anchor: POINT,
     actions: impl IntoIterator<Item = (&'static str, UiCommand, bool)>,

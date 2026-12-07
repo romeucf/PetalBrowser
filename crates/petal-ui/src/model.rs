@@ -128,6 +128,8 @@ pub struct ChromeViewModel {
     pub current_url_bookmarked: bool,
     /// Whether the 26 px bookmarks bar is visible beneath the 72 px chrome strip.
     pub show_bookmarks_bar: bool,
+    /// Saved bookmarks for the bar when the Home tiles show Speed Dial shortcuts.
+    pub bookmarks_bar_tiles: Option<Vec<crate::native_home::BookmarkTile>>,
     /// Whether the native zero-renderer Home surface is currently shown.
     pub showing_native_home: bool,
     /// Whether the window is currently in borderless full-screen mode.
@@ -156,6 +158,13 @@ pub struct PasswordPromptModel {
 }
 
 impl ChromeViewModel {
+    /// Saved bookmarks displayed in the bar.
+    pub fn bookmarks_bar_tiles(&self) -> &[crate::native_home::BookmarkTile] {
+        self.bookmarks_bar_tiles
+            .as_deref()
+            .unwrap_or(&self.native_home.pinned_tiles)
+    }
+
     /// Returns the total height in pixels occupied by native browser chrome (`98` when
     /// `show_bookmarks_bar` is `true`, otherwise `72`).
     pub const fn chrome_height_px(&self) -> u32 {
@@ -286,6 +295,8 @@ pub enum UiCommand {
     ToggleBookmarksBar,
     /// Toggle bookmark status for the active tab's URL.
     ToggleBookmark,
+    /// Remove the saved bookmark with this URL.
+    RemoveBookmark(String),
     /// Open the lightweight native task manager view.
     OpenTaskManager,
     /// Open the native zero-renderer Bookmarks surface.

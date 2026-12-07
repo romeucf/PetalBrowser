@@ -32,6 +32,24 @@ pub struct BookmarkTile {
     pub favicon_rgba_16x16: Option<Box<[u8; FAVICON_RGBA_BYTES]>>,
 }
 
+impl BookmarkTile {
+    /// Builds the bounded list of pinned tiles for saved bookmarks.
+    pub fn from_bookmarks(bookmarks: &[BookmarkRecord]) -> Vec<Self> {
+        bookmarks
+            .iter()
+            .take(MAX_PINNED_TILES)
+            .enumerate()
+            .map(|(idx, record)| Self {
+                id: record.id,
+                title: record.title.clone(),
+                url: record.url.clone(),
+                accent_rgb: TILE_ACCENTS_RGB[idx % TILE_ACCENTS_RGB.len()],
+                favicon_rgba_16x16: None,
+            })
+            .collect()
+    }
+}
+
 /// Folder grouping of bookmarks for the native Bookmarks tree surface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BookmarkTreeNode {
@@ -343,18 +361,7 @@ impl NativeHomeModel {
 
     /// Builds a [`NativeHomeModel`] from persisted [`BookmarkRecord`] entries.
     pub fn from_bookmarks(bookmarks: &[BookmarkRecord]) -> Self {
-        let pinned_tiles = bookmarks
-            .iter()
-            .take(MAX_PINNED_TILES)
-            .enumerate()
-            .map(|(idx, record)| BookmarkTile {
-                id: record.id,
-                title: record.title.clone(),
-                url: record.url.clone(),
-                accent_rgb: TILE_ACCENTS_RGB[idx % TILE_ACCENTS_RGB.len()],
-                favicon_rgba_16x16: None,
-            })
-            .collect();
+        let pinned_tiles = BookmarkTile::from_bookmarks(bookmarks);
 
         let mut grouped: BTreeMap<String, Vec<BookmarkRecord>> = BTreeMap::new();
         for record in bookmarks {

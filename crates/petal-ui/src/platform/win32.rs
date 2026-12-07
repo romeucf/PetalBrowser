@@ -859,7 +859,7 @@ impl SharedWindowState {
         self.ensure_fonts_and_brushes();
         let geom = ChromeGeometry::compute(self.chrome_width(), model.show_bookmarks_bar);
         self.bookmark_chips = if model.show_bookmarks_bar {
-            geom.bookmark_chips(&model.native_home.pinned_tiles)
+            geom.bookmark_chips(model.bookmarks_bar_tiles())
         } else {
             Vec::new()
         };
@@ -990,7 +990,7 @@ fn paint_chrome_text(
             unsafe { SelectObject(dc, small_font.cast()) };
         }
         for chip in chips {
-            if let Some(tile) = model.native_home.pinned_tiles.get(chip.tile_index) {
+            if let Some(tile) = model.bookmarks_bar_tiles().get(chip.tile_index) {
                 let x1 = to_i32(chip.rect.x1.saturating_add(26)).unwrap_or(0);
                 let x2 = to_i32(chip.rect.x2.saturating_sub(6)).unwrap_or(x1);
                 draw(
@@ -2866,16 +2866,62 @@ fn handle_row2_click(
     ClickAction::None
 }
 
-fn handle_row3_click(state: &mut SharedWindowState, _geom: &ChromeGeometry, x: u32, y: u32) {
-    if let Some(chip) = state.bookmark_chips.iter().find(|c| c.rect.contains(x, y))
-        && let Some(url) = state
-            .last_model
-            .as_ref()
-            .and_then(|m| m.native_home.pinned_tiles.get(chip.tile_index))
-            .map(|t| t.url.clone())
-    {
-        state.commands.push_back(UiCommand::Navigate(url));
+fn bookmark_url_at(state: &SharedWindowState, x: u32, y: u32) -> Option<&str> {
+    if !state.show_bookmarks_bar || state.is_fullscreen {
+        return None;
     }
+    let chip = state
+        .bookmark_chips
+        .iter()
+        .find(|c| c.rect.contains(x, y))?;
+    let tile = state
+        .last_model
+        .as_ref()?
+        .bookmarks_bar_tiles()
+        .get(chip.tile_index)?;
+    Some(&tile.url)
+}
+
+fn show_bookmark_context_menu(
+    hwnd: HWND,
+    state: &RefCell<SharedWindowState>,
+    x: u32,
+    y: u32,
+    anchor: POINT,
+) -> bool {
+    let url = {
+        let state = state.borrow();
+        let x = chrome_logical_px(x, state.chrome_scale_dpi);
+        let y = chrome_logical_px(y, state.chrome_scale_dpi);
+        bookmark_url_at(&state, x, y).map(str::to_owned)
+    };
+    let Some(url) = url else {
+        return false;
+    };
+    let actions = [
+        (
+            "Remove bookmark",
+            UiCommand::RemoveBookmark(url.clone()),
+            true,
+        ),
+        (
+            "Open in another tab",
+            UiCommand::OpenUrlInNewTab {
+                url: url.clone(),
+                background: false,
+            },
+            true,
+        ),
+        (
+            "Open in another window",
+            UiCommand::NewWindowWithUrls(vec![url]),
+            true,
+        ),
+    ];
+    if let Some(command) = main_menu::track_actions(hwnd, anchor, actions) {
+        state.borrow_mut().commands.push_back(command);
+    }
+    true
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2898,7 +2944,9 @@ fn queue_click(hwnd: HWND, state_cell: &RefCell<SharedWindowState>, x: u32, y: u
         } else if y < CHROME_STRIP_HEIGHT_PX {
             handle_row2_click(&mut state, &geom, x, y)
         } else if state.show_bookmarks_bar && y < geom.total_height_px {
-            handle_row3_click(&mut state, &geom, x, y);
+            if let Some(url) = bookmark_url_at(&state, x, y).map(str::to_owned) {
+                state.commands.push_back(UiCommand::Navigate(url));
+            }
             ClickAction::None
         } else if state.showing_native_home && state.native_home_show_history {
             // SAFETY: Reading keyboard modifier state on the UI thread.
@@ -4281,10 +4329,12 @@ fn handle_downloads_message(
                 return Some(0);
             }
         } else {
+            let anchor = point;
             // SAFETY: The menu coordinates are screen-relative and hwnd is live.
-            unsafe { ScreenToClient(hwnd, &raw mut point) };
-            if let (Ok(x), Ok(y)) = (u32::try_from(point.x), u32::try_from(point.y))
-                && handle_downloads_click(hwnd, state, x, y, true)
+            if unsafe { ScreenToClient(hwnd, &raw mut point) } != 0
+                && let (Ok(x), Ok(y)) = (u32::try_from(point.x), u32::try_from(point.y))
+                && (show_bookmark_context_menu(hwnd, state, x, y, anchor)
+                    || handle_downloads_click(hwnd, state, x, y, true))
             {
                 return Some(0);
             }
@@ -5351,7 +5401,7 @@ fn paint_bookmarks_row(
                 alpha,
             );
         }
-        let tile = model.native_home.pinned_tiles.get(chip.tile_index);
+        let tile = model.bookmarks_bar_tiles().get(chip.tile_index);
         if let Some(rgba) = tile.and_then(|t| t.favicon_rgba_16x16.as_ref()) {
             let fav_x = i32::try_from(chip.rect.x1.saturating_add(6)).unwrap_or(0);
             let fav_y = i32::try_from(chip.rect.center_y().saturating_sub(8)).unwrap_or(0);
@@ -5962,6 +6012,7 @@ mod tests {
             shields_active: true,
             current_url_bookmarked: false,
             show_bookmarks_bar,
+            bookmarks_bar_tiles: None,
             showing_native_home,
             fullscreen: false,
             mergeable_windows: Vec::new(),

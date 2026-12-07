@@ -189,7 +189,7 @@ pub(super) fn row_menu(
     item: &DownloadViewItem,
 ) -> Option<UiCommand> {
     use DownloadAction as A;
-    super::main_menu::track_download_actions(
+    super::main_menu::track_actions(
         hwnd,
         point,
         [
@@ -218,7 +218,7 @@ pub(super) fn clear_menu(
 ) -> Option<UiCommand> {
     use DownloadClearScope as Scope;
     use DownloadViewStatus as Status;
-    super::main_menu::track_download_actions(
+    super::main_menu::track_actions(
         hwnd,
         point,
         [

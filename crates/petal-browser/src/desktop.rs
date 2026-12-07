@@ -519,7 +519,7 @@ impl Browser {
             .map(|(idx, _)| idx)
     }
 
-    fn open_new_window(&mut self, initial_urls: &[String]) -> Result<usize> {
+    fn open_new_window(&mut self, seed: impl FnOnce(&mut Self, usize) -> Result<()>) -> Result<()> {
         let chrome = DesktopChrome::open()?;
         let NativeSurfaceHandle::Win32Hwnd(content_hwnd) = chrome.window.surface_handle() else {
             return Err("Missing Win32 content HWND".into());
@@ -528,13 +528,12 @@ impl Browser {
             .register_host(content_hwnd, chrome.shortcut_sink());
         self.windows.push(BrowserWindow::new(chrome, content_hwnd));
         let idx = self.windows.len() - 1;
-        if let Err(err) = self.seed_initial_tabs(idx, initial_urls) {
+        if let Err(err) = seed(self, idx).and_then(|()| Ok(self.windows[idx].chrome.resize()?)) {
             self.close_window(idx);
             return Err(err);
         }
-        self.windows[idx].chrome.resize()?;
         self.windows[idx].chrome.focus_window();
-        Ok(idx)
+        Ok(())
     }
 
     fn close_window(&mut self, w_idx: usize) {
@@ -744,7 +743,7 @@ impl Browser {
         self.windows[w_idx].chrome.focus_address();
         Ok(())
     }
-    fn open_link_in_new_tab(&mut self, source_tab: TabId, raw_url: &str) -> Result<()> {
+    fn open_url_in_new_tab(&mut self, source_tab: TabId, raw_url: &str) -> Result<()> {
         let Some(w_idx) = self.window_index_for_tab(source_tab) else {
             return Ok(());
         };
@@ -758,6 +757,34 @@ impl Browser {
         };
         let profile = self.windows[w_idx].tabs.tabs()[source_idx].profile;
         let prev_active = self.windows[w_idx].tabs.active_tab_id();
+        let id = self.create_url_tab_in(w_idx, profile, raw_url)?;
+        let insert_idx = (source_idx + 1).min(self.windows[w_idx].tabs.tabs().len() - 1);
+        let _ = self.windows[w_idx].tabs.reorder_tab(id, insert_idx);
+        if let Some(active_id) = prev_active {
+            let _ = self.windows[w_idx].tabs.activate_tab(active_id);
+        }
+        self.sync_visibility(w_idx)?;
+        Ok(())
+    }
+    fn open_image_in_new_window(&mut self, source_tab: TabId, url: &str) -> Result<()> {
+        let Some(profile) = self
+            .window_index_for_tab(source_tab)
+            .and_then(|w_idx| self.windows[w_idx].tabs.get_tab(source_tab))
+            .map(|tab| tab.profile)
+        else {
+            return Ok(());
+        };
+        self.open_new_window(|browser, w_idx| {
+            browser.create_url_tab_in(w_idx, profile, url)?;
+            browser.sync_visibility(w_idx)
+        })
+    }
+    fn create_url_tab_in(
+        &mut self,
+        w_idx: usize,
+        profile: ProfileMode,
+        raw_url: &str,
+    ) -> Result<TabId> {
         let target = NavigationTarget::Url(raw_url.to_owned());
         let host_hwnd = self.windows[w_idx].content_hwnd;
         let id = self.engine.create_tab_in_host(
@@ -772,13 +799,7 @@ impl Browser {
         self.windows[w_idx]
             .tabs
             .open_tab(id, profile, target, raw_url, false)?;
-        let insert_idx = (source_idx + 1).min(self.windows[w_idx].tabs.tabs().len() - 1);
-        let _ = self.windows[w_idx].tabs.reorder_tab(id, insert_idx);
-        if let Some(active_id) = prev_active {
-            let _ = self.windows[w_idx].tabs.activate_tab(active_id);
-        }
-        self.sync_visibility(w_idx)?;
-        Ok(())
+        Ok(id)
     }
     fn sync_fullscreen(&mut self, w_idx: usize) -> Result<()> {
         let target = self.windows[w_idx].is_fullscreen();
@@ -1771,6 +1792,7 @@ impl Browser {
             UiCommand::BookmarkUrl { title, url } => {
                 self.bookmark_url(title, url)?;
             }
+            UiCommand::RemoveBookmark(url) => self.remove_bookmark(&url)?,
             UiCommand::ReopenClosedTabAt(stack_index) => {
                 self.reopen_closed_tab_at_in(w_idx, stack_index)?;
             }
@@ -1818,10 +1840,10 @@ impl Browser {
             }
             UiCommand::OpenExternalUrl(url) => self.open_external_url_in(w_idx, &url)?,
             UiCommand::NewWindow => {
-                self.open_new_window(&[])?;
+                self.open_new_window(|browser, w_idx| browser.seed_initial_tabs(w_idx, &[]))?;
             }
             UiCommand::NewWindowWithUrls(urls) => {
-                self.open_new_window(&urls)?;
+                self.open_new_window(|browser, w_idx| browser.seed_initial_tabs(w_idx, &urls))?;
             }
             UiCommand::SetDefaultBrowser => {
                 petal_ui::platform::win32::open_default_browser_settings()?;
@@ -2086,28 +2108,34 @@ impl Browser {
             && let NavigationTarget::Url(url) = &tab.target
         {
             if self.bookmarks.iter().any(|b| b.url == *url) {
-                self.storage
-                    .enqueue_write(StorageWriteOp::DeleteBookmark { url: url.clone() })?;
-            } else {
-                self.storage.enqueue_write(StorageWriteOp::UpsertBookmark {
-                    record: BookmarkRecord {
-                        id: 0,
-                        title: if tab.title.is_empty() {
-                            url.clone()
-                        } else {
-                            tab.title.clone()
-                        },
-                        url: url.clone(),
-                        folder: String::new(),
-                        created_at_secs: timestamp(),
-                    },
-                    tags: String::new(),
-                })?;
+                let url = url.clone();
+                return self.remove_bookmark(&url);
             }
+            self.storage.enqueue_write(StorageWriteOp::UpsertBookmark {
+                record: BookmarkRecord {
+                    id: 0,
+                    title: if tab.title.is_empty() {
+                        url.clone()
+                    } else {
+                        tab.title.clone()
+                    },
+                    url: url.clone(),
+                    folder: String::new(),
+                    created_at_secs: timestamp(),
+                },
+                tags: String::new(),
+            })?;
             let _ = self.storage.flush(false);
             self.bookmarks = self.storage.list_bookmarks().unwrap_or_default();
             self.schedule_missing_favicons();
         }
+        Ok(())
+    }
+    fn remove_bookmark(&mut self, url: &str) -> Result<()> {
+        self.storage.enqueue_write(StorageWriteOp::DeleteBookmark {
+            url: url.to_owned(),
+        })?;
+        self.bookmarks.retain(|bookmark| bookmark.url != url);
         Ok(())
     }
     fn update_in(
@@ -2344,8 +2372,11 @@ impl Browser {
                     self.windows[w_idx].chrome.window.trigger_nav_pulse(forward);
                 }
             }
-            PageEvent::OpenLinkInNewTab { tab, url } => {
-                self.open_link_in_new_tab(tab, &url)?;
+            PageEvent::OpenUrlInNewTab { tab, url } => {
+                self.open_url_in_new_tab(tab, &url)?;
+            }
+            PageEvent::OpenImageInNewWindow { tab, url } => {
+                self.open_image_in_new_window(tab, &url)?;
             }
             PageEvent::Favicon(id, source, icon) => self.handle_page_favicon(id, &source, icon),
         }
@@ -2471,6 +2502,14 @@ impl Browser {
         });
         let current_url_bookmarked =
             !address.is_empty() && self.bookmarks.iter().any(|b| b.url == address);
+        let bookmarks_bar_tiles =
+            (win.show_bookmarks_bar && active.target == NavigationTarget::NativeHome).then(|| {
+                let mut tiles = BookmarkTile::from_bookmarks(&self.bookmarks);
+                for tile in &mut tiles {
+                    tile.favicon_rgba_16x16 = self.lookup_cached_favicon(&tile.url);
+                }
+                tiles
+            });
         let mut native_home = if matches!(active.target, NavigationTarget::NativeHome) {
             let pinned_tiles = self
                 .ntp
@@ -2593,6 +2632,7 @@ impl Browser {
             shields_active: self.shields.is_some(),
             current_url_bookmarked,
             show_bookmarks_bar: win.show_bookmarks_bar,
+            bookmarks_bar_tiles,
             showing_native_home,
             fullscreen: win.is_fullscreen(),
             mergeable_windows,

@@ -27,15 +27,17 @@ use webview2_com::{
     IsMutedChangedEventHandler,
     Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_COLOR, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+        COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND, COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE,
         COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND,
         COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
         COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PROCESS_KIND,
         COREWEBVIEW2_PROCESS_KIND_RENDERER, CreateCoreWebView2EnvironmentWithOptions,
         GetAvailableCoreWebView2BrowserVersionString, ICoreWebView2, ICoreWebView2_2,
         ICoreWebView2_8, ICoreWebView2_11, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_28,
-        ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2Environment,
-        ICoreWebView2Environment8, ICoreWebView2Environment9, ICoreWebView2Environment10,
-        ICoreWebView2Environment15, ICoreWebView2NavigationStartingEventArgs,
+        ICoreWebView2ContextMenuItem, ICoreWebView2ContextMenuTarget, ICoreWebView2Controller,
+        ICoreWebView2Controller2, ICoreWebView2Environment, ICoreWebView2Environment8,
+        ICoreWebView2Environment9, ICoreWebView2Environment10, ICoreWebView2Environment15,
+        ICoreWebView2NavigationStartingEventArgs,
     },
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, SourceChangedEventHandler, WebMessageReceivedEventHandler,
@@ -68,6 +70,10 @@ fn is_navigable_http_url(url: &str) -> bool {
         !rest.is_empty()
             && (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
     })
+}
+fn is_file_url(url: &str) -> bool {
+    url.split_once("://")
+        .is_some_and(|(scheme, path)| scheme.eq_ignore_ascii_case("file") && !path.is_empty())
 }
 fn open_link_in_new_tab_label(open_in_new_window_label: &str) -> &'static str {
     let cleaned: String = open_in_new_window_label
@@ -352,11 +358,18 @@ pub enum PageEvent {
         /// `false` for previous page (`GoBack`), `true` for following page (`GoForward`).
         forward: bool,
     },
-    /// User chose "Open link in new tab" from the page context menu.
-    OpenLinkInNewTab {
+    /// Open a page link, popup target, or image source in another tab.
+    OpenUrlInNewTab {
         /// Originating tab ID.
         tab: TabId,
-        /// Target `http:`/`https:` link URL.
+        /// Target URL.
+        url: String,
+    },
+    /// User chose "Open image in another window" from the page context menu.
+    OpenImageInNewWindow {
+        /// Originating tab ID.
+        tab: TabId,
+        /// Image source URL.
         url: String,
     },
 }
@@ -679,7 +692,7 @@ impl WebView2EngineAdapter {
                     if is_navigable_http_url(&url) {
                         popup_inbox
                             .borrow_mut()
-                            .push(PageEvent::OpenLinkInNewTab { tab: id, url });
+                            .push(PageEvent::OpenUrlInNewTab { tab: id, url });
                     }
                     Ok(())
                 })),
@@ -825,6 +838,36 @@ impl WebView2EngineAdapter {
                         return Ok(());
                     };
                     let target = args.ContextMenuTarget()?;
+                    let items = args.MenuItems()?;
+                    if let Some(source_uri) = Self::context_menu_image_url(&target)? {
+                        let tab_inbox = inbox.clone();
+                        let tab_uri = source_uri.clone();
+                        let open_tab = Self::context_menu_command(
+                            &env9,
+                            "Open image in another tab",
+                            move || {
+                                tab_inbox.borrow_mut().push(PageEvent::OpenUrlInNewTab {
+                                    tab: id,
+                                    url: tab_uri.clone(),
+                                });
+                            },
+                        )?;
+                        let window_inbox = inbox.clone();
+                        let open_window = Self::context_menu_command(
+                            &env9,
+                            "Open image in another window",
+                            move || {
+                                window_inbox
+                                    .borrow_mut()
+                                    .push(PageEvent::OpenImageInNewWindow {
+                                        tab: id,
+                                        url: source_uri.clone(),
+                                    });
+                            },
+                        )?;
+                        items.InsertValueAtIndex(0, &open_tab)?;
+                        items.InsertValueAtIndex(1, &open_window)?;
+                    }
                     let mut has_link = BOOL::default();
                     target.HasLinkUri(&raw mut has_link)?;
                     if !has_link.as_bool() {
@@ -836,7 +879,6 @@ impl WebView2EngineAdapter {
                     if !is_navigable_http_url(&link_uri) {
                         return Ok(());
                     }
-                    let items = args.MenuItems()?;
                     let mut count = 0_u32;
                     items.Count(&raw mut count)?;
                     let mut insert_at = None;
@@ -862,28 +904,71 @@ impl WebView2EngineAdapter {
                         return Ok(());
                     };
                     let label = open_link_in_new_tab_label(&existing_label);
-                    let menu_item = env9.CreateContextMenuItem(
-                        &HSTRING::from(label),
-                        None::<&IStream>,
-                        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
-                    )?;
-                    let mut item_token = 0;
                     let click_inbox = inbox.clone();
-                    menu_item.add_CustomItemSelected(
-                        &CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
-                            click_inbox.borrow_mut().push(PageEvent::OpenLinkInNewTab {
-                                tab: id,
-                                url: link_uri.clone(),
-                            });
-                            Ok(())
-                        })),
-                        &raw mut item_token,
-                    )?;
+                    let menu_item = Self::context_menu_command(&env9, label, move || {
+                        click_inbox.borrow_mut().push(PageEvent::OpenUrlInNewTab {
+                            tab: id,
+                            url: link_uri.clone(),
+                        });
+                    })?;
                     items.InsertValueAtIndex(insert_index, &menu_item)?;
                     Ok(())
                 })),
                 token,
             )
+        }
+    }
+    fn context_menu_image_url(
+        target: &ICoreWebView2ContextMenuTarget,
+    ) -> windows::core::Result<Option<String>> {
+        // SAFETY: The target is used on its owning STA and each out pointer is writable.
+        unsafe {
+            let mut kind = COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND::default();
+            target.Kind(&raw mut kind)?;
+            if kind != COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE {
+                return Ok(None);
+            }
+            let mut has_source = BOOL::default();
+            target.HasSourceUri(&raw mut has_source)?;
+            if !has_source.as_bool() {
+                return Ok(None);
+            }
+            let mut raw_uri = PWSTR::null();
+            target.SourceUri(&raw mut raw_uri)?;
+            let uri = take_pwstr(raw_uri);
+            if is_navigable_http_url(&uri) {
+                return Ok(Some(uri));
+            }
+            if !is_file_url(&uri) {
+                return Ok(None);
+            }
+            // A web page must not turn an image reference into a local file navigation.
+            let mut raw_frame_uri = PWSTR::null();
+            target.FrameUri(&raw mut raw_frame_uri)?;
+            Ok(is_file_url(&take_pwstr(raw_frame_uri)).then_some(uri))
+        }
+    }
+    fn context_menu_command(
+        env: &ICoreWebView2Environment9,
+        label: &str,
+        on_selected: impl Fn() + 'static,
+    ) -> windows::core::Result<ICoreWebView2ContextMenuItem> {
+        // SAFETY: The environment is used on its owning STA and the token is writable.
+        unsafe {
+            let item = env.CreateContextMenuItem(
+                &HSTRING::from(label),
+                None::<&IStream>,
+                COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+            )?;
+            let mut token = 0;
+            item.add_CustomItemSelected(
+                &CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
+                    on_selected();
+                    Ok(())
+                })),
+                &raw mut token,
+            )?;
+            Ok(item)
         }
     }
     fn bind_document_events(
@@ -1252,7 +1337,8 @@ impl WebView2EngineAdapter {
                 | PageEvent::CredentialFillRequest { tab: id, .. }
                 | PageEvent::CredentialSubmitted { tab: id, .. }
                 | PageEvent::SwipeNavigate { tab: id, .. }
-                | PageEvent::OpenLinkInNewTab { tab: id, .. } => id,
+                | PageEvent::OpenUrlInNewTab { tab: id, .. }
+                | PageEvent::OpenImageInNewWindow { tab: id, .. } => id,
                 PageEvent::Download(_) => return true,
             };
             self.tabs.get(id).is_some_and(|tab| tab.view.is_some())
