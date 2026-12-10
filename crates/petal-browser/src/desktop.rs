@@ -1550,6 +1550,41 @@ impl Browser {
                         .find_in_page(active, "", FindInPageOptions::default())?;
                 }
             }
+            UiCommand::Print => {
+                let is_web = self.windows[w_idx]
+                    .tabs
+                    .active_tab()
+                    .is_some_and(|tab| matches!(tab.target, NavigationTarget::Url(_)));
+                if is_web {
+                    let _ = self.engine.print_to_pdf(active, PrintToPdfOptions::default())?;
+                }
+            }
+            UiCommand::ExportPdf => {
+                let title = self.windows[w_idx]
+                    .tabs
+                    .active_tab()
+                    .map(|tab| tab.title.clone())
+                    .unwrap_or_else(|| "page".to_owned());
+                let sanitized: String = title
+                    .chars()
+                    .map(|ch| match ch {
+                        '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+                        c if c.is_control() => '_',
+                        c => c,
+                    })
+                    .collect();
+                let stem = sanitized.trim().trim_matches('.');
+                let filename = if stem.is_empty() {
+                    "page.pdf".to_owned()
+                } else {
+                    format!("{stem}.pdf")
+                };
+                let pdf_bytes = self
+                    .engine
+                    .print_to_pdf(active, PrintToPdfOptions::default())?;
+                let dest = self.downloads_dir().join(filename);
+                std::fs::write(&dest, &pdf_bytes)?;
+            }
             UiCommand::ToggleDevTools => {
                 self.engine.toggle_devtools(active)?;
             }

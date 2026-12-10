@@ -2032,8 +2032,61 @@ impl EngineAdapter for WebView2EngineAdapter {
         }
         .map_err(error)
     }
-    fn print_to_pdf(&mut self, _: TabId, _: PrintToPdfOptions) -> Result<Vec<u8>> {
-        Err(error("PDF export unavailable"))
+    fn print_to_pdf(&mut self, id: TabId, options: PrintToPdfOptions) -> Result<Vec<u8>> {
+        let web = self.view(id)?.web.clone();
+        let temp_path = std::env::temp_dir().join(format!(
+            "petal-export-{}-{}.pdf",
+            std::process::id(),
+            id.as_u64()
+        ));
+        let _ = std::fs::remove_file(&temp_path);
+
+        let done: Rc<Cell<Option<std::result::Result<bool, windows::core::Error>>>> =
+            Rc::new(Cell::new(None));
+        let done_cb = done.clone();
+        unsafe {
+            let web7 = web.cast::<ICoreWebView2_7>().map_err(error)?;
+            let print_settings = self
+                .environments
+                .iter()
+                .flatten()
+                .find_map(|env| env.cast::<ICoreWebView2Environment6>().ok())
+                .and_then(|env6| env6.CreatePrintSettings().ok());
+            if let Some(ref settings) = print_settings {
+                let _ = settings.SetShouldPrintBackgrounds(BOOL::from(options.print_backgrounds));
+                let _ = settings.SetScaleFactor(options.scale);
+            }
+            let wide_path: Vec<u16> = temp_path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let handler = PrintToPdfCompletedHandler::create(Box::new(move |res, ok| {
+                done_cb.set(Some(res.map(|()| ok)));
+                Ok(())
+            }));
+            web7.PrintToPdf(
+                PCWSTR(wide_path.as_ptr()),
+                print_settings.as_ref(),
+                &handler,
+            )
+            .map_err(error)?;
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while done.get().is_none() && Instant::now() < deadline {
+            pump_ui_messages();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let bytes = match done.get() {
+            Some(Ok(true)) => std::fs::read(&temp_path).map_err(error),
+            Some(Ok(false)) => Err(error("WebView2 PrintToPdf reported failure")),
+            Some(Err(err)) => Err(error(err)),
+            None => Err(error("WebView2 PrintToPdf timed out")),
+        };
+        let _ = std::fs::remove_file(&temp_path);
+        bytes
     }
     fn purge_memory(&mut self, _: MemoryPressureLevel) -> Result<MemoryPurgeReport> {
         Err(error("Memory purge unavailable"))

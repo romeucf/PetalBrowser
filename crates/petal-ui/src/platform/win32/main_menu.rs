@@ -63,6 +63,8 @@ const ITEMS: &[MenuRow] = &[
     MenuRow::Item("Bookmarks\tCtrl+Shift+O", UiCommand::OpenBookmarks),
     MenuRow::Item("History\tCtrl+H", UiCommand::OpenHistory),
     MenuRow::Item("Downloads\tCtrl+J", UiCommand::OpenDownloads),
+    MenuRow::Item("Print...\tCtrl+P", UiCommand::Print),
+    MenuRow::Item("Save as PDF...", UiCommand::ExportPdf),
     MenuRow::Item(
         "Import Passwords & Logins...",
         UiCommand::OpenImportPasswords,

@@ -257,6 +257,10 @@ pub enum UiCommand {
     GoBack,
     /// Navigate forward in the active tab.
     GoForward,
+    /// Open the native browser print dialog for the active tab.
+    Print,
+    /// Export the active tab's page as a PDF file.
+    ExportPdf,
     /// Reload the active tab using the requested [`petal_core::ReloadMode`].
     Reload(petal_core::ReloadMode),
     /// Focus and select the address bar text.
